@@ -9,7 +9,7 @@ import {
   parseStoredNoteContent,
   validateQuestionFields,
 } from '../src/lib/plxSerializer';
-import type { McpVerificationSummary, Question } from '../src/types/index.js';
+import type { McpProposal, McpVerificationSummary, Question } from '../src/types/index.js';
 import {
   buildCourseBundle,
   buildScopedCoursesList,
@@ -287,7 +287,7 @@ export function createCoLearnMcpServer(
     {
       title: 'List MCP Staging Proposals',
       description:
-        'View pending, approved, or rejected MCP staging proposals inside your campus scope (including admin rejection notes so you can revise rejected drafts).',
+        'View pending, approved, or rejected MCP staging proposals inside your campus scope (including revisionCount, updatedAt, and admin rejection notes so you can inspect and revise pending drafts with get_mcp_proposal / update_pending_proposal instead of creating duplicate proposals).',
       inputSchema: {
         status: z.enum(['pending', 'approved', 'rejected']).optional(),
         courseId: z.string().optional(),
@@ -300,6 +300,7 @@ export function createCoLearnMcpServer(
             'update_questions',
           ])
           .optional(),
+        targetDocId: z.string().optional().describe('Filter by target noteId or sheetId.'),
         limit: z.number().int().min(1).max(100).optional(),
       },
     },
@@ -307,6 +308,33 @@ export function createCoLearnMcpServer(
       auditAndRun('list_mcp_proposals', `status=${args.status || 'all'}`, () =>
         store.listScopedProposals(ctx, args)
       )
+  );
+
+  server.registerTool(
+    'get_mcp_proposal',
+    {
+      title: 'Get Full MCP Proposal Details',
+      description:
+        'Fetch the complete staged proposal payload (including canonical PLX markup for notes, staged questions list, verificationReport errors/warnings, diffSummary, and revisionCount) so you can inspect errors and patch it in-place with update_pending_proposal.',
+      inputSchema: {
+        proposalId: z.string().min(1).describe('Staged proposal document ID.'),
+      },
+    },
+    async (args) =>
+      auditAndRun('get_mcp_proposal', `proposalId=${args.proposalId}`, async () => {
+        const proposal = await store.getScopedProposalOrThrow(ctx, args.proposalId);
+        const notePlx =
+          proposal.targetCollection === 'notes'
+            ? proposal.diffSummary?.plxPreview ||
+              (typeof proposal.proposedPayload?.content === 'string'
+                ? parseStoredNoteContent(proposal.proposedPayload.content).plxMarkup
+                : '')
+            : undefined;
+        return {
+          ...proposal,
+          ...(notePlx !== undefined ? { proposedPlx: notePlx } : {}),
+        };
+      })
   );
 
   // =========================================================================
@@ -318,7 +346,7 @@ export function createCoLearnMcpServer(
     {
       title: 'Propose New Note (Staged)',
       description:
-        'Stage a new note for an EXISTING course inside your campus scope. Validates PLX v4.0 and KaTeX before staging. Writes strictly to the Admin Panel approval queue (never publishes live and never creates courses).',
+        'Stage a new note for an EXISTING course inside your campus scope. Validates PLX v4.0 and KaTeX before staging. If a pending create_note proposal already exists for the same course & title (or proposalId is passed), it updates that pending proposal in-place instead of creating duplicates.',
       inputSchema: {
         courseId: z.string().min(1).describe('Existing Firestore course ID.'),
         title: z.string().min(2).max(200).describe('Note title.'),
@@ -329,6 +357,14 @@ export function createCoLearnMcpServer(
           .describe('Full PLX v4.0 markup (<PLX>...</PLX>) or NoteBlock[] JSON string.'),
         videoUrl: z.string().optional().describe('Optional associated video URL.'),
         rationale: z.string().min(5).max(1000).describe('Summary explaining why this note is proposed.'),
+        proposalId: z
+          .string()
+          .optional()
+          .describe('Optional pending proposal ID to update in-place.'),
+        createNew: z
+          .boolean()
+          .optional()
+          .describe('Set true only to force a separate new proposal instead of revising a matching pending one.'),
       },
     },
     async (args) =>
@@ -346,8 +382,107 @@ export function createCoLearnMcpServer(
         }
 
         const effectiveAt = normalizeCampus(course.At);
-        const createdAt = new Date().toISOString();
+        const now = new Date().toISOString();
         const baseHash = computeContentHash(`new:${course.id}:${args.title}`);
+
+        let existingPending: McpProposal | null = null;
+        if (args.proposalId) {
+          const byId = await store.getScopedProposalOrThrow(ctx, args.proposalId);
+          if (byId.status !== 'pending') {
+            throw new Error(`Proposal "${byId.id}" is already "${byId.status}" and cannot be edited.`);
+          }
+          if (byId.actionType !== 'create_note' || byId.courseId !== course.id) {
+            throw new Error(`Proposal "${byId.id}" is not a pending create_note for course ${course.code}.`);
+          }
+          existingPending = byId;
+        } else if (!args.createNew) {
+          existingPending = await store.findPendingProposalForTarget(ctx, {
+            actionType: 'create_note',
+            courseId: course.id,
+            title: args.title,
+          });
+        }
+
+        const proposedPayload = {
+          courseId: course.id,
+          title: args.title.trim(),
+          type: args.type,
+          content: compiled.blocksJson,
+          ...(args.videoUrl ? { videoUrl: args.videoUrl.trim() } : {}),
+          At: effectiveAt,
+        };
+        const diffSummary = {
+          summaryText: `New ${args.type} note "${args.title.trim()}" (${compiled.blocks.length} blocks) for ${course.code}.`,
+          blocksAdded: compiled.blocks.length,
+          blocksRemoved: 0,
+          blocksModified: 0,
+          plxPreview: compiled.plxMarkup,
+        };
+        const verificationReport: McpVerificationSummary = {
+          valid: compiled.verification.valid,
+          errorCount: compiled.verification.errors.length,
+          warningCount: compiled.verification.warnings.length,
+          totalBlocks: compiled.verification.summary.totalBlocks,
+          mathExpressionsChecked: compiled.verification.summary.mathExpressionsChecked,
+          mathErrors: compiled.verification.summary.mathErrors,
+          questionsCount: compiled.verification.summary.questionsCount,
+          issues: compiled.verification.issues.slice(0, 40),
+        };
+
+        if (existingPending) {
+          const nextRevision = (existingPending.revisionCount || 0) + 1;
+          const serverIntegrity = signProposalIntegrity({
+            actionType: existingPending.actionType,
+            targetCollection: existingPending.targetCollection,
+            courseId: existingPending.courseId,
+            At: existingPending.At,
+            baseHash,
+            createdByTokenId: existingPending.createdByTokenId,
+            createdAt: existingPending.createdAt,
+          });
+
+          await store.updatePendingStagingProposal(
+            ctx,
+            existingPending.id,
+            {
+              rationale: args.rationale.trim(),
+              baseHash,
+              proposedPayload,
+              diffSummary,
+              verificationReport,
+              serverIntegrity,
+              updatedAt: now,
+              revisionCount: nextRevision,
+            },
+            existingPending
+          );
+
+          await store.appendAuditLog({
+            eventType: 'proposal_updated',
+            tokenId: ctx.tokenId,
+            adminUid: ctx.adminUid,
+            At: effectiveAt,
+            toolName: 'propose_note_create',
+            targetSummary: `${existingPending.id} (rev ${nextRevision}) -> revised new note "${args.title.trim()}" (${course.code})`,
+            status: 'ok',
+            createdAt: now,
+          });
+
+          return {
+            staged: true,
+            updatedExistingProposal: true,
+            status: 'pending',
+            proposalId: existingPending.id,
+            revisionCount: nextRevision,
+            courseCode: course.code,
+            At: effectiveAt,
+            blockCount: compiled.blocks.length,
+            warningsCount: compiled.verification.warnings.length,
+            message:
+              'Updated existing pending create_note proposal in-place. An admin must manually approve it in Admin Panel -> MCP Crosscheck.',
+          };
+        }
+
         const serverIntegrity = signProposalIntegrity({
           actionType: 'create_note',
           targetCollection: 'notes',
@@ -355,10 +490,10 @@ export function createCoLearnMcpServer(
           At: effectiveAt,
           baseHash,
           createdByTokenId: ctx.tokenId,
-          createdAt,
+          createdAt: now,
         });
 
-        const proposalId = await store.createStagingProposal({
+        const proposalId = await store.createStagingProposal(ctx, {
           actionType: 'create_note',
           targetCollection: 'notes',
           targetDocId: null,
@@ -369,38 +504,17 @@ export function createCoLearnMcpServer(
           status: 'pending',
           baseHash,
           rationale: args.rationale.trim(),
-          proposedPayload: {
-            courseId: course.id,
-            title: args.title.trim(),
-            type: args.type,
-            content: compiled.blocksJson,
-            ...(args.videoUrl ? { videoUrl: args.videoUrl.trim() } : {}),
-            At: effectiveAt,
-          },
+          proposedPayload,
           beforeSnapshot: null,
-          diffSummary: {
-            summaryText: `New ${args.type} note "${args.title.trim()}" (${compiled.blocks.length} blocks) for ${course.code}.`,
-            blocksAdded: compiled.blocks.length,
-            blocksRemoved: 0,
-            blocksModified: 0,
-            plxPreview: compiled.plxMarkup,
-          },
-          verificationReport: {
-            valid: compiled.verification.valid,
-            errorCount: compiled.verification.errors.length,
-            warningCount: compiled.verification.warnings.length,
-            totalBlocks: compiled.verification.summary.totalBlocks,
-            mathExpressionsChecked: compiled.verification.summary.mathExpressionsChecked,
-            mathErrors: compiled.verification.summary.mathErrors,
-            questionsCount: compiled.verification.summary.questionsCount,
-            issues: compiled.verification.issues.slice(0, 40),
-          },
+          diffSummary,
+          verificationReport,
           createdByTokenId: ctx.tokenId,
           createdByTokenLabel: ctx.tokenLabel,
           createdByAdminUid: ctx.adminUid,
           createdByAdminName: ctx.adminUsername,
           createdByAdminLevel: ctx.adminLevel,
-          createdAt,
+          createdAt: now,
+          revisionCount: 0,
           serverIntegrity,
         });
 
@@ -412,13 +526,15 @@ export function createCoLearnMcpServer(
           toolName: 'propose_note_create',
           targetSummary: `${proposalId} -> new note "${args.title.trim()}" (${course.code})`,
           status: 'ok',
-          createdAt,
+          createdAt: now,
         });
 
         return {
           staged: true,
+          updatedExistingProposal: false,
           status: 'pending',
           proposalId,
+          revisionCount: 0,
           courseCode: course.code,
           At: effectiveAt,
           blockCount: compiled.blocks.length,
@@ -434,7 +550,7 @@ export function createCoLearnMcpServer(
     {
       title: 'Propose Note Fix / Update (Staged)',
       description:
-        'Stage a fix or update to an existing note inside your campus scope. Validates PLX v4.0 + KaTeX, verifies campus isolation and optimistic baseHash, and stages a diff in the Admin Panel approval queue.',
+        'Stage a fix or update to an existing note inside your campus scope. Validates PLX v4.0 + KaTeX, verifies campus isolation and optimistic baseHash, and automatically updates any existing pending proposal for this noteId in-place (unless createNew=true) instead of creating duplicate staged requests.',
       inputSchema: {
         noteId: z.string().min(1).describe('Existing note ID to fix/update.'),
         title: z.string().min(2).max(200).optional().describe('Updated note title (defaults to existing title).'),
@@ -449,6 +565,14 @@ export function createCoLearnMcpServer(
           .optional()
           .describe('Optional optimistic concurrency hash from audit/get_course_bundle.'),
         rationale: z.string().min(5).max(1000).describe('Summary of issues fixed or improvements made.'),
+        proposalId: z
+          .string()
+          .optional()
+          .describe('Optional pending proposal ID to revise in-place.'),
+        createNew: z
+          .boolean()
+          .optional()
+          .describe('Set true only to force a separate new pending proposal even if one already exists for this note.'),
       },
     },
     async (args) =>
@@ -474,9 +598,123 @@ export function createCoLearnMcpServer(
           );
         }
 
+        let existingPending: McpProposal | null = null;
+        if (args.proposalId) {
+          const byId = await store.getScopedProposalOrThrow(ctx, args.proposalId);
+          if (byId.status !== 'pending') {
+            throw new Error(`Proposal "${byId.id}" is already "${byId.status}" and cannot be edited.`);
+          }
+          if (byId.actionType !== 'update_note' || byId.targetDocId !== note.id) {
+            throw new Error(`Proposal "${byId.id}" does not target note "${note.id}".`);
+          }
+          existingPending = byId;
+        } else if (!args.createNew) {
+          existingPending = await store.findPendingProposalForTarget(ctx, {
+            actionType: 'update_note',
+            courseId: note.courseId,
+            targetDocId: note.id,
+          });
+        }
+
         const beforeParsed = parseStoredNoteContent(note.content);
         const deltaBlocks = compiled.blocks.length - beforeParsed.blocks.length;
-        const createdAt = new Date().toISOString();
+        const now = new Date().toISOString();
+
+        const proposedPayload = {
+          courseId: note.courseId,
+          title: nextTitle,
+          type: nextType,
+          content: compiled.blocksJson,
+          ...(args.videoUrl !== undefined
+            ? args.videoUrl.trim()
+              ? { videoUrl: args.videoUrl.trim() }
+              : {}
+            : note.videoUrl
+              ? { videoUrl: note.videoUrl }
+              : {}),
+          At: effectiveCampus,
+        };
+        const beforeSnapshot = {
+          title: note.title,
+          type: note.type,
+          blockCount: beforeParsed.blocks.length,
+          plx: beforeParsed.plxMarkup,
+        };
+        const diffSummary = {
+          summaryText: `Update note "${note.title}" (${beforeParsed.blocks.length} -> ${compiled.blocks.length} blocks).`,
+          blocksAdded: Math.max(deltaBlocks, 0),
+          blocksRemoved: Math.max(-deltaBlocks, 0),
+          blocksModified: compiled.blocks.length,
+          plxPreview: compiled.plxMarkup,
+          beforePlxPreview: beforeParsed.plxMarkup,
+        };
+        const verificationReport: McpVerificationSummary = {
+          valid: compiled.verification.valid,
+          errorCount: compiled.verification.errors.length,
+          warningCount: compiled.verification.warnings.length,
+          totalBlocks: compiled.verification.summary.totalBlocks,
+          mathExpressionsChecked: compiled.verification.summary.mathExpressionsChecked,
+          mathErrors: compiled.verification.summary.mathErrors,
+          questionsCount: compiled.verification.summary.questionsCount,
+          issues: compiled.verification.issues.slice(0, 40),
+        };
+
+        if (existingPending) {
+          const nextRevision = (existingPending.revisionCount || 0) + 1;
+          const serverIntegrity = signProposalIntegrity({
+            actionType: existingPending.actionType,
+            targetCollection: existingPending.targetCollection,
+            courseId: existingPending.courseId,
+            At: existingPending.At,
+            baseHash: currentHash,
+            createdByTokenId: existingPending.createdByTokenId,
+            createdAt: existingPending.createdAt,
+          });
+
+          await store.updatePendingStagingProposal(
+            ctx,
+            existingPending.id,
+            {
+              rationale: args.rationale.trim(),
+              baseHash: currentHash,
+              proposedPayload,
+              beforeSnapshot,
+              diffSummary,
+              verificationReport,
+              serverIntegrity,
+              updatedAt: now,
+              revisionCount: nextRevision,
+            },
+            existingPending
+          );
+
+          await store.appendAuditLog({
+            eventType: 'proposal_updated',
+            tokenId: ctx.tokenId,
+            adminUid: ctx.adminUid,
+            At: effectiveCampus,
+            toolName: 'propose_note_fix',
+            targetSummary: `${existingPending.id} (rev ${nextRevision}) -> revised note ${note.id} ("${note.title}")`,
+            status: 'ok',
+            createdAt: now,
+          });
+
+          return {
+            staged: true,
+            updatedExistingProposal: true,
+            status: 'pending',
+            proposalId: existingPending.id,
+            revisionCount: nextRevision,
+            noteId: note.id,
+            courseCode: course?.code || 'UNKNOWN',
+            At: effectiveCampus,
+            baseHash: currentHash,
+            warningsCount: compiled.verification.warnings.length,
+            message:
+              'Updated existing pending note fix proposal in-place. An admin must manually inspect and approve it in the Admin Panel.',
+          };
+        }
+
         const serverIntegrity = signProposalIntegrity({
           actionType: 'update_note',
           targetCollection: 'notes',
@@ -484,10 +722,10 @@ export function createCoLearnMcpServer(
           At: effectiveCampus,
           baseHash: currentHash,
           createdByTokenId: ctx.tokenId,
-          createdAt,
+          createdAt: now,
         });
 
-        const proposalId = await store.createStagingProposal({
+        const proposalId = await store.createStagingProposal(ctx, {
           actionType: 'update_note',
           targetCollection: 'notes',
           targetDocId: note.id,
@@ -498,48 +736,17 @@ export function createCoLearnMcpServer(
           status: 'pending',
           baseHash: currentHash,
           rationale: args.rationale.trim(),
-          proposedPayload: {
-            courseId: note.courseId,
-            title: nextTitle,
-            type: nextType,
-            content: compiled.blocksJson,
-            ...(args.videoUrl !== undefined
-              ? { videoUrl: args.videoUrl.trim() }
-              : note.videoUrl
-                ? { videoUrl: note.videoUrl }
-                : {}),
-            At: effectiveCampus,
-          },
-          beforeSnapshot: {
-            title: note.title,
-            type: note.type,
-            blockCount: beforeParsed.blocks.length,
-            plx: beforeParsed.plxMarkup,
-          },
-          diffSummary: {
-            summaryText: `Update note "${note.title}" (${beforeParsed.blocks.length} -> ${compiled.blocks.length} blocks).`,
-            blocksAdded: Math.max(deltaBlocks, 0),
-            blocksRemoved: Math.max(-deltaBlocks, 0),
-            blocksModified: compiled.blocks.length,
-            plxPreview: compiled.plxMarkup,
-            beforePlxPreview: beforeParsed.plxMarkup,
-          },
-          verificationReport: {
-            valid: compiled.verification.valid,
-            errorCount: compiled.verification.errors.length,
-            warningCount: compiled.verification.warnings.length,
-            totalBlocks: compiled.verification.summary.totalBlocks,
-            mathExpressionsChecked: compiled.verification.summary.mathExpressionsChecked,
-            mathErrors: compiled.verification.summary.mathErrors,
-            questionsCount: compiled.verification.summary.questionsCount,
-            issues: compiled.verification.issues.slice(0, 40),
-          },
+          proposedPayload,
+          beforeSnapshot,
+          diffSummary,
+          verificationReport,
           createdByTokenId: ctx.tokenId,
           createdByTokenLabel: ctx.tokenLabel,
           createdByAdminUid: ctx.adminUid,
           createdByAdminName: ctx.adminUsername,
           createdByAdminLevel: ctx.adminLevel,
-          createdAt,
+          createdAt: now,
+          revisionCount: 0,
           serverIntegrity,
         });
 
@@ -551,13 +758,15 @@ export function createCoLearnMcpServer(
           toolName: 'propose_note_fix',
           targetSummary: `${proposalId} -> update note ${note.id} ("${note.title}")`,
           status: 'ok',
-          createdAt,
+          createdAt: now,
         });
 
         return {
           staged: true,
+          updatedExistingProposal: false,
           status: 'pending',
           proposalId,
+          revisionCount: 0,
           noteId: note.id,
           courseCode: course?.code || 'UNKNOWN',
           At: effectiveCampus,
@@ -581,7 +790,7 @@ export function createCoLearnMcpServer(
     {
       title: 'Propose New Past Question Sheet (Staged)',
       description:
-        'Stage a new past-question sheet with verified questions for an EXISTING course inside your campus scope. Validates MCQ structure and KaTeX expressions before staging for manual Admin Panel approval.',
+        'Stage a new past-question sheet with verified questions for an EXISTING course inside your campus scope. Automatically updates any matching pending create_question_sheet proposal in-place (unless createNew=true) instead of creating duplicate staged requests.',
       inputSchema: {
         courseId: z.string().min(1).describe('Existing Firestore course ID.'),
         semester: z.enum(['1st', '2nd']).describe('Semester for this question sheet.'),
@@ -590,6 +799,8 @@ export function createCoLearnMcpServer(
         isAvailable: z.boolean().optional().describe('Whether sheet should be active upon approval (default true).'),
         questions: z.array(QuestionInputSchema).min(1).max(150),
         rationale: z.string().min(5).max(1000).describe('Reason/source summary for this sheet.'),
+        proposalId: z.string().optional().describe('Optional pending proposal ID to revise in-place.'),
+        createNew: z.boolean().optional().describe('Set true only to force a separate new proposal.'),
       },
     },
     async (args) =>
@@ -608,8 +819,29 @@ export function createCoLearnMcpServer(
         }
 
         const effectiveAt = normalizeCampus(course.At);
-        const createdAt = new Date().toISOString();
+        const now = new Date().toISOString();
         const baseHash = computeContentHash(`new_sheet:${course.id}:${args.year}:${args.semester}`);
+
+        let existingPending: McpProposal | null = null;
+        if (args.proposalId) {
+          const byId = await store.getScopedProposalOrThrow(ctx, args.proposalId);
+          if (byId.status !== 'pending') {
+            throw new Error(`Proposal "${byId.id}" is already "${byId.status}" and cannot be edited.`);
+          }
+          if (byId.actionType !== 'create_question_sheet' || byId.courseId !== course.id) {
+            throw new Error(`Proposal "${byId.id}" is not a pending create_question_sheet for course ${course.code}.`);
+          }
+          existingPending = byId;
+        } else if (!args.createNew) {
+          existingPending = await store.findPendingProposalForTarget(ctx, {
+            actionType: 'create_question_sheet',
+            courseId: course.id,
+            year: args.year,
+            semester: args.semester,
+            academicLevel: args.academicLevel,
+          });
+        }
+
         const normalizedQuestions = args.questions.map((q, idx) => ({
           id: `q_mcp_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
           courseId: course.id,
@@ -618,8 +850,76 @@ export function createCoLearnMcpServer(
           incorrectAnswers: q.incorrectAnswers.map((a) => a.trim()),
           explanation: (q.explanation || '').trim(),
           order: idx + 1,
-          createdAt,
+          createdAt: now,
         }));
+
+        const proposedPayload = {
+          courseId: course.id,
+          semester: args.semester,
+          academicLevel: args.academicLevel.trim(),
+          year: args.year.trim(),
+          isAvailable: args.isAvailable ?? true,
+          At: effectiveAt,
+          questions: normalizedQuestions,
+        };
+        const diffSummary = {
+          summaryText: `New ${args.year.trim()} (${args.semester} sem) past question sheet with ${normalizedQuestions.length} question(s) for ${course.code}.`,
+          questionsAffected: normalizedQuestions.length,
+        };
+
+        if (existingPending) {
+          const nextRevision = (existingPending.revisionCount || 0) + 1;
+          const serverIntegrity = signProposalIntegrity({
+            actionType: existingPending.actionType,
+            targetCollection: existingPending.targetCollection,
+            courseId: existingPending.courseId,
+            At: existingPending.At,
+            baseHash,
+            createdByTokenId: existingPending.createdByTokenId,
+            createdAt: existingPending.createdAt,
+          });
+
+          await store.updatePendingStagingProposal(
+            ctx,
+            existingPending.id,
+            {
+              rationale: args.rationale.trim(),
+              baseHash,
+              proposedPayload,
+              diffSummary,
+              verificationReport: verification,
+              serverIntegrity,
+              updatedAt: now,
+              revisionCount: nextRevision,
+            },
+            existingPending
+          );
+
+          await store.appendAuditLog({
+            eventType: 'proposal_updated',
+            tokenId: ctx.tokenId,
+            adminUid: ctx.adminUid,
+            At: effectiveAt,
+            toolName: 'propose_question_sheet_create',
+            targetSummary: `${existingPending.id} (rev ${nextRevision}) -> revised sheet ${course.code} (${args.year})`,
+            status: 'ok',
+            createdAt: now,
+          });
+
+          return {
+            staged: true,
+            updatedExistingProposal: true,
+            status: 'pending',
+            proposalId: existingPending.id,
+            revisionCount: nextRevision,
+            courseCode: course.code,
+            At: effectiveAt,
+            questionsCount: normalizedQuestions.length,
+            warningsCount: verification.warningCount,
+            message:
+              'Updated existing pending question sheet proposal in-place. An admin must manually approve it in Admin Panel -> MCP Crosscheck.',
+          };
+        }
 
         const serverIntegrity = signProposalIntegrity({
           actionType: 'create_question_sheet',
@@ -628,10 +928,10 @@ export function createCoLearnMcpServer(
           At: effectiveAt,
           baseHash,
           createdByTokenId: ctx.tokenId,
-          createdAt,
+          createdAt: now,
         });
 
-        const proposalId = await store.createStagingProposal({
+        const proposalId = await store.createStagingProposal(ctx, {
           actionType: 'create_question_sheet',
           targetCollection: 'questionSheets',
           targetDocId: null,
@@ -642,27 +942,17 @@ export function createCoLearnMcpServer(
           status: 'pending',
           baseHash,
           rationale: args.rationale.trim(),
-          proposedPayload: {
-            courseId: course.id,
-            semester: args.semester,
-            academicLevel: args.academicLevel.trim(),
-            year: args.year.trim(),
-            isAvailable: args.isAvailable ?? true,
-            At: effectiveAt,
-            questions: normalizedQuestions,
-          },
+          proposedPayload,
           beforeSnapshot: null,
-          diffSummary: {
-            summaryText: `New ${args.year.trim()} (${args.semester} sem) past question sheet with ${normalizedQuestions.length} question(s) for ${course.code}.`,
-            questionsAffected: normalizedQuestions.length,
-          },
+          diffSummary,
           verificationReport: verification,
           createdByTokenId: ctx.tokenId,
           createdByTokenLabel: ctx.tokenLabel,
           createdByAdminUid: ctx.adminUid,
           createdByAdminName: ctx.adminUsername,
           createdByAdminLevel: ctx.adminLevel,
-          createdAt,
+          createdAt: now,
+          revisionCount: 0,
           serverIntegrity,
         });
 
@@ -674,13 +964,15 @@ export function createCoLearnMcpServer(
           toolName: 'propose_question_sheet_create',
           targetSummary: `${proposalId} -> new sheet ${course.code} (${args.year})`,
           status: 'ok',
-          createdAt,
+          createdAt: now,
         });
 
         return {
           staged: true,
+          updatedExistingProposal: false,
           status: 'pending',
           proposalId,
+          revisionCount: 0,
           courseCode: course.code,
           At: effectiveAt,
           questionsCount: normalizedQuestions.length,
@@ -696,7 +988,7 @@ export function createCoLearnMcpServer(
     {
       title: 'Propose Past Question Fixes or Additions (Staged)',
       description:
-        'Stage targeted fixes to existing questions or append new questions to an existing question sheet inside your campus scope. Validates KaTeX & options and stages in Admin Panel approval queue.',
+        'Stage targeted fixes to existing questions or append new questions to an existing question sheet inside your campus scope. If a matching pending proposal already exists for this sheetId & mode (or proposalId is passed), it updates/merges into that pending proposal in-place instead of creating duplicates.',
       inputSchema: {
         sheetId: z.string().min(1).describe('Existing QuestionSheet document ID.'),
         mode: z.enum(['add_questions', 'update_questions']).describe('Operation type on the sheet.'),
@@ -717,6 +1009,12 @@ export function createCoLearnMcpServer(
           .max(150),
         expectedBaseHash: z.string().optional().describe('Optional optimistic baseHash of current sheet questions.'),
         rationale: z.string().min(5).max(1000).describe('Summary of fixes or new questions.'),
+        proposalId: z.string().optional().describe('Optional pending proposal ID to revise in-place.'),
+        replaceExisting: z
+          .boolean()
+          .optional()
+          .describe('When updating an existing pending update_questions proposal, replace its staged question patches instead of merging by questionId (default false).'),
+        createNew: z.boolean().optional().describe('Set true only to force a separate new proposal.'),
       },
     },
     async (args) =>
@@ -731,7 +1029,26 @@ export function createCoLearnMcpServer(
           );
         }
 
-        const createdAt = new Date().toISOString();
+        const actionType = args.mode === 'add_questions' ? 'add_questions' : 'update_questions';
+        let existingPending: McpProposal | null = null;
+        if (args.proposalId) {
+          const byId = await store.getScopedProposalOrThrow(ctx, args.proposalId);
+          if (byId.status !== 'pending') {
+            throw new Error(`Proposal "${byId.id}" is already "${byId.status}" and cannot be edited.`);
+          }
+          if (byId.actionType !== actionType || byId.targetDocId !== sheet.id) {
+            throw new Error(`Proposal "${byId.id}" is not a pending ${actionType} for sheet "${sheet.id}".`);
+          }
+          existingPending = byId;
+        } else if (!args.createNew) {
+          existingPending = await store.findPendingProposalForTarget(ctx, {
+            actionType,
+            courseId: sheet.courseId,
+            targetDocId: sheet.id,
+          });
+        }
+
+        const now = new Date().toISOString();
         let nextQuestions: Question[] = [];
         let changedItems: Question[] = [];
         const beforeItems: Question[] = [];
@@ -754,18 +1071,38 @@ export function createCoLearnMcpServer(
               explanation: (q.explanation || '').trim(),
               order: nextOrder++,
               authorId: ctx.adminUid,
-              createdAt,
+              createdAt: now,
             };
           });
           changedItems = added;
           nextQuestions = [...existingQuestions, ...added];
         } else {
-          const patchById = new Map<string, (typeof args.questions)[number]>();
+          const patchById = new Map<string, Partial<Question>>();
+          if (existingPending && !args.replaceExisting) {
+            const prevChanged: Question[] = Array.isArray(existingPending.proposedPayload?.changedQuestions)
+              ? existingPending.proposedPayload.changedQuestions
+              : [];
+            for (const prevQ of prevChanged) {
+              if (prevQ.id) {
+                patchById.set(prevQ.id, prevQ);
+              }
+            }
+          }
+
           for (const item of args.questions) {
             if (!item.questionId) {
               throw new Error('Every item in update_questions mode requires questionId.');
             }
-            patchById.set(item.questionId, item);
+            const prior = patchById.get(item.questionId) || {};
+            patchById.set(item.questionId, {
+              ...prior,
+              ...(item.text !== undefined ? { text: item.text.trim() } : {}),
+              ...(item.correctAnswer !== undefined ? { correctAnswer: item.correctAnswer.trim() } : {}),
+              ...(item.incorrectAnswers !== undefined
+                ? { incorrectAnswers: item.incorrectAnswers.map((a) => a.trim()) }
+                : {}),
+              ...(item.explanation !== undefined ? { explanation: item.explanation.trim() } : {}),
+            });
           }
 
           const foundIds = new Set<string>();
@@ -809,7 +1146,83 @@ export function createCoLearnMcpServer(
           );
         }
 
-        const actionType = args.mode === 'add_questions' ? 'add_questions' : 'update_questions';
+        const proposedPayload = {
+          sheetId: sheet.id,
+          courseId: sheet.courseId,
+          year: sheet.year,
+          semester: sheet.semester,
+          mode: args.mode,
+          changedQuestions: changedItems,
+          fullQuestionsList: nextQuestions,
+        };
+        const beforeSnapshot = {
+          questionsCount: existingQuestions.length,
+          beforeQuestions: beforeItems,
+        };
+        const diffSummary = {
+          summaryText:
+            args.mode === 'add_questions'
+              ? `Add ${changedItems.length} question(s) to ${course?.code || sheet.courseId} (${sheet.year}).`
+              : `Update ${changedItems.length} question(s) in ${course?.code || sheet.courseId} (${sheet.year}).`,
+          questionsAffected: changedItems.length,
+        };
+
+        if (existingPending) {
+          const nextRevision = (existingPending.revisionCount || 0) + 1;
+          const serverIntegrity = signProposalIntegrity({
+            actionType: existingPending.actionType,
+            targetCollection: existingPending.targetCollection,
+            courseId: existingPending.courseId,
+            At: existingPending.At,
+            baseHash: currentHash,
+            createdByTokenId: existingPending.createdByTokenId,
+            createdAt: existingPending.createdAt,
+          });
+
+          await store.updatePendingStagingProposal(
+            ctx,
+            existingPending.id,
+            {
+              rationale: args.rationale.trim(),
+              baseHash: currentHash,
+              proposedPayload,
+              beforeSnapshot,
+              diffSummary,
+              verificationReport: verification,
+              serverIntegrity,
+              updatedAt: now,
+              revisionCount: nextRevision,
+            },
+            existingPending
+          );
+
+          await store.appendAuditLog({
+            eventType: 'proposal_updated',
+            tokenId: ctx.tokenId,
+            adminUid: ctx.adminUid,
+            At: effectiveCampus,
+            toolName: 'propose_questions_update_or_add',
+            targetSummary: `${existingPending.id} (rev ${nextRevision}) -> ${actionType} on sheet ${sheet.id} (${changedItems.length} items)`,
+            status: 'ok',
+            createdAt: now,
+          });
+
+          return {
+            staged: true,
+            updatedExistingProposal: true,
+            status: 'pending',
+            proposalId: existingPending.id,
+            revisionCount: nextRevision,
+            sheetId: sheet.id,
+            courseCode: course?.code || 'UNKNOWN',
+            At: effectiveCampus,
+            questionsAffected: changedItems.length,
+            warningsCount: verification.warningCount,
+            message:
+              'Updated existing pending question proposal in-place. An admin must manually approve it in Admin Panel -> MCP Crosscheck.',
+          };
+        }
+
         const serverIntegrity = signProposalIntegrity({
           actionType,
           targetCollection: 'questionSheets',
@@ -817,10 +1230,10 @@ export function createCoLearnMcpServer(
           At: effectiveCampus,
           baseHash: currentHash,
           createdByTokenId: ctx.tokenId,
-          createdAt,
+          createdAt: now,
         });
 
-        const proposalId = await store.createStagingProposal({
+        const proposalId = await store.createStagingProposal(ctx, {
           actionType,
           targetCollection: 'questionSheets',
           targetDocId: sheet.id,
@@ -831,33 +1244,17 @@ export function createCoLearnMcpServer(
           status: 'pending',
           baseHash: currentHash,
           rationale: args.rationale.trim(),
-          proposedPayload: {
-            sheetId: sheet.id,
-            courseId: sheet.courseId,
-            year: sheet.year,
-            semester: sheet.semester,
-            mode: args.mode,
-            changedQuestions: changedItems,
-            fullQuestionsList: nextQuestions,
-          },
-          beforeSnapshot: {
-            questionsCount: existingQuestions.length,
-            beforeQuestions: beforeItems,
-          },
-          diffSummary: {
-            summaryText:
-              args.mode === 'add_questions'
-                ? `Add ${changedItems.length} question(s) to ${course?.code || sheet.courseId} (${sheet.year}).`
-                : `Update ${changedItems.length} question(s) in ${course?.code || sheet.courseId} (${sheet.year}).`,
-            questionsAffected: changedItems.length,
-          },
+          proposedPayload,
+          beforeSnapshot,
+          diffSummary,
           verificationReport: verification,
           createdByTokenId: ctx.tokenId,
           createdByTokenLabel: ctx.tokenLabel,
           createdByAdminUid: ctx.adminUid,
           createdByAdminName: ctx.adminUsername,
           createdByAdminLevel: ctx.adminLevel,
-          createdAt,
+          createdAt: now,
+          revisionCount: 0,
           serverIntegrity,
         });
 
@@ -869,13 +1266,15 @@ export function createCoLearnMcpServer(
           toolName: 'propose_questions_update_or_add',
           targetSummary: `${proposalId} -> ${actionType} on sheet ${sheet.id} (${changedItems.length} items)`,
           status: 'ok',
-          createdAt,
+          createdAt: now,
         });
 
         return {
           staged: true,
+          updatedExistingProposal: false,
           status: 'pending',
           proposalId,
+          revisionCount: 0,
           sheetId: sheet.id,
           courseCode: course?.code || 'UNKNOWN',
           At: effectiveCampus,
@@ -883,6 +1282,590 @@ export function createCoLearnMcpServer(
           warningsCount: verification.warningCount,
           message:
             'Question proposal staged in mcp_proposals. An admin must manually approve it in Admin Panel -> MCP Crosscheck before updating live questions.',
+        };
+      })
+  );
+
+  server.registerTool(
+    'update_pending_proposal',
+    {
+      title: 'Update Pending Staged Proposal In-Place',
+      description:
+        'Modify an existing pending staged proposal directly (for either notes or question sheets) instead of creating a duplicate proposal. Use get_mcp_proposal first if you want to inspect the current staged payload/errors.',
+      inputSchema: {
+        proposalId: z.string().min(1).describe('ID of the pending staged proposal to revise.'),
+        rationale: z.string().min(5).max(1000).optional().describe('Updated rationale (defaults to existing).'),
+        // Note proposal fields
+        title: z.string().min(2).max(200).optional().describe('For note proposals: updated title.'),
+        type: z.enum(['lecture', 'past_question', 'cbt']).optional().describe('For note proposals: updated note category.'),
+        content: z
+          .string()
+          .min(10)
+          .optional()
+          .describe('For note proposals: complete revised PLX v4.0 markup (<PLX>...</PLX>) or NoteBlock[] JSON.'),
+        videoUrl: z.string().optional().describe('For note proposals: updated video URL (empty string clears it).'),
+        // Question proposal fields
+        semester: z.enum(['1st', '2nd']).optional().describe('For create_question_sheet proposals: updated semester.'),
+        academicLevel: z.string().min(2).max(16).optional().describe('For create_question_sheet proposals: updated level.'),
+        year: z.string().min(4).max(24).optional().describe('For create_question_sheet proposals: updated exam year.'),
+        isAvailable: z.boolean().optional().describe('For create_question_sheet proposals: updated availability.'),
+        questionMutationMode: z
+          .enum(['patch_or_add', 'replace', 'remove'])
+          .optional()
+          .describe(
+            'How to apply `questions`: patch_or_add (default: matches by questionId or 1-based order to patch fields, or appends new questions), replace (replaces staged questions list), or remove (deletes matching questionId/order).'
+          ),
+        questions: z
+          .array(
+            z.object({
+              questionId: z.string().optional().describe('Question ID to update/remove.'),
+              order: z.number().int().min(1).optional().describe('1-based order fallback to match a staged question.'),
+              text: z.string().optional(),
+              correctAnswer: z.string().optional(),
+              incorrectAnswers: z.array(z.string()).optional(),
+              explanation: z.string().optional(),
+            })
+          )
+          .max(150)
+          .optional()
+          .describe('Question revisions, additions, or removals for question sheet proposals.'),
+      },
+    },
+    async (args) =>
+      auditAndRun('update_pending_proposal', `proposalId=${args.proposalId}`, async () => {
+        const existing = await store.getScopedProposalOrThrow(ctx, args.proposalId);
+        if (existing.status !== 'pending') {
+          throw new Error(
+            `Proposal "${existing.id}" has status "${existing.status}" and can no longer be modified.`
+          );
+        }
+
+        const now = new Date().toISOString();
+        const nextRevision = (existing.revisionCount || 0) + 1;
+        const nextRationale = (args.rationale || existing.rationale || 'Revised pending proposal').trim();
+
+        if (existing.targetCollection === 'notes') {
+          const prevPayload = existing.proposedPayload || {};
+          const nextType = args.type || (prevPayload.type as 'lecture' | 'past_question' | 'cbt') || 'lecture';
+          const nextTitle = (args.title || prevPayload.title || '').trim();
+          const rawNextContent =
+            args.content !== undefined
+              ? args.content
+              : typeof prevPayload.content === 'string'
+                ? prevPayload.content
+                : '';
+
+          if (!nextTitle || !rawNextContent) {
+            throw new Error('Note proposal cannot have empty title or content.');
+          }
+
+          const compiled = compileNoteInputToBlocks(rawNextContent, nextType);
+          if (!compiled.verification.valid) {
+            throw new Error(
+              `Revised note failed PLX/KaTeX verification with ${compiled.verification.errors.length} error(s):\n` +
+                compiled.verification.errors
+                  .slice(0, 10)
+                  .map((e) => `[Line ${e.line}] ${e.code}: ${e.message}`)
+                  .join('\n')
+            );
+          }
+
+          let nextBaseHash = existing.baseHash;
+          let nextBeforeSnapshot = existing.beforeSnapshot ?? null;
+          let diffSummary: McpProposal['diffSummary'];
+
+          if (existing.actionType === 'update_note' && existing.targetDocId) {
+            const { note, effectiveCampus } = await store.getScopedNoteOrThrow(ctx, existing.targetDocId);
+            nextBaseHash = computeContentHash(note.content);
+            const beforeParsed = parseStoredNoteContent(note.content);
+            const deltaBlocks = compiled.blocks.length - beforeParsed.blocks.length;
+            nextBeforeSnapshot = {
+              title: note.title,
+              type: note.type,
+              blockCount: beforeParsed.blocks.length,
+              plx: beforeParsed.plxMarkup,
+            };
+            diffSummary = {
+              summaryText: `Update note "${note.title}" (${beforeParsed.blocks.length} -> ${compiled.blocks.length} blocks, Rev ${nextRevision}).`,
+              blocksAdded: Math.max(deltaBlocks, 0),
+              blocksRemoved: Math.max(-deltaBlocks, 0),
+              blocksModified: compiled.blocks.length,
+              plxPreview: compiled.plxMarkup,
+              beforePlxPreview: beforeParsed.plxMarkup,
+            };
+
+            const nextVideoUrl =
+              args.videoUrl !== undefined ? args.videoUrl.trim() : prevPayload.videoUrl;
+            const proposedPayload = {
+              courseId: existing.courseId,
+              title: nextTitle,
+              type: nextType,
+              content: compiled.blocksJson,
+              ...(nextVideoUrl ? { videoUrl: nextVideoUrl } : {}),
+              At: effectiveCampus,
+            };
+            const verificationReport: McpVerificationSummary = {
+              valid: compiled.verification.valid,
+              errorCount: compiled.verification.errors.length,
+              warningCount: compiled.verification.warnings.length,
+              totalBlocks: compiled.verification.summary.totalBlocks,
+              mathExpressionsChecked: compiled.verification.summary.mathExpressionsChecked,
+              mathErrors: compiled.verification.summary.mathErrors,
+              questionsCount: compiled.verification.summary.questionsCount,
+              issues: compiled.verification.issues.slice(0, 40),
+            };
+            const serverIntegrity = signProposalIntegrity({
+              actionType: existing.actionType,
+              targetCollection: existing.targetCollection,
+              courseId: existing.courseId,
+              At: existing.At,
+              baseHash: nextBaseHash,
+              createdByTokenId: existing.createdByTokenId,
+              createdAt: existing.createdAt,
+            });
+
+            await store.updatePendingStagingProposal(
+              ctx,
+              existing.id,
+              {
+                rationale: nextRationale,
+                baseHash: nextBaseHash,
+                proposedPayload,
+                beforeSnapshot: nextBeforeSnapshot,
+                diffSummary,
+                verificationReport,
+                serverIntegrity,
+                updatedAt: now,
+                revisionCount: nextRevision,
+              },
+              existing
+            );
+
+            await store.appendAuditLog({
+              eventType: 'proposal_updated',
+              tokenId: ctx.tokenId,
+              adminUid: ctx.adminUid,
+              At: existing.At,
+              toolName: 'update_pending_proposal',
+              targetSummary: `${existing.id} (rev ${nextRevision}) -> update_note "${nextTitle}"`,
+              status: 'ok',
+              createdAt: now,
+            });
+
+            return {
+              updated: true,
+              status: 'pending',
+              proposalId: existing.id,
+              revisionCount: nextRevision,
+              actionType: existing.actionType,
+              courseCode: existing.courseCode,
+              blockCount: compiled.blocks.length,
+              warningsCount: compiled.verification.warnings.length,
+              message: `Pending proposal ${existing.id} updated (Rev ${nextRevision}).`,
+            };
+          } else {
+            nextBaseHash = computeContentHash(`new:${existing.courseId}:${nextTitle}`);
+            diffSummary = {
+              summaryText: `New ${nextType} note "${nextTitle}" (${compiled.blocks.length} blocks, Rev ${nextRevision}) for ${existing.courseCode}.`,
+              blocksAdded: compiled.blocks.length,
+              blocksRemoved: 0,
+              blocksModified: 0,
+              plxPreview: compiled.plxMarkup,
+            };
+            const nextVideoUrl =
+              args.videoUrl !== undefined ? args.videoUrl.trim() : prevPayload.videoUrl;
+            const proposedPayload = {
+              courseId: existing.courseId,
+              title: nextTitle,
+              type: nextType,
+              content: compiled.blocksJson,
+              ...(nextVideoUrl ? { videoUrl: nextVideoUrl } : {}),
+              At: existing.At,
+            };
+            const verificationReport: McpVerificationSummary = {
+              valid: compiled.verification.valid,
+              errorCount: compiled.verification.errors.length,
+              warningCount: compiled.verification.warnings.length,
+              totalBlocks: compiled.verification.summary.totalBlocks,
+              mathExpressionsChecked: compiled.verification.summary.mathExpressionsChecked,
+              mathErrors: compiled.verification.summary.mathErrors,
+              questionsCount: compiled.verification.summary.questionsCount,
+              issues: compiled.verification.issues.slice(0, 40),
+            };
+            const serverIntegrity = signProposalIntegrity({
+              actionType: existing.actionType,
+              targetCollection: existing.targetCollection,
+              courseId: existing.courseId,
+              At: existing.At,
+              baseHash: nextBaseHash,
+              createdByTokenId: existing.createdByTokenId,
+              createdAt: existing.createdAt,
+            });
+
+            await store.updatePendingStagingProposal(
+              ctx,
+              existing.id,
+              {
+                rationale: nextRationale,
+                baseHash: nextBaseHash,
+                proposedPayload,
+                diffSummary,
+                verificationReport,
+                serverIntegrity,
+                updatedAt: now,
+                revisionCount: nextRevision,
+              },
+              existing
+            );
+
+            await store.appendAuditLog({
+              eventType: 'proposal_updated',
+              tokenId: ctx.tokenId,
+              adminUid: ctx.adminUid,
+              At: existing.At,
+              toolName: 'update_pending_proposal',
+              targetSummary: `${existing.id} (rev ${nextRevision}) -> create_note "${nextTitle}"`,
+              status: 'ok',
+              createdAt: now,
+            });
+
+            return {
+              updated: true,
+              status: 'pending',
+              proposalId: existing.id,
+              revisionCount: nextRevision,
+              actionType: existing.actionType,
+              courseCode: existing.courseCode,
+              blockCount: compiled.blocks.length,
+              warningsCount: compiled.verification.warnings.length,
+              message: `Pending proposal ${existing.id} updated (Rev ${nextRevision}).`,
+            };
+          }
+        }
+
+        // QUESTION SHEET PROPOSALS
+        const prevPayload = existing.proposedPayload || {};
+        const mutationMode = args.questionMutationMode || 'patch_or_add';
+        const inputQs = args.questions;
+
+        const mutateQuestionsList = (currentList: Question[], sheetIdForNew: string): Question[] => {
+          if (!inputQs) return currentList;
+          if (mutationMode === 'replace') {
+            if (inputQs.length === 0) {
+              throw new Error('Cannot replace staged questions with an empty array.');
+            }
+            return inputQs.map((q, idx) => {
+              if (!q.text || !q.correctAnswer || !Array.isArray(q.incorrectAnswers) || q.incorrectAnswers.length === 0) {
+                throw new Error(
+                  `Question at index ${idx} in replace mode requires text, correctAnswer, and at least 1 incorrectAnswer.`
+                );
+              }
+              return {
+                id: q.questionId || `q_mcp_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
+                sheetId: sheetIdForNew,
+                courseId: existing.courseId,
+                text: q.text.trim(),
+                correctAnswer: q.correctAnswer.trim(),
+                incorrectAnswers: q.incorrectAnswers.map((a) => a.trim()),
+                explanation: (q.explanation || '').trim(),
+                order: q.order || idx + 1,
+                authorId: ctx.adminUid,
+                createdAt: now,
+              };
+            });
+          }
+
+          if (mutationMode === 'remove') {
+            const removeIds = new Set(inputQs.map((q) => q.questionId).filter(Boolean) as string[]);
+            const removeOrders = new Set(inputQs.map((q) => q.order).filter((o): o is number => typeof o === 'number'));
+            if (removeIds.size === 0 && removeOrders.size === 0) {
+              throw new Error('In remove mode, provide questionId or order on items to remove.');
+            }
+            const remaining = currentList.filter(
+              (q) => !(q.id && removeIds.has(q.id)) && !(q.order && removeOrders.has(q.order))
+            );
+            if (remaining.length === 0) {
+              throw new Error('Cannot remove all questions from a pending proposal.');
+            }
+            return remaining;
+          }
+
+          // patch_or_add
+          const updated = [...currentList];
+          for (const patch of inputQs) {
+            const matchIdx = updated.findIndex(
+              (q) =>
+                (patch.questionId && q.id === patch.questionId) ||
+                (typeof patch.order === 'number' && q.order === patch.order)
+            );
+            if (matchIdx >= 0) {
+              const target = updated[matchIdx];
+              updated[matchIdx] = {
+                ...target,
+                text: patch.text !== undefined ? patch.text.trim() : target.text,
+                correctAnswer:
+                  patch.correctAnswer !== undefined ? patch.correctAnswer.trim() : target.correctAnswer,
+                incorrectAnswers:
+                  patch.incorrectAnswers !== undefined
+                    ? patch.incorrectAnswers.map((a) => a.trim())
+                    : target.incorrectAnswers,
+                explanation:
+                  patch.explanation !== undefined ? patch.explanation.trim() : target.explanation || '',
+              };
+            } else {
+              if (
+                !patch.text ||
+                !patch.correctAnswer ||
+                !Array.isArray(patch.incorrectAnswers) ||
+                patch.incorrectAnswers.length === 0
+              ) {
+                throw new Error(
+                  patch.questionId
+                    ? `Question "${patch.questionId}" was not found in pending proposal "${existing.id}". Provide full fields to add it.`
+                    : 'New question in patch_or_add mode requires text, correctAnswer, and at least 1 incorrectAnswer.'
+                );
+              }
+              const nextOrder =
+                patch.order || updated.reduce((max, item) => Math.max(max, item.order || 0), 0) + 1;
+              updated.push({
+                id: patch.questionId || `q_mcp_${Date.now()}_${nextOrder}_${Math.random().toString(36).slice(2, 7)}`,
+                sheetId: sheetIdForNew,
+                courseId: existing.courseId,
+                text: patch.text.trim(),
+                correctAnswer: patch.correctAnswer.trim(),
+                incorrectAnswers: patch.incorrectAnswers.map((a) => a.trim()),
+                explanation: (patch.explanation || '').trim(),
+                order: nextOrder,
+                authorId: ctx.adminUid,
+                createdAt: now,
+              });
+            }
+          }
+          return updated;
+        };
+
+        if (existing.actionType === 'create_question_sheet') {
+          const currentQs: Question[] = Array.isArray(prevPayload.questions) ? prevPayload.questions : [];
+          const nextQuestions = mutateQuestionsList(currentQs, '').map((q, idx) => ({
+            ...q,
+            order: q.order || idx + 1,
+          }));
+          const verification = buildQuestionVerificationReport(nextQuestions);
+          if (!verification.valid) {
+            throw new Error(
+              `Revised questions failed verification with ${verification.errorCount} error(s):\n` +
+                verification.issues
+                  .filter((i) => i.severity === 'error')
+                  .slice(0, 10)
+                  .map((i) => i.message)
+                  .join('\n')
+            );
+          }
+
+          const nextSemester = args.semester || prevPayload.semester || '1st';
+          const nextLevel = (args.academicLevel || prevPayload.academicLevel || '100').trim();
+          const nextYear = (args.year || prevPayload.year || String(new Date().getFullYear())).trim();
+          const nextAvailable = args.isAvailable ?? prevPayload.isAvailable ?? true;
+          const nextBaseHash = computeContentHash(`new_sheet:${existing.courseId}:${nextYear}:${nextSemester}`);
+
+          const proposedPayload = {
+            courseId: existing.courseId,
+            semester: nextSemester,
+            academicLevel: nextLevel,
+            year: nextYear,
+            isAvailable: nextAvailable,
+            At: existing.At,
+            questions: nextQuestions,
+          };
+          const diffSummary = {
+            summaryText: `New ${nextYear} (${nextSemester} sem) past question sheet with ${nextQuestions.length} question(s) for ${existing.courseCode} (Rev ${nextRevision}).`,
+            questionsAffected: nextQuestions.length,
+          };
+          const serverIntegrity = signProposalIntegrity({
+            actionType: existing.actionType,
+            targetCollection: existing.targetCollection,
+            courseId: existing.courseId,
+            At: existing.At,
+            baseHash: nextBaseHash,
+            createdByTokenId: existing.createdByTokenId,
+            createdAt: existing.createdAt,
+          });
+
+          await store.updatePendingStagingProposal(
+            ctx,
+            existing.id,
+            {
+              rationale: nextRationale,
+              baseHash: nextBaseHash,
+              proposedPayload,
+              diffSummary,
+              verificationReport: verification,
+              serverIntegrity,
+              updatedAt: now,
+              revisionCount: nextRevision,
+            },
+            existing
+          );
+
+          await store.appendAuditLog({
+            eventType: 'proposal_updated',
+            tokenId: ctx.tokenId,
+            adminUid: ctx.adminUid,
+            At: existing.At,
+            toolName: 'update_pending_proposal',
+            targetSummary: `${existing.id} (rev ${nextRevision}) -> create_question_sheet (${nextQuestions.length} questions)`,
+            status: 'ok',
+            createdAt: now,
+          });
+
+          return {
+            updated: true,
+            status: 'pending',
+            proposalId: existing.id,
+            revisionCount: nextRevision,
+            actionType: existing.actionType,
+            courseCode: existing.courseCode,
+            questionsCount: nextQuestions.length,
+            warningsCount: verification.warningCount,
+            message: `Pending proposal ${existing.id} updated (Rev ${nextRevision}).`,
+          };
+        }
+
+        // add_questions or update_questions on an existing sheet
+        if (!existing.targetDocId) {
+          throw new Error(`Proposal "${existing.id}" is missing targetDocId for question sheet.`);
+        }
+        const { sheet, questions: liveQuestions, course } = await store.getScopedSheetOrThrow(
+          ctx,
+          existing.targetDocId
+        );
+        const currentChanged: Question[] = Array.isArray(prevPayload.changedQuestions)
+          ? prevPayload.changedQuestions
+          : [];
+        const nextChanged = mutateQuestionsList(currentChanged, sheet.id);
+
+        let fullQuestionsList: Question[] = [];
+        const beforeItems: Question[] = [];
+        if (existing.actionType === 'add_questions') {
+          let nextOrder = liveQuestions.length + 1;
+          const normalizedAdded = nextChanged.map((q) => ({
+            ...q,
+            sheetId: sheet.id,
+            courseId: sheet.courseId,
+            order: q.order || nextOrder++,
+          }));
+          fullQuestionsList = [...liveQuestions, ...normalizedAdded];
+        } else {
+          const patchById = new Map<string, Question>();
+          for (const cq of nextChanged) {
+            if (!cq.id) {
+              throw new Error('Every changed question in an update_questions proposal must have a valid question id.');
+            }
+            patchById.set(cq.id, cq);
+          }
+          const foundIds = new Set<string>();
+          fullQuestionsList = liveQuestions.map((lq) => {
+            const patch = patchById.get(lq.id);
+            if (!patch) return lq;
+            foundIds.add(lq.id);
+            beforeItems.push(lq);
+            return {
+              ...lq,
+              text: patch.text,
+              correctAnswer: patch.correctAnswer,
+              incorrectAnswers: patch.incorrectAnswers,
+              explanation: patch.explanation || '',
+            };
+          });
+          for (const reqId of patchById.keys()) {
+            if (!foundIds.has(reqId)) {
+              throw new Error(`Question ID "${reqId}" was not found in live sheet "${sheet.id}".`);
+            }
+          }
+        }
+
+        const verification = buildQuestionVerificationReport(nextChanged);
+        if (!verification.valid) {
+          throw new Error(
+            `Revised questions failed verification with ${verification.errorCount} error(s):\n` +
+              verification.issues
+                .filter((i) => i.severity === 'error')
+                .slice(0, 10)
+                .map((i) => i.message)
+                .join('\n')
+          );
+        }
+
+        const currentHash = computeContentHash(liveQuestions);
+        const proposedPayload = {
+          sheetId: sheet.id,
+          courseId: sheet.courseId,
+          year: sheet.year,
+          semester: sheet.semester,
+          mode: existing.actionType,
+          changedQuestions: nextChanged,
+          fullQuestionsList,
+        };
+        const beforeSnapshot = {
+          questionsCount: liveQuestions.length,
+          beforeQuestions: beforeItems,
+        };
+        const diffSummary = {
+          summaryText:
+            existing.actionType === 'add_questions'
+              ? `Add ${nextChanged.length} question(s) to ${course?.code || sheet.courseId} (${sheet.year}, Rev ${nextRevision}).`
+              : `Update ${nextChanged.length} question(s) in ${course?.code || sheet.courseId} (${sheet.year}, Rev ${nextRevision}).`,
+          questionsAffected: nextChanged.length,
+        };
+        const serverIntegrity = signProposalIntegrity({
+          actionType: existing.actionType,
+          targetCollection: existing.targetCollection,
+          courseId: existing.courseId,
+          At: existing.At,
+          baseHash: currentHash,
+          createdByTokenId: existing.createdByTokenId,
+          createdAt: existing.createdAt,
+        });
+
+        await store.updatePendingStagingProposal(
+          ctx,
+          existing.id,
+          {
+            rationale: nextRationale,
+            baseHash: currentHash,
+            proposedPayload,
+            beforeSnapshot,
+            diffSummary,
+            verificationReport: verification,
+            serverIntegrity,
+            updatedAt: now,
+            revisionCount: nextRevision,
+          },
+          existing
+        );
+
+        await store.appendAuditLog({
+          eventType: 'proposal_updated',
+          tokenId: ctx.tokenId,
+          adminUid: ctx.adminUid,
+          At: existing.At,
+          toolName: 'update_pending_proposal',
+          targetSummary: `${existing.id} (rev ${nextRevision}) -> ${existing.actionType} on sheet ${sheet.id} (${nextChanged.length} items)`,
+          status: 'ok',
+          createdAt: now,
+        });
+
+        return {
+          updated: true,
+          status: 'pending',
+          proposalId: existing.id,
+          revisionCount: nextRevision,
+          actionType: existing.actionType,
+          sheetId: sheet.id,
+          courseCode: existing.courseCode,
+          questionsAffected: nextChanged.length,
+          warningsCount: verification.warningCount,
+          message: `Pending proposal ${existing.id} updated (Rev ${nextRevision}).`,
         };
       })
   );
@@ -1051,11 +2034,12 @@ export function createCoLearnMcpServer(
               `Audit and crosscheck all notes and past questions for CoLearn course "${courseId}".`,
               'Follow this workflow:',
               '1. Read `colearn://scope` and `colearn://plx-standard` to respect campus scope and PLX v4.0 / KaTeX rules (no \\ce{}, single-line $...$, CSV <TABLE>).',
-              '2. Run `audit_plx_and_latex` with `courseId`, `includeAutoHealPreview: true`, and `onlyWithIssues: false`.',
-              '3. Run `crosscheck_questions_against_notes` for the same `courseId`.',
-              '4. Inspect affected notes via `get_course_bundle` so you preserve `baseHash`.',
-              '5. For every note needing LaTeX, formatting, or accuracy repairs, submit a minimal `propose_note_fix` (passing `expectedBaseHash` and clear `rationale`). Do NOT attempt to create courses.',
-              '6. Summarize all staged proposal IDs so the admin can approve them in the Admin Panel.',
+              '2. Call `list_mcp_proposals` with `courseId` and `status: "pending"` to see if any pending proposals already exist.',
+              '3. Run `audit_plx_and_latex` with `courseId`, `includeAutoHealPreview: true`, and `onlyWithIssues: false`.',
+              '4. Run `crosscheck_questions_against_notes` for the same `courseId`.',
+              '5. Inspect affected notes via `get_course_bundle` so you preserve `baseHash`.',
+              '6. If a pending proposal already exists for a note, revise it in-place with `update_pending_proposal` (or `get_mcp_proposal` first) rather than creating duplicate proposals; otherwise call `propose_note_fix` (passing `expectedBaseHash` and clear `rationale`). Do NOT attempt to create courses.',
+              '7. Summarize all staged/updated proposal IDs so the admin can approve them in the Admin Panel.',
             ].join('\n'),
           },
         },
@@ -1081,10 +2065,11 @@ export function createCoLearnMcpServer(
             type: 'text',
             text: [
               `Crosscheck past questions against lecture notes for course "${courseId}":`,
-              '1. Call `crosscheck_questions_against_notes` for this courseId.',
-              '2. If any existing questions have LaTeX errors, missing explanations, or duplicate/missing distractors, stage fixes with `propose_questions_update_or_add` (`mode: "update_questions"`).',
-              '3. For major lecture note sections with zero question coverage, stage well-explained MCQs (`correctAnswer` + 3 plausible `incorrectAnswers` + KaTeX-valid `explanation`) via `propose_questions_update_or_add` (`mode: "add_questions"`) or `propose_question_sheet_create`.',
-              '4. Provide a concise report of findings and pending proposal IDs for Admin Panel verification.',
+              '1. Call `list_mcp_proposals` with `courseId` and `status: "pending"` so you reuse/update any existing pending proposals via `update_pending_proposal` instead of writing duplicate changes.',
+              '2. Call `crosscheck_questions_against_notes` for this courseId.',
+              '3. If any existing questions have LaTeX errors, missing explanations, or duplicate/missing distractors, stage or update fixes with `propose_questions_update_or_add` (`mode: "update_questions"`) or `update_pending_proposal`.',
+              '4. For major lecture note sections with zero question coverage, stage or revise well-explained MCQs (`correctAnswer` + 3 plausible `incorrectAnswers` + KaTeX-valid `explanation`) via `propose_questions_update_or_add` (`mode: "add_questions"`) or `propose_question_sheet_create`.',
+              '5. Provide a concise report of findings and pending proposal IDs for Admin Panel verification.',
             ].join('\n'),
           },
         },

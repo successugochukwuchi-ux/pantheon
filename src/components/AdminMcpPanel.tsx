@@ -7,6 +7,7 @@ import {
   getDocs,
   onSnapshot,
   query,
+  setDoc,
   updateDoc,
   where,
   writeBatch,
@@ -355,8 +356,15 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
       (snap) => {
         const list = snap.docs
           .map((d) => ({ id: d.id, ...d.data() } as McpProposal))
-          .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+          .sort((a, b) =>
+            (b.updatedAt || b.createdAt || '').localeCompare(a.updatedAt || a.createdAt || '')
+          );
         setProposals(list);
+        setSelectedProposal((prev) => {
+          if (!prev) return null;
+          const fresh = list.find((item) => item.id === prev.id);
+          return fresh || prev;
+        });
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'mcp_proposals')
     );
@@ -713,14 +721,46 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         await triggerAcademicUpdateStamp();
       }
 
-      await updateDoc(doc(db, 'mcp_proposals', selectedProposal.id), {
+      const syncStagedMirror = async (
+        proposal: McpProposal,
+        terminalPatch: Record<string, any>
+      ) => {
+        const candidateHashes = new Set<string>();
+        const createdTok = tokens.find((t) => t.tokenId === proposal.createdByTokenId);
+        if (createdTok?.tokenHash) candidateHashes.add(createdTok.tokenHash);
+        const editedTok = proposal.lastEditedByTokenId
+          ? tokens.find((t) => t.tokenId === proposal.lastEditedByTokenId)
+          : undefined;
+        if (editedTok?.tokenHash) candidateHashes.add(editedTok.tokenHash);
+        if (proposal.lastEditedByTokenHash) candidateHashes.add(proposal.lastEditedByTokenHash);
+
+        for (const tHash of candidateHashes) {
+          try {
+            await setDoc(
+              doc(db, 'mcp_token_verifiers', tHash, 'staged', proposal.id),
+              {
+                courseId: proposal.courseId,
+                At: proposal.At,
+                ...terminalPatch,
+              },
+              { merge: true }
+            );
+          } catch {
+            // Best-effort sync; canonical state is in mcp_proposals
+          }
+        }
+      };
+
+      const approvalPatch = {
         status: 'approved',
         reviewedByUid: user.uid,
         reviewedByName: profile.username || user.email || user.uid,
         reviewedAt: now,
         reviewReason: reviewReason.trim() || 'Approved after admin inspection',
         appliedTargetId,
-      });
+      };
+      await updateDoc(doc(db, 'mcp_proposals', selectedProposal.id), approvalPatch);
+      await syncStagedMirror(selectedProposal, approvalPatch);
 
       await addDoc(collection(db, 'mcp_audit_logs'), {
         eventType: 'proposal_approved',
@@ -751,13 +791,38 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
     setSubmittingDecision(true);
     try {
       const now = new Date().toISOString();
-      await updateDoc(doc(db, 'mcp_proposals', selectedProposal.id), {
+      const rejectPatch = {
         status: 'rejected',
         reviewedByUid: user.uid,
         reviewedByName: profile.username || user.email || user.uid,
         reviewedAt: now,
         reviewReason: reviewReason.trim() || 'Rejected by administrator',
-      });
+      };
+      await updateDoc(doc(db, 'mcp_proposals', selectedProposal.id), rejectPatch);
+
+      const candidateHashes = new Set<string>();
+      const createdTok = tokens.find((t) => t.tokenId === selectedProposal.createdByTokenId);
+      if (createdTok?.tokenHash) candidateHashes.add(createdTok.tokenHash);
+      const editedTok = selectedProposal.lastEditedByTokenId
+        ? tokens.find((t) => t.tokenId === selectedProposal.lastEditedByTokenId)
+        : undefined;
+      if (editedTok?.tokenHash) candidateHashes.add(editedTok.tokenHash);
+      if (selectedProposal.lastEditedByTokenHash) {
+        candidateHashes.add(selectedProposal.lastEditedByTokenHash);
+      }
+      for (const tHash of candidateHashes) {
+        try {
+          await setDoc(
+            doc(db, 'mcp_token_verifiers', tHash, 'staged', selectedProposal.id),
+            {
+              courseId: selectedProposal.courseId,
+              At: selectedProposal.At,
+              ...rejectPatch,
+            },
+            { merge: true }
+          );
+        } catch {}
+      }
 
       await addDoc(collection(db, 'mcp_audit_logs'), {
         eventType: 'proposal_rejected',
@@ -988,11 +1053,23 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
                         </div>
                         <div className="text-xs text-muted-foreground flex flex-wrap items-center gap-x-2">
                           <span>
-                            Agent: {p.createdByTokenLabel || p.createdByAdminName} (L
+                            Agent: {p.lastEditedByTokenLabel || p.createdByTokenLabel || p.createdByAdminName} (L
                             {p.createdByAdminLevel})
                           </span>
                           <span aria-hidden="true">·</span>
-                          <span>{new Date(p.createdAt).toLocaleString()}</span>
+                          <span>
+                            {p.updatedAt
+                              ? `Updated ${new Date(p.updatedAt).toLocaleString()}`
+                              : new Date(p.createdAt).toLocaleString()}
+                          </span>
+                          {(p.revisionCount || 0) > 0 && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-semibold text-primary">
+                                Rev {p.revisionCount}
+                              </span>
+                            </>
+                          )}
                           <span aria-hidden="true">·</span>
                           <span>
                             Checks: {errCount} error{errCount === 1 ? '' : 's'}, {warnCount}{' '}
@@ -1372,9 +1449,20 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
                 </div>
 
                 <div className="text-[11px] text-muted-foreground hidden sm:block">
-                  Agent: <strong className="text-foreground">{selectedProposal.createdByTokenLabel}</strong>
+                  Agent:{' '}
+                  <strong className="text-foreground">
+                    {selectedProposal.lastEditedByTokenLabel || selectedProposal.createdByTokenLabel}
+                  </strong>
+                  {(selectedProposal.revisionCount || 0) > 0 ? (
+                    <>
+                      {' · '}
+                      <strong className="text-primary">Rev {selectedProposal.revisionCount}</strong>
+                    </>
+                  ) : null}
                   {' · '}
-                  {new Date(selectedProposal.createdAt).toLocaleString()}
+                  {selectedProposal.updatedAt
+                    ? `Updated ${new Date(selectedProposal.updatedAt).toLocaleString()}`
+                    : new Date(selectedProposal.createdAt).toLocaleString()}
                 </div>
               </div>
 

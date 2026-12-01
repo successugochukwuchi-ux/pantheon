@@ -1281,6 +1281,13 @@
         "createdByTokenId": { "type": "string" },
         "createdByTokenLabel": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "revisionCount": { "type": "number" },
+        "lastEditedByTokenId": { "type": "string" },
+        "lastEditedByTokenLabel": { "type": "string" },
+        "lastEditedByAdminUid": { "type": "string" },
+        "lastEditedByAdminName": { "type": "string" },
+        "lastEditedByTokenHash": { "type": "string" },
         "reviewedByUid": { "type": "string" },
         "reviewedByName": { "type": "string" },
         "reviewedAt": { "type": "string", "format": "date-time" },
@@ -1453,6 +1460,10 @@
     "/mcp_token_verifiers/{tokenHash}": {
       "schema": "McpTokenVerifier",
       "description": "Non-enumerable SHA-256 token hash lookup records"
+    },
+    "/mcp_token_verifiers/{tokenHash}/staged/{proposalId}": {
+      "schema": "McpProposal",
+      "description": "Token-scoped mirror of staged MCP proposals for secure agent inspection and in-place pending revisions"
     },
     "/mcp_proposals/{proposalId}": {
       "schema": "McpProposal",

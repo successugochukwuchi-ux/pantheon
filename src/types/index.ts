@@ -485,6 +485,13 @@ export interface McpProposal {
   createdByAdminName: string;
   createdByAdminLevel: '4' | '5';
   createdAt: string;
+  updatedAt?: string;
+  revisionCount?: number;
+  lastEditedByTokenId?: string;
+  lastEditedByTokenLabel?: string;
+  lastEditedByAdminUid?: string;
+  lastEditedByAdminName?: string;
+  lastEditedByTokenHash?: string;
   serverIntegrity?: string;
   reviewedByUid?: string;
   reviewedByName?: string;
@@ -500,6 +507,7 @@ export interface McpAuditLog {
     | 'token_revoked'
     | 'tool_call'
     | 'proposal_created'
+    | 'proposal_updated'
     | 'proposal_approved'
     | 'proposal_rejected';
   tokenId?: string;

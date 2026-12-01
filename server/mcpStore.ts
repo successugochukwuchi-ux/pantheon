@@ -29,6 +29,7 @@ import type {
 
 export interface McpSessionContext {
   tokenId: string;
+  tokenHash: string;
   tokenLabel: string;
   adminUid: string;
   adminUsername: string;
@@ -307,6 +308,7 @@ export async function authenticateMcpBearerToken(rawToken: string): Promise<McpS
 
   return {
     tokenId: String(v.tokenId),
+    tokenHash,
     tokenLabel: String(v.label || 'Admin MCP Agent'),
     adminUid: String(v.adminUid),
     adminUsername: userProfile.username || userProfile.email || String(v.adminUid),
@@ -455,7 +457,16 @@ export class McpFirestoreStore {
       .sort((a, b) => (a.order || 0) - (b.order || 0));
   }
 
-  async createStagingProposal(proposal: Omit<McpProposal, 'id'>): Promise<string> {
+  private sanitizeProposalForOutput(p: McpProposal): McpProposal {
+    const copy: any = { ...p };
+    delete copy.lastEditedByTokenHash;
+    return copy as McpProposal;
+  }
+
+  async createStagingProposal(
+    ctx: McpSessionContext,
+    proposal: Omit<McpProposal, 'id'>
+  ): Promise<string> {
     await ensureServerFirestoreAuth();
     const cleanPayload = JSON.parse(JSON.stringify(proposal));
     const approxSize = Buffer.byteLength(JSON.stringify(cleanPayload), 'utf8');
@@ -464,8 +475,63 @@ export class McpFirestoreStore {
         `Proposal payload too large (${Math.round(approxSize / 1024)}KB). Max allowed per proposal is 450KB.`
       );
     }
-    const ref = await addDoc(collection(serverDb, 'mcp_proposals'), cleanPayload);
-    return ref.id;
+    const proposalRef = doc(collection(serverDb, 'mcp_proposals'));
+    await setDoc(proposalRef, cleanPayload);
+
+    try {
+      await setDoc(
+        doc(serverDb, 'mcp_token_verifiers', ctx.tokenHash, 'staged', proposalRef.id),
+        { ...cleanPayload, id: proposalRef.id }
+      );
+    } catch (mirrorErr: any) {
+      console.warn('[MCPStore] Staged mirror write warning:', mirrorErr?.message || mirrorErr);
+    }
+
+    return proposalRef.id;
+  }
+
+  async getScopedProposalOrThrow(
+    ctx: McpSessionContext,
+    proposalId: string
+  ): Promise<McpProposal> {
+    await ensureServerFirestoreAuth();
+    const cleanId = String(proposalId || '').trim();
+    if (!cleanId) {
+      throw new Error('proposalId is required.');
+    }
+
+    let found: McpProposal | null = null;
+    try {
+      const stagedSnap = await getDoc(
+        doc(serverDb, 'mcp_token_verifiers', ctx.tokenHash, 'staged', cleanId)
+      );
+      if (stagedSnap.exists()) {
+        found = { id: stagedSnap.id, ...stagedSnap.data() } as McpProposal;
+      }
+    } catch {}
+
+    if (!found) {
+      try {
+        const directSnap = await getDoc(doc(serverDb, 'mcp_proposals', cleanId));
+        if (directSnap.exists()) {
+          found = { id: directSnap.id, ...directSnap.data() } as McpProposal;
+        }
+      } catch {}
+    }
+
+    if (!found) {
+      throw new Error(
+        `Staged proposal "${cleanId}" was not found for this MCP token or campus scope.`
+      );
+    }
+
+    if (!ctx.isOverseer && normalizeCampus(found.At) !== ctx.scopedCampus) {
+      throw new Error(
+        `Campus scope violation: Proposal "${cleanId}" belongs to "${normalizeCampus(found.At).toUpperCase()}", outside your "${ctx.scopedCampus.toUpperCase()}" scope.`
+      );
+    }
+
+    return this.sanitizeProposalForOutput(found);
   }
 
   async listScopedProposals(
@@ -474,14 +540,22 @@ export class McpFirestoreStore {
       status?: 'pending' | 'approved' | 'rejected';
       courseId?: string;
       actionType?: string;
+      targetDocId?: string;
       limit?: number;
     }
   ): Promise<McpProposal[]> {
     await ensureServerFirestoreAuth();
-    // Note: Only Level 4/5 callers reach here; if firestore.rules restricts list on mcp_proposals
-    // to authenticated Level 4/5 Firebase users, Starter-Tier anonymous serverDb may be denied.
-    // Gracefully handle permission errors when reading back proposals over MCP.
+    let items: McpProposal[] = [];
+
     try {
+      const stagedCol = collection(serverDb, 'mcp_token_verifiers', ctx.tokenHash, 'staged');
+      const stagedQuery = filters?.status
+        ? query(stagedCol, where('status', '==', filters.status))
+        : stagedCol;
+      const stagedSnap = await getDocs(stagedQuery);
+      items = stagedSnap.docs.map((d) => ({ id: d.id, ...d.data() } as McpProposal));
+    } catch {
+      // Fallback to direct mcp_proposals query if server auth ever has elevated privileges
       const constraints: any[] = [];
       if (!ctx.isOverseer) {
         constraints.push(where('At', '==', ctx.scopedCampus));
@@ -493,20 +567,144 @@ export class McpFirestoreStore {
         ? query(collection(serverDb, 'mcp_proposals'), ...constraints)
         : collection(serverDb, 'mcp_proposals');
       const snap = await getDocs(q);
-      let items = snap.docs.map((d) => ({ id: d.id, ...d.data() } as McpProposal));
-      if (filters?.courseId) {
-        items = items.filter((p) => p.courseId === filters.courseId);
-      }
-      if (filters?.actionType) {
-        items = items.filter((p) => p.actionType === filters.actionType);
-      }
-      items.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-      const max = Math.min(Math.max(filters?.limit ?? 25, 1), 100);
-      return items.slice(0, max);
-    } catch (err: any) {
-      throw new Error(
-        `Unable to read staging proposals from server context (${err?.message || 'permission restricted'}). View proposals directly inside the CoLearn Admin Panel -> MCP Crosscheck.`
+      items = snap.docs.map((d) => ({ id: d.id, ...d.data() } as McpProposal));
+    }
+
+    if (!ctx.isOverseer) {
+      items = items.filter((p) => normalizeCampus(p.At) === ctx.scopedCampus);
+    }
+    if (filters?.courseId) {
+      items = items.filter((p) => p.courseId === filters.courseId);
+    }
+    if (filters?.actionType) {
+      items = items.filter((p) => p.actionType === filters.actionType);
+    }
+    if (filters?.targetDocId) {
+      items = items.filter((p) => p.targetDocId === filters.targetDocId);
+    }
+
+    items.sort((a, b) =>
+      (b.updatedAt || b.createdAt || '').localeCompare(a.updatedAt || a.createdAt || '')
+    );
+    const max = Math.min(Math.max(filters?.limit ?? 25, 1), 100);
+    return items.slice(0, max).map((p) => this.sanitizeProposalForOutput(p));
+  }
+
+  async findPendingProposalForTarget(
+    ctx: McpSessionContext,
+    criteria: {
+      actionType: McpProposal['actionType'];
+      courseId?: string;
+      targetDocId?: string | null;
+      title?: string;
+      year?: string;
+      semester?: string;
+      academicLevel?: string;
+    }
+  ): Promise<McpProposal | null> {
+    const pending = await this.listScopedProposals(ctx, {
+      status: 'pending',
+      courseId: criteria.courseId,
+      actionType: criteria.actionType,
+      limit: 100,
+    });
+
+    if (criteria.actionType === 'update_note') {
+      return pending.find((p) => p.targetDocId === criteria.targetDocId) || null;
+    }
+    if (criteria.actionType === 'create_note') {
+      const targetTitle = String(criteria.title || '').trim().toLowerCase();
+      return (
+        pending.find(
+          (p) =>
+            p.courseId === criteria.courseId &&
+            String(p.proposedPayload?.title || '').trim().toLowerCase() === targetTitle
+        ) || null
       );
+    }
+    if (criteria.actionType === 'create_question_sheet') {
+      return (
+        pending.find(
+          (p) =>
+            p.courseId === criteria.courseId &&
+            String(p.proposedPayload?.year || '').trim() === String(criteria.year || '').trim() &&
+            String(p.proposedPayload?.semester || '') === String(criteria.semester || '') &&
+            String(p.proposedPayload?.academicLevel || '').trim() ===
+              String(criteria.academicLevel || '').trim()
+        ) || null
+      );
+    }
+    if (criteria.actionType === 'add_questions' || criteria.actionType === 'update_questions') {
+      return pending.find((p) => p.targetDocId === criteria.targetDocId) || null;
+    }
+    return null;
+  }
+
+  async updatePendingStagingProposal(
+    ctx: McpSessionContext,
+    proposalId: string,
+    updates: {
+      rationale: string;
+      baseHash: string;
+      proposedPayload: Record<string, any>;
+      beforeSnapshot?: Record<string, any> | null;
+      diffSummary: McpProposal['diffSummary'];
+      verificationReport: McpProposal['verificationReport'];
+      serverIntegrity: string;
+      updatedAt: string;
+      revisionCount: number;
+    },
+    existingForMirror?: McpProposal
+  ): Promise<void> {
+    await ensureServerFirestoreAuth();
+    const cleanPatch = JSON.parse(
+      JSON.stringify({
+        rationale: updates.rationale,
+        baseHash: updates.baseHash,
+        proposedPayload: updates.proposedPayload,
+        ...(updates.beforeSnapshot !== undefined ? { beforeSnapshot: updates.beforeSnapshot } : {}),
+        diffSummary: updates.diffSummary,
+        verificationReport: updates.verificationReport,
+        serverIntegrity: updates.serverIntegrity,
+        updatedAt: updates.updatedAt,
+        revisionCount: updates.revisionCount,
+        lastEditedByTokenId: ctx.tokenId,
+        lastEditedByTokenLabel: ctx.tokenLabel,
+        lastEditedByAdminUid: ctx.adminUid,
+        lastEditedByAdminName: ctx.adminUsername,
+        lastEditedByTokenHash: ctx.tokenHash,
+      })
+    );
+
+    const approxSize = Buffer.byteLength(JSON.stringify(cleanPatch), 'utf8');
+    if (approxSize > 450_000) {
+      throw new Error(
+        `Revised proposal payload too large (${Math.round(approxSize / 1024)}KB). Max allowed per proposal is 450KB.`
+      );
+    }
+
+    await updateDoc(doc(serverDb, 'mcp_proposals', proposalId), cleanPatch);
+
+    try {
+      const stagedRef = doc(serverDb, 'mcp_token_verifiers', ctx.tokenHash, 'staged', proposalId);
+      if (existingForMirror) {
+        const mergedMirror = JSON.parse(
+          JSON.stringify({
+            ...existingForMirror,
+            ...cleanPatch,
+            id: proposalId,
+            status: 'pending',
+          })
+        );
+        delete mergedMirror.lastEditedByTokenHash;
+        await setDoc(stagedRef, mergedMirror, { merge: true });
+      } else {
+        const mirrorPatch = { ...cleanPatch };
+        delete mirrorPatch.lastEditedByTokenHash;
+        await setDoc(stagedRef, mirrorPatch, { merge: true });
+      }
+    } catch (mirrorErr: any) {
+      console.warn('[MCPStore] Staged mirror update warning:', mirrorErr?.message || mirrorErr);
     }
   }
 

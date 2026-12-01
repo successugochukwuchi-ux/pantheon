@@ -544,6 +544,51 @@ service cloud.firestore {
              );
     }
 
+    function isValidMcpProposalAgentRevision(existingData, incomingData) {
+      return existingData.status == 'pending' &&
+             incomingData.status == 'pending' &&
+             incomingData.actionType == existingData.actionType &&
+             incomingData.targetCollection == existingData.targetCollection &&
+             incomingData.targetDocId == existingData.targetDocId &&
+             incomingData.courseId == existingData.courseId &&
+             incomingData.At == existingData.At &&
+             incomingData.createdByAdminUid == existingData.createdByAdminUid &&
+             incomingData.createdByTokenId == existingData.createdByTokenId &&
+             incomingData.createdAt == existingData.createdAt &&
+             incomingData.serverIntegrity is string && incomingData.serverIntegrity.size() == 64 &&
+             incomingData.baseHash is string && incomingData.baseHash.size() > 0 &&
+             incomingData.lastEditedByTokenHash is string &&
+             incomingData.lastEditedByTokenHash.matches('^[a-f0-9]{64}$') &&
+             incomingData.diff(existingData).affectedKeys().hasOnly([
+               'rationale',
+               'baseHash',
+               'proposedPayload',
+               'beforeSnapshot',
+               'diffSummary',
+               'verificationReport',
+               'serverIntegrity',
+               'updatedAt',
+               'revisionCount',
+               'lastEditedByTokenId',
+               'lastEditedByTokenLabel',
+               'lastEditedByAdminUid',
+               'lastEditedByAdminName',
+               'lastEditedByTokenHash'
+             ]) &&
+             exists(/databases/$(database)/documents/mcp_token_verifiers/$(incomingData.lastEditedByTokenHash)) &&
+             get(/databases/$(database)/documents/mcp_token_verifiers/$(incomingData.lastEditedByTokenHash)).data.isRevoked == false &&
+             (
+               get(/databases/$(database)/documents/mcp_token_verifiers/$(incomingData.lastEditedByTokenHash)).data.adminLevel == '5' ||
+               get(/databases/$(database)/documents/mcp_token_verifiers/$(incomingData.lastEditedByTokenHash)).data.At.lower() == existingData.At.lower()
+             ) &&
+             exists(/databases/$(database)/documents/users/$(get(/databases/$(database)/documents/mcp_token_verifiers/$(incomingData.lastEditedByTokenHash)).data.adminUid)) &&
+             get(/databases/$(database)/documents/users/$(get(/databases/$(database)/documents/mcp_token_verifiers/$(incomingData.lastEditedByTokenHash)).data.adminUid)).data.get('isBanned', false) != true &&
+             (
+               get(/databases/$(database)/documents/users/$(get(/databases/$(database)/documents/mcp_token_verifiers/$(incomingData.lastEditedByTokenHash)).data.adminUid)).data.get('level', '1') in ['4', '5'] ||
+               get(/databases/$(database)/documents/users/$(get(/databases/$(database)/documents/mcp_token_verifiers/$(incomingData.lastEditedByTokenHash)).data.adminUid)).data.get('email', '') == 'successugochukwuchi@gmail.com'
+             );
+    }
+
     match /mcp_tokens/{tokenId} {
       allow get, list: if isNotBanned() && (isLevel5() || (isLevel4() && existing().get('At', 'futo').lower() == callerAt()));
       allow create: if isValidId(tokenId) &&
@@ -573,17 +618,42 @@ service cloud.firestore {
                       (isLevel5() || (isLevel4() && existing().get('At', 'futo').lower() == callerAt())) &&
                       incoming().diff(existing()).affectedKeys().hasOnly(['isRevoked', 'expiresAt']);
       allow delete: if isLevel5();
+
+      match /staged/{proposalId} {
+        allow get, list: if isSignedIn() && tokenHash.matches('^[a-f0-9]{64}$');
+        allow create, update: if isSignedIn() &&
+                                isValidId(proposalId) &&
+                                tokenHash.matches('^[a-f0-9]{64}$') &&
+                                incoming().courseId is string && incoming().courseId.size() > 0 &&
+                                incoming().At is string && incoming().At.size() > 0 &&
+                                incoming().status in ['pending', 'approved', 'rejected'] &&
+                                (
+                                  (isNotBanned() && (isLevel5() || isLevel4())) ||
+                                  (
+                                    exists(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)) &&
+                                    get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.isRevoked == false
+                                  )
+                                );
+        allow delete: if isLevel5();
+      }
     }
 
     match /mcp_proposals/{proposalId} {
       allow get, list: if isNotBanned() && (isLevel5() || (isLevel4() && existing().get('At', 'futo').lower() == callerAt()));
       allow create: if isSignedIn() && isValidMcpProposalCreate(incoming());
-      allow update: if isNotBanned() &&
-                      (isLevel5() || (isLevel4() && existing().get('At', 'futo').lower() == callerAt())) &&
-                      existing().status == 'pending' &&
-                      incoming().status in ['approved', 'rejected'] &&
-                      incoming().reviewedByUid == request.auth.uid &&
-                      incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedByUid', 'reviewedByName', 'reviewedAt', 'reviewReason', 'appliedTargetId']);
+      allow update: if isValidId(proposalId) && (
+        (
+          isNotBanned() &&
+          (isLevel5() || (isLevel4() && existing().get('At', 'futo').lower() == callerAt())) &&
+          existing().status == 'pending' &&
+          incoming().status in ['approved', 'rejected'] &&
+          incoming().reviewedByUid == request.auth.uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedByUid', 'reviewedByName', 'reviewedAt', 'reviewReason', 'appliedTargetId'])
+        ) || (
+          isSignedIn() &&
+          isValidMcpProposalAgentRevision(existing(), incoming())
+        )
+      );
       allow delete: if isLevel5();
     }
 
