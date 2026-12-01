@@ -78,6 +78,7 @@ import AdminMobileControl from '../components/AdminMobileControl';
 import { AdminBackup } from '../components/AdminBackup';
 import { VideoWorkshop } from '../components/VideoWorkshop';
 import { AdminFeedback } from '../components/admin/AdminFeedback';
+import AdminMcpPanel from '../components/AdminMcpPanel';
 import VendorCommissionDashboard from '../components/VendorCommissionDashboard';
 import { CloudinaryUpload } from '../components/CloudinaryUpload';
 import ReactMarkdown from 'react-markdown';
@@ -544,8 +545,8 @@ export default function AdminPanel() {
     const userUni = (profile?.At || 'futo').toLowerCase().trim();
     const isOverview = path === '/administrator' || path === '/administrator/';
 
-    // Fetch courses when on courses, notes, questions, videos, or system tabs, or overview
-    const needCourses = path.includes('/courses') || path.includes('/notes') || path.includes('/questions') || path.includes('/videos') || path.includes('/system') || isOverview;
+    // Fetch courses when on courses, notes, questions, videos, mcp, or system tabs, or overview
+    const needCourses = path.includes('/courses') || path.includes('/notes') || path.includes('/questions') || path.includes('/videos') || path.includes('/system') || path.includes('/mcp') || isOverview;
     if (needCourses && courses.length === 0) {
       getDocs(collection(db, 'courses')).then((snapshot) => {
         let fetchedCourses = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Course));
@@ -559,8 +560,8 @@ export default function AdminPanel() {
       });
     }
 
-    // Fetch notes when on notes or videos tab, or overview for level 4
-    const needNotes = path.includes('/notes') || path.includes('/videos') || (isOverview && isLevel4Only);
+    // Fetch notes when on notes, videos, or mcp tab, or overview for level 4
+    const needNotes = path.includes('/notes') || path.includes('/videos') || path.includes('/mcp') || (isOverview && isLevel4Only);
     if (needNotes && notes.length === 0) {
       Promise.all([
         getDocs(collection(db, 'notes')),
@@ -591,8 +592,8 @@ export default function AdminPanel() {
       });
     }
 
-    // Fetch questionSheets when on questions tab, or overview for level 4
-    const needQuestionSheets = path.includes('/questions') || (isOverview && isLevel4Only);
+    // Fetch questionSheets when on questions or mcp tab, or overview for level 4
+    const needQuestionSheets = path.includes('/questions') || path.includes('/mcp') || (isOverview && isLevel4Only);
     if (needQuestionSheets && questionSheets.length === 0) {
       Promise.all([
         getDocs(collection(db, 'questionSheets')),
@@ -2703,6 +2704,7 @@ export default function AdminPanel() {
         id: 'operations',
         label: 'Operations & Audits',
         items: [
+          { path: '/administrator/mcp', label: 'MCP Crosscheck', icon: Bot },
           { path: '/administrator/notifier', label: 'Notifier', icon: Bell },
           { path: '/administrator/feedback', label: 'User Feedback', icon: MessageCircle },
           { path: '/administrator/reports', label: 'Reports', icon: FileText },
@@ -2863,6 +2865,7 @@ export default function AdminPanel() {
         <Route path="/manual" element={<AdminManual />} />
         <Route path="/discipline" element={<AdminDiscipline />} />
         <Route path="/credentials" element={<AdminCredentials />} />
+        <Route path="/mcp" element={isLevel4 ? <AdminMcpPanel courses={courses} notes={notes} questionSheets={questionSheets} updateStatCount={updateStatCount} triggerAcademicUpdateStamp={triggerAcademicUpdateStamp} triggerRefresh={triggerRefresh} /> : <Navigate to="/administrator" replace />} />
         <Route path="/feedback" element={isLevel4 ? <AdminFeedback /> : <Navigate to="/administrator" replace />} />
         <Route path="/devices" element={isLevel4 ? <AdminDevices /> : <Navigate to="/administrator" replace />} />
         <Route path="/video-workshop" element={isLevel4 ? <VideoWorkshop /> : <Navigate to="/administrator" replace />} />

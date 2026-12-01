@@ -14,8 +14,14 @@ import { useRouter, useLocalSearchParams } from 'expo-router';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { F } from '../components/Theme';
-import { doc, getDoc, onSnapshot, collection, query, where, getDocs, addDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
+import { doc, onSnapshot, collection, query, where, deleteDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
+import {
+  sendFriendRequest,
+  cancelFriendRequest,
+  acceptFriendRequest,
+  rejectFriendRequest,
+} from '../lib/friends';
 
 function BackIcon({ color }: { color: string }) {
   return (
@@ -47,7 +53,7 @@ export default function StudentProfileView() {
 
   const [student, setStudent] = useState<any | null>(null);
   const [loading, setLoading] = useState(true);
-  const [friendStatus, setFriendStatus] = useState<'none' | 'pending_sent' | 'pending_received' | 'friends'>('none');
+  const [friendStatus, setFriendStatus] = useState<'none' | 'pending_sent' | 'pending_received' | 'declined' | 'friends'>('none');
   const [friendshipId, setFriendshipId] = useState<string | null>(null);
   const [requestId, setRequestId] = useState<string | null>(null);
   const [actionLoading, setActionLoading] = useState(false);
@@ -55,7 +61,7 @@ export default function StudentProfileView() {
 
   const targetUid = params.uid;
 
-  // 1. Fetch Student Profile and check Friendship
+  // 1. Fetch Student Profile and check Friendship + Friend Requests in real time
   useEffect(() => {
     if (!targetUid || !currentUserProfile) return;
 
@@ -75,66 +81,108 @@ export default function StudentProfileView() {
       setLoading(false);
     });
 
-    // Check friendship and requests status in real-time
-    const qFriends = query(collection(db, 'friendships'), where('uids', 'array-contains', currentUserProfile.uid));
-    const unsubFriends = onSnapshot(qFriends, async (snapshot) => {
-      const friendship = snapshot.docs.find(d => d.data().uids.includes(targetUid));
-      if (friendship) {
-        setFriendStatus('friends');
-        setFriendshipId(friendship.id);
-        setRequestId(null);
-      } else {
-        setFriendshipId(null);
+    let currentFriendshipId: string | null = null;
+    let sentReq: { id: string; status: string } | null = null;
+    let recvReq: { id: string; status: string } | null = null;
 
-        // Check if there is an inbound or outbound pending friend request
-        const qReqSent = query(
-          collection(db, 'friend_requests'),
-          where('fromUid', '==', currentUserProfile.uid),
-          where('toUid', '==', targetUid),
-          where('status', '==', 'pending')
-        );
-        const snapSent = await getDocs(qReqSent);
-        if (!snapSent.empty) {
-          setFriendStatus('pending_sent');
-          setRequestId(snapSent.docs[0].id);
-        } else {
-          const qReqRecv = query(
-            collection(db, 'friend_requests'),
-            where('fromUid', '==', targetUid),
-            where('toUid', '==', currentUserProfile.uid),
-            where('status', '==', 'pending')
-          );
-          const snapRecv = await getDocs(qReqRecv);
-          if (!snapRecv.empty) {
-            setFriendStatus('pending_received');
-            setRequestId(snapRecv.docs[0].id);
-          } else {
-            setFriendStatus('none');
-            setRequestId(null);
-          }
-        }
+    const recomputeStatus = () => {
+      if (currentFriendshipId) {
+        setFriendStatus('friends');
+        setFriendshipId(currentFriendshipId);
+        setRequestId(null);
+      } else if (sentReq && sentReq.status === 'pending') {
+        setFriendStatus('pending_sent');
+        setFriendshipId(null);
+        setRequestId(sentReq.id);
+      } else if (recvReq && recvReq.status === 'pending') {
+        setFriendStatus('pending_received');
+        setFriendshipId(null);
+        setRequestId(recvReq.id);
+      } else if (sentReq && sentReq.status === 'declined') {
+        setFriendStatus('declined');
+        setFriendshipId(null);
+        setRequestId(sentReq.id);
+      } else {
+        setFriendStatus('none');
+        setFriendshipId(null);
+        setRequestId(null);
       }
+    };
+
+    const qFriends = query(collection(db, 'friendships'), where('uids', 'array-contains', currentUserProfile.uid));
+    const unsubFriends = onSnapshot(qFriends, (snapshot) => {
+      const friendship = snapshot.docs.find((d) => (d.data().uids || []).includes(targetUid));
+      currentFriendshipId = friendship ? friendship.id : null;
+      recomputeStatus();
+    });
+
+    const qReqSent = query(
+      collection(db, 'friend_requests'),
+      where('fromUid', '==', currentUserProfile.uid),
+      where('toUid', '==', targetUid)
+    );
+    const unsubSent = onSnapshot(qReqSent, (snapshot) => {
+      const pendingDoc = snapshot.docs.find((d) => d.data().status === 'pending');
+      const declinedDoc = snapshot.docs.find((d) => d.data().status === 'declined');
+      if (pendingDoc) {
+        sentReq = { id: pendingDoc.id, status: 'pending' };
+      } else if (declinedDoc) {
+        sentReq = { id: declinedDoc.id, status: 'declined' };
+      } else {
+        sentReq = null;
+      }
+      recomputeStatus();
+    });
+
+    const qReqRecv = query(
+      collection(db, 'friend_requests'),
+      where('fromUid', '==', targetUid),
+      where('toUid', '==', currentUserProfile.uid)
+    );
+    const unsubRecv = onSnapshot(qReqRecv, (snapshot) => {
+      const pendingDoc = snapshot.docs.find((d) => d.data().status === 'pending');
+      recvReq = pendingDoc ? { id: pendingDoc.id, status: 'pending' } : null;
+      recomputeStatus();
     });
 
     return () => {
       unsubUser();
       unsubFriends();
+      unsubSent();
+      unsubRecv();
     };
   }, [targetUid, currentUserProfile]);
 
   const handleAddFriend = async () => {
-    if (!currentUserProfile || !targetUid) return;
+    if (!currentUserProfile || !targetUid || actionLoading || friendStatus !== 'none') return;
     setActionLoading(true);
     try {
-      await addDoc(collection(db, 'friend_requests'), {
+      const res = await sendFriendRequest({
         fromUid: currentUserProfile.uid,
         fromName: currentUserProfile.username || 'Student',
         fromPhoto: currentUserProfile.photoURL || '',
         toUid: targetUid,
-        status: 'pending',
-        createdAt: new Date().toISOString()
       });
-      Alert.alert('Request Sent', 'Your friend request has been sent successfully!');
+      if (res.status === 'sent') {
+        setFriendStatus('pending_sent');
+        setRequestId(res.requestId);
+        Alert.alert('Request Sent', 'Your friend request has been sent successfully!');
+      } else if (res.status === 'already_sent') {
+        setFriendStatus('pending_sent');
+        setRequestId(res.requestId);
+        Alert.alert('Request Pending', 'You have already sent a friend request to this student.');
+      } else if (res.status === 'already_received') {
+        setFriendStatus('pending_received');
+        setRequestId(res.requestId);
+        Alert.alert('Request Pending', 'This student already sent you a friend request!');
+      } else if (res.status === 'already_friends') {
+        setFriendStatus('friends');
+        setFriendshipId(res.requestId);
+      } else if (res.status === 'declined') {
+        setFriendStatus('declined');
+        setRequestId(res.requestId);
+        Alert.alert('Request Declined', 'Your previous friend request was declined.');
+      }
     } catch (err) {
       console.error(err);
       Alert.alert('Error', 'Failed to send friend request. Please check your connection.');
@@ -144,10 +192,16 @@ export default function StudentProfileView() {
   };
 
   const handleCancelRequest = async () => {
-    if (!requestId) return;
+    if (!currentUserProfile || !targetUid || actionLoading) return;
     setActionLoading(true);
     try {
-      await deleteDoc(doc(db, 'friend_requests', requestId));
+      await cancelFriendRequest({
+        currentUid: currentUserProfile.uid,
+        toUid: targetUid,
+        requestId: requestId || undefined,
+      });
+      setFriendStatus('none');
+      setRequestId(null);
       Alert.alert('Request Cancelled', 'Friend request cancelled.');
     } catch (err) {
       console.error(err);
@@ -158,14 +212,17 @@ export default function StudentProfileView() {
   };
 
   const handleAcceptRequest = async () => {
-    if (!requestId || !currentUserProfile || !targetUid) return;
+    if (!currentUserProfile || !targetUid || actionLoading) return;
     setActionLoading(true);
     try {
-      await addDoc(collection(db, 'friendships'), {
-        uids: [currentUserProfile.uid, targetUid],
-        createdAt: new Date().toISOString()
+      const { friendshipId: newFid } = await acceptFriendRequest({
+        currentUid: currentUserProfile.uid,
+        fromUid: targetUid,
+        requestId: requestId || undefined,
       });
-      await deleteDoc(doc(db, 'friend_requests', requestId));
+      setFriendStatus('friends');
+      setFriendshipId(newFid);
+      setRequestId(null);
       Alert.alert('Accepted', 'Friend request accepted! You can now start chatting.');
     } catch (err) {
       console.error(err);
@@ -176,10 +233,16 @@ export default function StudentProfileView() {
   };
 
   const handleRejectRequest = async () => {
-    if (!requestId) return;
+    if (!currentUserProfile || !targetUid || actionLoading) return;
     setActionLoading(true);
     try {
-      await deleteDoc(doc(db, 'friend_requests', requestId));
+      await rejectFriendRequest({
+        currentUid: currentUserProfile.uid,
+        fromUid: targetUid,
+        requestId: requestId || undefined,
+      });
+      setFriendStatus('none');
+      setRequestId(null);
       Alert.alert('Rejected', 'Friend request dismissed.');
     } catch (err) {
       console.error(err);
@@ -319,6 +382,10 @@ export default function StudentProfileView() {
                     <Text style={[s.btnText, { color: C.inkMid }]}>Ignore</Text>
                   </TouchableOpacity>
                 </View>
+              </View>
+            ) : friendStatus === 'declined' ? (
+              <View style={s.actionCol}>
+                <Text style={[s.statusTip, { color: C.inkMid, marginBottom: 0 }]}>Your previous friend request was declined.</Text>
               </View>
             ) : (
               <TouchableOpacity style={[s.btn, { backgroundColor: C.ink }]} activeOpacity={0.8} onPress={handleAddFriend}>

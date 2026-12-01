@@ -22,6 +22,7 @@ import { db } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { getOrFetchUserProfile } from '../lib/userCache';
+import { deduplicateDmChats } from '../lib/friends';
 
 const ChatRoomRow = React.memo(function ChatRoomRow({
   chat,
@@ -110,7 +111,8 @@ export default function ChatListScreen() {
     const q = query(chatsRef, where('uids', 'array-contains', profile.uid));
 
     const unsubscribe = onSnapshot(q, async (snapshot) => {
-      const roomList = snapshot.docs.map(d => ({ id: d.id, ...d.data() as any }));
+      const rawRoomList = snapshot.docs.map(d => ({ id: d.id, ...d.data() as any }));
+      const roomList = deduplicateDmChats(rawRoomList, profile.uid);
 
       // Resolve names and details of the recipient for DMs using cache (saves hundreds of reads)
       const hydratedRooms = await Promise.all(roomList.map(async (room) => {

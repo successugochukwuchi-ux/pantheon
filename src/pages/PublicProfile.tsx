@@ -23,8 +23,14 @@ import {
 } from 'lucide-react';
 import { UserProfile, CBTSession, Course } from '../types';
 import { useAuth } from '../contexts/AuthContext';
-import { addDoc, deleteDoc } from 'firebase/firestore';
+import { deleteDoc } from 'firebase/firestore';
 import { toast } from 'sonner';
+import {
+  sendFriendRequest,
+  cancelFriendRequest,
+  acceptFriendRequest,
+  rejectFriendRequest,
+} from '../lib/friends';
 
 export default function PublicProfile() {
   const { userId } = useParams<{ userId: string }>();
@@ -34,49 +40,90 @@ export default function PublicProfile() {
   const [recentCBT, setRecentCBT] = useState<CBTSession[]>([]);
   const [courses, setCourses] = useState<Record<string, Course>>({});
   const [loading, setLoading] = useState(true);
-  const [friendStatus, setFriendStatus] = useState<'none' | 'pending' | 'friends'>('none');
+  const [friendStatus, setFriendStatus] = useState<'none' | 'pending_sent' | 'pending_received' | 'declined' | 'friends'>('none');
   const [friendshipId, setFriendshipId] = useState<string | null>(null);
   const [requestId, setRequestId] = useState<string | null>(null);
-
-  const [refreshFriendTrigger, setRefreshFriendTrigger] = useState(0);
+  const [friendActionLoading, setFriendActionLoading] = useState(false);
 
   useEffect(() => {
-    if (!userId || !currentUser) return;
+    if (!userId || !currentUser || currentUser.uid === userId) return;
 
-    // Check friendship status
-    const qFriends = query(collection(db, 'friendships'), where('uids', 'array-contains', currentUser.uid));
-    getDocs(qFriends).then((snapshot) => {
-      const friendship = snapshot.docs.find(d => d.data().uids.includes(userId));
-      if (friendship) {
+    let currentFriendshipId: string | null = null;
+    let sentReq: { id: string; status: string } | null = null;
+    let recvReq: { id: string; status: string } | null = null;
+
+    const recomputeStatus = () => {
+      if (currentFriendshipId) {
         setFriendStatus('friends');
-        setFriendshipId(friendship.id);
+        setFriendshipId(currentFriendshipId);
         setRequestId(null);
-      } else {
+      } else if (sentReq && sentReq.status === 'pending') {
+        setFriendStatus('pending_sent');
         setFriendshipId(null);
-        // Fallback status check
-        const qReqSent = query(collection(db, 'friend_requests'), where('fromUid', '==', currentUser.uid), where('toUid', '==', userId), where('status', '==', 'pending'));
-        getDocs(qReqSent).then(snap => {
-          if (!snap.empty) {
-            setFriendStatus('pending');
-            setRequestId(snap.docs[0].id);
-          } else {
-             const qReqRecv = query(collection(db, 'friend_requests'), where('fromUid', '==', userId), where('toUid', '==', currentUser.uid), where('status', '==', 'pending'));
-             getDocs(qReqRecv).then(snapRecv => {
-               if (!snapRecv.empty) {
-                 setFriendStatus('pending');
-                 setRequestId(snapRecv.docs[0].id);
-               } else {
-                 setFriendStatus('none');
-                 setRequestId(null);
-               }
-             });
-          }
-        });
+        setRequestId(sentReq.id);
+      } else if (recvReq && recvReq.status === 'pending') {
+        setFriendStatus('pending_received');
+        setFriendshipId(null);
+        setRequestId(recvReq.id);
+      } else if (sentReq && sentReq.status === 'declined') {
+        setFriendStatus('declined');
+        setFriendshipId(null);
+        setRequestId(sentReq.id);
+      } else {
+        setFriendStatus('none');
+        setFriendshipId(null);
+        setRequestId(null);
       }
-    }).catch((err) => {
-      console.error("Friends fetch failed:", err);
+    };
+
+    const qFriends = query(collection(db, 'friendships'), where('uids', 'array-contains', currentUser.uid));
+    const unsubFriends = onSnapshot(qFriends, (snapshot) => {
+      const friendship = snapshot.docs.find((d) => (d.data().uids || []).includes(userId));
+      currentFriendshipId = friendship ? friendship.id : null;
+      recomputeStatus();
+    }, (err) => {
+      console.error('Friends fetch failed:', err);
     });
-  }, [userId, currentUser, refreshFriendTrigger]);
+
+    const qReqSent = query(
+      collection(db, 'friend_requests'),
+      where('fromUid', '==', currentUser.uid),
+      where('toUid', '==', userId)
+    );
+    const unsubSent = onSnapshot(qReqSent, (snapshot) => {
+      const pendingDoc = snapshot.docs.find((d) => d.data().status === 'pending');
+      const declinedDoc = snapshot.docs.find((d) => d.data().status === 'declined');
+      if (pendingDoc) {
+        sentReq = { id: pendingDoc.id, status: 'pending' };
+      } else if (declinedDoc) {
+        sentReq = { id: declinedDoc.id, status: 'declined' };
+      } else {
+        sentReq = null;
+      }
+      recomputeStatus();
+    }, (err) => {
+      console.error('Sent request listener failed:', err);
+    });
+
+    const qReqRecv = query(
+      collection(db, 'friend_requests'),
+      where('fromUid', '==', userId),
+      where('toUid', '==', currentUser.uid)
+    );
+    const unsubRecv = onSnapshot(qReqRecv, (snapshot) => {
+      const pendingDoc = snapshot.docs.find((d) => d.data().status === 'pending');
+      recvReq = pendingDoc ? { id: pendingDoc.id, status: 'pending' } : null;
+      recomputeStatus();
+    }, (err) => {
+      console.error('Received request listener failed:', err);
+    });
+
+    return () => {
+      unsubFriends();
+      unsubSent();
+      unsubRecv();
+    };
+  }, [userId, currentUser]);
 
   useEffect(() => {
     if (!userId) return;
@@ -143,7 +190,6 @@ export default function PublicProfile() {
       </div>
     );
   }
-  if (loading) return <div className="flex items-center justify-center min-h-[400px]"><Loader2 className="h-8 w-8 animate-spin text-primary" /></div>;
 
   if (!profile) return (
     <div className="text-center py-12 px-4">
@@ -190,38 +236,142 @@ export default function PublicProfile() {
             <Button className="w-full gap-2" onClick={() => navigate(`/chat?uid=${userId}`)}>
               <MessageSquare className="h-4 w-4" /> Message
             </Button>
-             <Button variant="outline" className="w-full gap-2 text-destructive hover:text-destructive" onClick={async () => {
-              if (friendshipId) {
-                await deleteDoc(doc(db, 'friendships', friendshipId));
-                setRefreshFriendTrigger(p => p + 1);
-              }
-              toast.info('Unfriended');
-            }}>
+            <Button
+              variant="outline"
+              className="w-full gap-2 text-destructive hover:text-destructive"
+              disabled={friendActionLoading}
+              onClick={async () => {
+                if (!friendshipId || friendActionLoading) return;
+                setFriendActionLoading(true);
+                try {
+                  await deleteDoc(doc(db, 'friendships', friendshipId));
+                  toast.info('Unfriended');
+                } catch {
+                  toast.error('Failed to unfriend');
+                } finally {
+                  setFriendActionLoading(false);
+                }
+              }}
+            >
               <UserMinus className="h-4 w-4" /> Unfriend
             </Button>
           </>
-        ) : friendStatus === 'pending' ? (
+        ) : friendStatus === 'pending_sent' ? (
+          <div className="flex flex-col gap-2 w-full">
+            <Button variant="outline" className="w-full gap-2" disabled>
+              <Clock className="h-4 w-4" /> Request Pending
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="w-full text-muted-foreground hover:text-destructive"
+              disabled={friendActionLoading}
+              onClick={async () => {
+                if (friendActionLoading) return;
+                setFriendActionLoading(true);
+                try {
+                  await cancelFriendRequest({
+                    currentUid: currentUser.uid,
+                    toUid: userId,
+                    requestId: requestId || undefined,
+                  });
+                  toast.info('Friend request cancelled');
+                } catch {
+                  toast.error('Failed to cancel request');
+                } finally {
+                  setFriendActionLoading(false);
+                }
+              }}
+            >
+              Cancel Request
+            </Button>
+          </div>
+        ) : friendStatus === 'pending_received' ? (
+          <div className="flex gap-2 w-full">
+            <Button
+              className="flex-1 gap-2"
+              disabled={friendActionLoading}
+              onClick={async () => {
+                if (friendActionLoading) return;
+                setFriendActionLoading(true);
+                try {
+                  await acceptFriendRequest({
+                    currentUid: currentUser.uid,
+                    fromUid: userId,
+                    requestId: requestId || undefined,
+                  });
+                  toast.success('Friend request accepted!');
+                } catch {
+                  toast.error('Failed to accept request');
+                } finally {
+                  setFriendActionLoading(false);
+                }
+              }}
+            >
+              {friendActionLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Accept'}
+            </Button>
+            <Button
+              variant="outline"
+              className="flex-1"
+              disabled={friendActionLoading}
+              onClick={async () => {
+                if (friendActionLoading) return;
+                setFriendActionLoading(true);
+                try {
+                  await rejectFriendRequest({
+                    currentUid: currentUser.uid,
+                    fromUid: userId,
+                    requestId: requestId || undefined,
+                  });
+                  toast.info('Friend request ignored');
+                } catch {
+                  toast.error('Failed to ignore request');
+                } finally {
+                  setFriendActionLoading(false);
+                }
+              }}
+            >
+              Ignore
+            </Button>
+          </div>
+        ) : friendStatus === 'declined' ? (
           <Button variant="outline" className="w-full gap-2" disabled>
-            <Clock className="h-4 w-4" /> Request Pending
+            <Clock className="h-4 w-4" /> Request Declined
           </Button>
         ) : (
-          <Button className="w-full gap-2" onClick={async () => {
-            try {
-              await addDoc(collection(db, 'friend_requests'), {
-                fromUid: currentUser.uid,
-                fromName: currentProfile?.username || 'User',
-                fromPhoto: currentUser.photoURL || '',
-                toUid: userId,
-                status: 'pending',
-                createdAt: new Date().toISOString()
-              });
-              setRefreshFriendTrigger(p => p + 1);
-              toast.success('Friend request sent!');
-            } catch (err) {
-              toast.error('Failed to send request');
-            }
-          }}>
-            <UserPlus className="h-4 w-4" /> Add Friend
+          <Button
+            className="w-full gap-2"
+            disabled={friendActionLoading}
+            onClick={async () => {
+              if (friendActionLoading) return;
+              setFriendActionLoading(true);
+              try {
+                const res = await sendFriendRequest({
+                  fromUid: currentUser.uid,
+                  fromName: currentProfile?.username || 'User',
+                  fromPhoto: currentUser.photoURL || '',
+                  toUid: userId,
+                });
+                if (res.status === 'sent') {
+                  toast.success('Friend request sent!');
+                } else if (res.status === 'already_sent') {
+                  toast.info('Friend request is already pending.');
+                } else if (res.status === 'already_received') {
+                  toast.info('This student already sent you a friend request.');
+                } else if (res.status === 'already_friends') {
+                  toast.info('You are already friends.');
+                } else if (res.status === 'declined') {
+                  toast.info('Your previous friend request was declined.');
+                }
+              } catch (err) {
+                toast.error('Failed to send request');
+              } finally {
+                setFriendActionLoading(false);
+              }
+            }}
+          >
+            {friendActionLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <UserPlus className="h-4 w-4" />}
+            {friendActionLoading ? 'Sending...' : 'Add Friend'}
           </Button>
         )}
       </div>

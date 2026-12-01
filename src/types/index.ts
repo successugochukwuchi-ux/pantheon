@@ -408,3 +408,107 @@ export interface FeedbackItem {
   At: string; // University ID/code
 }
 
+export type McpProposalActionType =
+  | 'create_note'
+  | 'update_note'
+  | 'create_question_sheet'
+  | 'add_questions'
+  | 'update_questions';
+
+export type McpProposalStatus = 'pending' | 'approved' | 'rejected';
+
+export interface McpTokenRecord {
+  id: string;
+  tokenId: string;
+  tokenPrefix: string;
+  tokenHash: string;
+  label: string;
+  adminUid: string;
+  adminEmail: string;
+  adminUsername: string;
+  adminLevel: '4' | '5';
+  At: string;
+  createdAt: string;
+  expiresAt: string;
+  isRevoked: boolean;
+  revokedAt?: string;
+  lastUsedAt?: string;
+}
+
+export interface McpVerificationSummary {
+  valid: boolean;
+  errorCount: number;
+  warningCount: number;
+  totalBlocks: number;
+  mathExpressionsChecked: number;
+  mathErrors: number;
+  questionsCount: number;
+  issues: Array<{
+    severity: 'error' | 'warning';
+    category: string;
+    code: string;
+    line: number;
+    tag?: string;
+    message: string;
+    snippet?: string;
+    suggestion?: string;
+  }>;
+}
+
+export interface McpProposal {
+  id: string;
+  actionType: McpProposalActionType;
+  targetCollection: 'notes' | 'questionSheets';
+  targetDocId?: string | null;
+  courseId: string;
+  courseCode: string;
+  courseTitle: string;
+  At: string;
+  status: McpProposalStatus;
+  baseHash: string;
+  rationale: string;
+  proposedPayload: Record<string, any>;
+  beforeSnapshot?: Record<string, any> | null;
+  diffSummary: {
+    summaryText: string;
+    blocksAdded?: number;
+    blocksRemoved?: number;
+    blocksModified?: number;
+    questionsAffected?: number;
+    plxPreview?: string;
+    beforePlxPreview?: string;
+  };
+  verificationReport: McpVerificationSummary;
+  createdByTokenId: string;
+  createdByTokenLabel: string;
+  createdByAdminUid: string;
+  createdByAdminName: string;
+  createdByAdminLevel: '4' | '5';
+  createdAt: string;
+  serverIntegrity?: string;
+  reviewedByUid?: string;
+  reviewedByName?: string;
+  reviewedAt?: string;
+  reviewReason?: string;
+  appliedTargetId?: string;
+}
+
+export interface McpAuditLog {
+  id: string;
+  eventType:
+    | 'token_minted'
+    | 'token_revoked'
+    | 'tool_call'
+    | 'proposal_created'
+    | 'proposal_approved'
+    | 'proposal_rejected';
+  tokenId?: string;
+  adminUid: string;
+  At: string;
+  toolName?: string;
+  targetSummary: string;
+  status: 'ok' | 'denied' | 'error';
+  createdAt: string;
+}
+
+

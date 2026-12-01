@@ -19,6 +19,7 @@ import { F } from '../components/Theme';
 import { KeyboardSafeContainer, KeyboardSafeModalView, useKeyboardHeight } from '../components/KeyboardSafeWrapper';
 import { collection, query, where, getDocs, addDoc, onSnapshot, orderBy, doc, getDoc, updateDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
+import { getOrCreateDmChat } from '../lib/friends';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { getDownloadedCoursesLocal, getLocalNotes } from '../lib/db';
@@ -240,43 +241,23 @@ export default function ChatRoomScreen() {
       // If DM started via user profile view Lookup / Deep link:
       if (!cid && otherUid) {
         try {
-          const chatsRef = collection(db, 'chats');
-          const q = query(chatsRef, where('uids', 'array-contains', profile.uid));
-          const snap = await getDocs(q);
-          
-          const existingChat = snap.docs.find(doc => {
-            const data = doc.data();
-            return data.type === 'dm' && data.uids?.includes(otherUid);
-          });
+          // Verify friendship exists before opening or creating a DM chat
+          const fQuery = query(collection(db, 'friendships'), where('uids', 'array-contains', profile.uid));
+          const fSnap = await getDocs(fQuery);
+          const isFriend = fSnap.docs.some(d => (d.data().uids || []).includes(otherUid));
 
-          if (existingChat) {
-            cid = existingChat.id;
-          } else {
-            // Verify friendship exists before creating a brand new DM chat
-            const fQuery = query(collection(db, 'friendships'), where('uids', 'array-contains', profile.uid));
-            const fSnap = await getDocs(fQuery);
-            const isFriend = fSnap.docs.some(d => (d.data().uids || []).includes(otherUid));
-
-            if (!isFriend) {
-              Alert.alert(
-                'Access Restricted',
-                'Chatting is only available between two friends or study group members.',
-                [{ text: 'Return', onPress: () => router.replace('/social') }]
-              );
-              setLoading(false);
-              return;
-            }
-
-            // Create a brand new DM chat since they are verified friends!
-            const newChat = await addDoc(collection(db, 'chats'), {
-              type: 'dm',
-              uids: [profile.uid, otherUid],
-              lastMessage: 'Chat started',
-              lastSenderId: profile.uid,
-              lastUpdatedAt: new Date().toISOString()
-            });
-            cid = newChat.id;
+          if (!isFriend) {
+            Alert.alert(
+              'Access Restricted',
+              'Chatting is only available between two friends or study group members.',
+              [{ text: 'Return', onPress: () => router.replace('/social') }]
+            );
+            setLoading(false);
+            return;
           }
+
+          const { id: dmId } = await getOrCreateDmChat(profile.uid, otherUid);
+          cid = dmId;
         } catch (e) {
           console.error("Failed to lookup/create DM session:", e);
         }

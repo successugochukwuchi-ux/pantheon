@@ -74,20 +74,24 @@
 
         window.addEventListener('error', function (event) {
           var target = event && event.target;
-          if (target && (target.tagName === 'SCRIPT' || target.tagName === 'LINK')) {
-            if (target.tagName === 'LINK' && target.rel !== 'stylesheet') {
-              return;
-            }
-            var src = target.src || target.href || '';
-            var shell = document.getElementById('colearn-boot-shell');
-            if (shell && (src.indexOf('/src/') !== -1 || src.indexOf('/assets/') !== -1)) {
-              console.error('[COLEARN ASSET LOAD ERROR]', src);
-              if (trySilentBootRetry()) return;
-              showBootRecovery('Failed to Load App Resources', 'A required application script failed to load. Please check your connection and reload.');
+          if (target && target !== window && target.tagName) {
+            if (target.tagName === 'SCRIPT' || target.tagName === 'LINK') {
+              if (target.tagName === 'LINK' && target.rel !== 'stylesheet') {
+                return;
+              }
+              var src = target.src || target.href || '';
+              var shell = document.getElementById('colearn-boot-shell');
+              if (shell && (src.indexOf('/src/') !== -1 || src.indexOf('/assets/') !== -1)) {
+                console.error('[COLEARN ASSET LOAD ERROR]', src);
+                if (trySilentBootRetry()) return;
+                showBootRecovery('Failed to Load App Resources', 'A required application script failed to load. Please check your connection and reload.');
+              }
             }
             return;
           }
-          console.error('[COLEARN INIT ERROR]', event.error || event.message);
+          var errDetail = event && (event.error || event.message);
+          if (!errDetail) return;
+          console.error('[COLEARN INIT ERROR]', errDetail);
           var bootShell = document.getElementById('colearn-boot-shell');
           if (bootShell) {
             if (trySilentBootRetry()) return;

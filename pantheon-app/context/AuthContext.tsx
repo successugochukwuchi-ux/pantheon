@@ -652,7 +652,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             knownFriendRequestIds.add(change.doc.id);
             showLocalNotify(
               "New Friend Request",
-              `${data.fromUsername || 'Someone'} passed you a friend request!`
+              `${data.fromName || data.fromUsername || 'Someone'} passed you a friend request!`
             );
           }
         });

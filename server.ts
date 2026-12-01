@@ -14,6 +14,7 @@ import { takanoStore } from "./server/takanoStore.js";
 import { emailWorker } from "./server/emailWorker.js";
 import { doc, getDoc } from "firebase/firestore";
 import { serverDb } from "./server/firebaseServer.js";
+import { mountMcpRoutes } from "./server/mcpHttp.js";
 
 async function startServer() {
   const app = express();
@@ -38,14 +39,21 @@ async function startServer() {
     // X-XSS-Protection
     res.setHeader("X-XSS-Protection", "1; mode=block");
 
-    // CORS Headers
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, PATCH, DELETE");
-    res.setHeader("Access-Control-Allow-Headers", "X-Requested-With,content-type,Authorization");
-    res.setHeader("Access-Control-Allow-Credentials", "true");
+    // CORS Headers (skip wildcard CORS for authenticated MCP and admin MCP endpoints)
+    const isMcpScopedRoute =
+      req.path === "/mcp" ||
+      req.path.startsWith("/mcp/") ||
+      req.path.startsWith("/api/admin/mcp");
 
-    if (req.method === "OPTIONS") {
-      return res.sendStatus(200);
+    if (!isMcpScopedRoute) {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, PATCH, DELETE");
+      res.setHeader("Access-Control-Allow-Headers", "X-Requested-With,content-type,Authorization");
+      res.setHeader("Access-Control-Allow-Credentials", "true");
+
+      if (req.method === "OPTIONS") {
+        return res.sendStatus(200);
+      }
     }
 
     next();
@@ -60,6 +68,9 @@ async function startServer() {
   app.get("/api/health", (req, res) => {
     res.json({ status: "ok" });
   });
+
+  // Mount Level 4/5 Scoped Admin MCP Server (Remote HTTP + Token Mint/Revoke API)
+  mountMcpRoutes(app);
 
   // --- Takano Pay Automated Bank Transfer Engine Endpoints ---
 

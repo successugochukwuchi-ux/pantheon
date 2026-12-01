@@ -18,11 +18,12 @@ import { Sidebar } from '../components/Sidebar';
 import { KeyboardSafeContainer, useKeyboardHeight } from '../components/KeyboardSafeWrapper';
 import { HamburgerIcon, BellIcon, SearchIcon } from '../components/Icons';
 import { F } from '../components/Theme';
-import { collection, query, where, onSnapshot, doc, updateDoc, addDoc } from 'firebase/firestore';
+import { collection, query, where, onSnapshot } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { getOrFetchUserProfile } from '../lib/userCache';
+import { acceptFriendRequest, rejectFriendRequest, pickPrimaryDmChat } from '../lib/friends';
 
 function TrashIcon() {
   return <Text style={{ fontSize: 18, color: '#E74C3C' }}>✕</Text>;
@@ -72,7 +73,7 @@ const FriendCard = React.memo(function FriendCard({
   friend: any;
   C: any;
   s: any;
-  onChat: (chatId: string) => void;
+  onChat: (friend: any) => void;
 }) {
   return (
     <View style={[s.friendCard, { backgroundColor: C.surface, borderColor: C.border }]}>
@@ -93,7 +94,7 @@ const FriendCard = React.memo(function FriendCard({
       </View>
 
       <View style={s.friendBtnRow}>
-        <TouchableOpacity style={[s.chatBtn, { backgroundColor: C.ink }]} onPress={() => onChat(friend.chatId)}>
+        <TouchableOpacity style={[s.chatBtn, { backgroundColor: C.ink }]} onPress={() => onChat(friend)}>
           <Text style={[s.chatBtnText, { color: C.bg }]}>SEND DM</Text>
         </TouchableOpacity>
       </View>
@@ -156,6 +157,7 @@ export default function SocialHubScreen() {
 
   // Search local list inputs
   const [searchQuery, setSearchQuery] = useState('');
+  const processingReqRef = useRef<Set<string>>(new Set());
 
   // 1. Instant AsyncStorage hydration + live Firestore observers
   useEffect(() => {
@@ -183,6 +185,49 @@ export default function SocialHubScreen() {
       AsyncStorage.setItem(cacheKey, JSON.stringify(latestCache)).catch(() => {});
     };
 
+    let latestFriendships: any[] = [];
+    let latestDmRooms: any[] = [];
+
+    const syncFriendsList = async () => {
+      const dmMap = new Map<string, any[]>();
+      for (const room of latestDmRooms) {
+        const otherUid = (room.uids || []).find((id: string) => id !== profile.uid);
+        if (!otherUid) continue;
+        const list = dmMap.get(otherUid) || [];
+        list.push(room);
+        dmMap.set(otherUid, list);
+      }
+
+      const seenFriendUids = new Set<string>();
+      const friendUids: string[] = [];
+      for (const f of latestFriendships) {
+        const otherUid = (f.uids || []).find((id: string) => id !== profile.uid);
+        if (!otherUid || seenFriendUids.has(otherUid)) continue;
+        seenFriendUids.add(otherUid);
+        friendUids.push(otherUid);
+      }
+
+      const resolvedFriends = await Promise.all(
+        friendUids.map(async (otherUid) => {
+          const uData = await getOrFetchUserProfile(otherUid);
+          const primaryDm = pickPrimaryDmChat(dmMap.get(otherUid) || []);
+          return {
+            chatId: primaryDm?.id || '',
+            uid: otherUid,
+            name: uData?.name || uData?.username || 'Classmate',
+            dept: uData?.dept || uData?.department || 'CoLearn Student',
+            level: uData?.level || uData?.academicLevel || '100 Level',
+            photoURL: uData?.photoURL || null,
+          };
+        })
+      );
+
+      latestCache.friends = resolvedFriends;
+      setFriendsList(resolvedFriends);
+      setLoading(false);
+      persistCache();
+    };
+
     // Live groups observer
     const qGroups = query(
       collection(db, 'chats'),
@@ -196,46 +241,43 @@ export default function SocialHubScreen() {
       persistCache();
     });
 
-    // Live private messages observer to establish friends listing
+    // Live friendships observer
+    const qFriendships = query(
+      collection(db, 'friendships'),
+      where('uids', 'array-contains', profile.uid)
+    );
+    const unsubFriendships = onSnapshot(qFriendships, (snapshot) => {
+      latestFriendships = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+      syncFriendsList();
+    });
+
+    // Live DM rooms observer (used only to attach primary chatId)
     const qDMs = query(
       collection(db, 'chats'),
       where('type', '==', 'dm'),
       where('uids', 'array-contains', profile.uid)
     );
-    const unsubDMs = onSnapshot(qDMs, async (snapshot) => {
-      const dmRooms = snapshot.docs.map(d => ({ id: d.id, ...d.data() as any }));
-
-      // Resolve other user names using cached profiles (drastically saves Firestore reads)
-      const resolvedFriends = await Promise.all(dmRooms.map(async (room) => {
-        const otherUid = room.uids.find((id: string) => id !== profile.uid);
-        if (!otherUid) return null;
-
-        const uData = await getOrFetchUserProfile(otherUid);
-        return {
-          chatId: room.id,
-          uid: otherUid,
-          name: uData?.name || uData?.username || 'Classmate',
-          dept: uData?.dept || uData?.department || 'CoLearn Student',
-          level: uData?.level || uData?.academicLevel || '100 Level',
-          photoURL: uData?.photoURL || null
-        };
-      }));
-
-      const cleanFriends = resolvedFriends.filter(Boolean);
-      latestCache.friends = cleanFriends;
-      setFriendsList(cleanFriends);
-      setLoading(false);
-      persistCache();
+    const unsubDMs = onSnapshot(qDMs, (snapshot) => {
+      latestDmRooms = snapshot.docs.map(d => ({ id: d.id, ...d.data() as any }));
+      syncFriendsList();
     });
 
-    // Live pending friend request observer
+    // Live pending friend request observer (deduplicated by sender)
     const qRequests = query(
       collection(db, 'friend_requests'),
       where('toUid', '==', profile.uid),
       where('status', '==', 'pending')
     );
     const unsubRequests = onSnapshot(qRequests, (snapshot) => {
-      const list = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+      const seenSenders = new Set<string>();
+      const list: any[] = [];
+      for (const d of snapshot.docs) {
+        const data = { id: d.id, ...(d.data() as any) };
+        if (data.fromUid && !seenSenders.has(data.fromUid)) {
+          seenSenders.add(data.fromUid);
+          list.push(data);
+        }
+      }
       latestCache.requests = list;
       setRequestsList(list);
       persistCache();
@@ -243,6 +285,7 @@ export default function SocialHubScreen() {
 
     return () => {
       unsubGroups();
+      unsubFriendships();
       unsubDMs();
       unsubRequests();
     };
@@ -250,41 +293,55 @@ export default function SocialHubScreen() {
 
   // 2. Request Actions
   const handleAcceptRequest = useCallback(async (request: any) => {
-    if (!profile) return;
+    if (!profile || processingReqRef.current.has(request.id)) return;
+    processingReqRef.current.add(request.id);
     try {
-      await updateDoc(doc(db, 'friend_requests', request.id), { status: 'accepted' });
-      await addDoc(collection(db, 'friendships'), {
-        uids: [profile.uid, request.fromUid],
-        createdAt: new Date().toISOString()
-      });
-
-      // Also auto create a DM chat session if it does not already exist
-      await addDoc(collection(db, 'chats'), {
-        type: 'dm',
-        uids: [profile.uid, request.fromUid],
-        lastMessage: 'Friendship establish',
-        lastSenderId: profile.uid,
-        lastUpdatedAt: new Date().toISOString()
+      await acceptFriendRequest({
+        currentUid: profile.uid,
+        fromUid: request.fromUid,
+        requestId: request.id,
       });
 
       Alert.alert('Request Accepted', `You are now friends with ${request.fromName || 'Student'}!`);
     } catch (e) {
       console.error(e);
       Alert.alert('Error', 'Failed to approve request.');
+    } finally {
+      processingReqRef.current.delete(request.id);
     }
   }, [profile]);
 
   const handleDeclineRequest = useCallback(async (request: any) => {
+    if (!profile || processingReqRef.current.has(request.id)) return;
+    processingReqRef.current.add(request.id);
     try {
-      await updateDoc(doc(db, 'friend_requests', request.id), { status: 'declined' });
+      await rejectFriendRequest({
+        currentUid: profile.uid,
+        fromUid: request.fromUid,
+        requestId: request.id,
+      });
       Alert.alert('Declined', 'Friend request has been ignored.');
     } catch (e) {
       console.error(e);
+    } finally {
+      processingReqRef.current.delete(request.id);
     }
-  }, []);
+  }, [profile]);
 
-  const handleOpenChat = useCallback((chatId: string) => {
-    router.push({ pathname: '/chat-room', params: { id: chatId } });
+  const handleOpenFriendChat = useCallback((friend: any) => {
+    router.push({
+      pathname: '/chat-room',
+      params: {
+        id: friend.chatId || '',
+        otherUid: friend.uid,
+        name: friend.name || 'Student',
+        isGroup: 'false',
+      },
+    });
+  }, [router]);
+
+  const handleOpenGroupChat = useCallback((groupId: string) => {
+    router.push({ pathname: '/chat-room', params: { id: groupId, isGroup: 'true' } });
   }, [router]);
 
   const handleSearchFocus = useCallback((tab: 'Friends' | 'Groups') => {
@@ -476,7 +533,7 @@ export default function SocialHubScreen() {
                     friend={friend}
                     C={C}
                     s={s}
-                    onChat={handleOpenChat}
+                    onChat={handleOpenFriendChat}
                   />
                 ))
               )}
@@ -515,7 +572,7 @@ export default function SocialHubScreen() {
                     group={group}
                     C={C}
                     s={s}
-                    onOpen={handleOpenChat}
+                    onOpen={handleOpenGroupChat}
                   />
                 ))
               )}

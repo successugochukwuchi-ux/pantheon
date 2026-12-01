@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import { collection, query, where, orderBy, onSnapshot, addDoc, doc, getDoc, limit, getDocs, updateDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
+import { deduplicateDmChats, getOrCreateDmChat } from '../lib/friends';
 import { useAuth } from '../contexts/AuthContext';
 import { Card, CardContent, CardHeader, CardTitle, CardFooter } from '../components/ui/card';
 import { Button } from '../components/ui/button';
@@ -91,6 +92,7 @@ export default function Chat() {
   };
   const scrollRef = useRef<HTMLDivElement>(null);
   const typingTimeoutRef = useRef<any>(null);
+  const openingTargetRef = useRef<string | null>(null);
 
   // Sound effects
   const messageSound = useRef(new Audio('https://assets.mixkit.co/active_storage/sfx/2354/2354-preview.mp3'));
@@ -213,7 +215,8 @@ export default function Chat() {
               lastMessage: `Join ${c.code} study group`
           } as any));
 
-          const allConversations = [...chatList, ...discussionList];
+          const dedupedChats = deduplicateDmChats(chatList, user.uid);
+          const allConversations = [...dedupedChats, ...discussionList];
 
           // Sort in memory
           allConversations.sort((a, b) => {
@@ -256,8 +259,11 @@ export default function Chat() {
       const updateFriends = async () => {
         try {
           const friendList: Friend[] = [];
+          const seenFriendUids = new Set<string>();
           for (const d of snapshot.docs) {
             const friendUid = d.data().uids.find((id: string) => id !== user.uid);
+            if (!friendUid || seenFriendUids.has(friendUid)) continue;
+            seenFriendUids.add(friendUid);
             const friendDoc = await getDoc(doc(db, 'users', friendUid));
             if (friendDoc.exists()) {
               friendList.push({
@@ -282,41 +288,43 @@ export default function Chat() {
   useEffect(() => {
     if (!user || !targetUid || loading) return;
 
+    const existingChat = chats.find(c => c.type === 'dm' && c.uids.includes(targetUid));
+    if (existingChat) {
+      setActiveChat(existingChat);
+      return;
+    }
+
+    if (openingTargetRef.current === targetUid) return;
+    openingTargetRef.current = targetUid;
+
     const openChat = async () => {
-      // Verify friendship first before opening or creating a new DM session
-      const fQuery = query(collection(db, 'friendships'), where('uids', 'array-contains', user.uid));
-      const fSnap = await getDocs(fQuery);
-      const isFriend = fSnap.docs.some(d => (d.data().uids || []).includes(targetUid));
+      try {
+        // Verify friendship first before opening or creating a new DM session
+        const fQuery = query(collection(db, 'friendships'), where('uids', 'array-contains', user.uid));
+        const fSnap = await getDocs(fQuery);
+        const isFriend = fSnap.docs.some(d => (d.data().uids || []).includes(targetUid));
 
-      if (!isFriend) {
-        toast.error('Access Restricted: Chatting is only available between friends or study group members.');
-        navigate('/chat');
-        return;
-      }
+        if (!isFriend) {
+          toast.error('Access Restricted: Chatting is only available between friends or study group members.');
+          navigate('/chat');
+          return;
+        }
 
-      // Check if DM already exists
-      const existingChat = chats.find(c => c.type === 'dm' && c.uids.includes(targetUid));
-      if (existingChat) {
-        setActiveChat(existingChat);
-      } else {
-        // Create new DM
-        try {
-          await addDoc(collection(db, 'chats'), {
-            type: 'dm',
-            uids: [user.uid, targetUid],
-            lastMessage: 'Chat started',
-            lastSenderId: user.uid,
-            createdAt: new Date().toISOString(),
-            lastUpdatedAt: new Date().toISOString()
-          });
-        } catch (err) {
-          toast.error('Failed to start chat');
+        const { id: dmId, data: dmData } = await getOrCreateDmChat(user.uid, targetUid);
+        const friendDoc = await getDoc(doc(db, 'users', targetUid));
+        const friendProfile = friendDoc.exists() ? (friendDoc.data() as UserProfile) : undefined;
+        setActiveChat({ id: dmId, ...dmData, friendProfile } as ChatRoom);
+      } catch (err) {
+        toast.error('Failed to start chat');
+      } finally {
+        if (openingTargetRef.current === targetUid) {
+          openingTargetRef.current = null;
         }
       }
     };
 
     openChat();
-  }, [targetUid, user, loading, chats]);
+  }, [targetUid, user, loading, chats, navigate]);
 
   // Listen for messages in active chat
   useEffect(() => {

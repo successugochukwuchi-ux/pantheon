@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { collection, query, where, getDocs, doc, deleteDoc, addDoc, getDoc } from 'firebase/firestore';
+import { collection, query, where, getDocs, doc, deleteDoc, getDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
+import { acceptFriendRequest, rejectFriendRequest } from '../lib/friends';
 import { useAuth } from '../contexts/AuthContext';
 import { Button, buttonVariants } from '../components/ui/button';
 import { Avatar, AvatarFallback, AvatarImage } from '../components/ui/avatar';
@@ -60,6 +61,7 @@ export default function Friends() {
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [refreshTrigger, setRefreshTrigger] = useState(0);
+  const [processingRequestId, setProcessingRequestId] = useState<string | null>(null);
 
   const friendsRef = React.useRef<Friendship[]>([]);
 
@@ -70,26 +72,37 @@ export default function Friends() {
   useEffect(() => {
     if (!user) return;
 
-    // Fetch friend requests
+    // Fetch friend requests (deduplicated by sender)
     const qRequests = query(collection(db, 'friend_requests'), where('toUid', '==', user.uid), where('status', '==', 'pending'));
     getDocs(qRequests).then((snapshot) => {
-      setRequests(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as FriendRequest)));
+      const seenSenders = new Set<string>();
+      const uniqueRequests: FriendRequest[] = [];
+      for (const d of snapshot.docs) {
+        const data = { id: d.id, ...d.data() } as FriendRequest;
+        if (!seenSenders.has(data.fromUid)) {
+          seenSenders.add(data.fromUid);
+          uniqueRequests.push(data);
+        }
+      }
+      setRequests(uniqueRequests);
     }).catch((error) => {
       handleFirestoreError(error, OperationType.LIST, 'friend_requests');
     });
 
-    // Fetch friendships
+    // Fetch friendships (deduplicated by friendUid)
     const qFriends = query(collection(db, 'friendships'), where('uids', 'array-contains', user.uid));
     getDocs(qFriends).then((snapshot) => {
       const friendshipsData = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as any));
       
       const updateList = async () => {
         const updatedFriendsList: Friendship[] = [];
+        const seenFriendUids = new Set<string>();
         const currentFriends = friendsRef.current;
         
         for (const data of friendshipsData) {
           const friendUid = data.uids.find((id: string) => id !== user.uid);
-          if (!friendUid) continue;
+          if (!friendUid || seenFriendUids.has(friendUid)) continue;
+          seenFriendUids.add(friendUid);
 
           const existingFriend = currentFriends.find(f => f.friendUid === friendUid);
           
@@ -133,26 +146,38 @@ export default function Friends() {
   }, [user, refreshTrigger]);
 
   const handleAcceptRequest = async (request: FriendRequest) => {
+    if (!user || processingRequestId) return;
+    setProcessingRequestId(request.id);
     try {
-      await addDoc(collection(db, 'friendships'), {
-        uids: [user!.uid, request.fromUid],
-        createdAt: new Date().toISOString()
+      await acceptFriendRequest({
+        currentUid: user.uid,
+        fromUid: request.fromUid,
+        requestId: request.id,
       });
-      await deleteDoc(doc(db, 'friend_requests', request.id));
       toast.success('Friend request accepted!');
       setRefreshTrigger(p => p + 1);
     } catch (err) {
       toast.error('Failed to accept request');
+    } finally {
+      setProcessingRequestId(null);
     }
   };
 
-  const handleRejectRequest = async (requestId: string) => {
+  const handleRejectRequest = async (request: FriendRequest) => {
+    if (!user || processingRequestId) return;
+    setProcessingRequestId(request.id);
     try {
-      await deleteDoc(doc(db, 'friend_requests', requestId));
+      await rejectFriendRequest({
+        currentUid: user.uid,
+        fromUid: request.fromUid,
+        requestId: request.id,
+      });
       toast.info('Friend request rejected');
       setRefreshTrigger(p => p + 1);
     } catch (err) {
       toast.error('Failed to reject request');
+    } finally {
+      setProcessingRequestId(null);
     }
   };
 
@@ -468,15 +493,17 @@ export default function Friends() {
                             variant="default" 
                             size="sm" 
                             className="rounded-xl h-9 px-4 font-bold text-[11px] shadow-sm transition-all" 
+                            disabled={processingRequestId === req.id}
                             onClick={() => handleAcceptRequest(req)}
                           >
-                            Accept
+                            {processingRequestId === req.id ? 'Accepting...' : 'Accept'}
                           </Button>
                           <Button 
                             variant="secondary" 
                             size="icon" 
                             className="h-9 w-9 rounded-xl text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors" 
-                            onClick={() => handleRejectRequest(req.id)}
+                            disabled={processingRequestId === req.id}
+                            onClick={() => handleRejectRequest(req)}
                           >
                             <X className="h-4 w-4" />
                           </Button>

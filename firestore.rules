@@ -109,6 +109,17 @@ service cloud.firestore {
       );
     }
 
+    function isNotBanned() {
+      return !exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isBanned', false) != true;
+    }
+
+    function callerAt() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('At', 'futo').lower()
+        : 'futo';
+    }
+
     // ===============================================================
     // 2. ENTITY VALIDATORS
     // ===============================================================
@@ -338,8 +349,19 @@ service cloud.firestore {
 
     // Chat rules - Vendors blocked
     match /chats/{chatId} {
-      allow read, list: if isSignedIn() && !isLevel3Vendor() && (isAdmin() || request.auth.uid in resource.data.uids);
-      allow create: if isSignedIn() && !isLevel3Vendor() && request.auth.uid in incoming().uids;
+      allow get: if isSignedIn() && !isLevel3Vendor() && (resource == null || isAdmin() || request.auth.uid in resource.data.uids);
+      allow list: if isSignedIn() && !isLevel3Vendor() && (isAdmin() || request.auth.uid in resource.data.uids);
+      allow create: if isSignedIn() && !isLevel3Vendor() &&
+                      isValidId(chatId) &&
+                      request.auth.uid in incoming().uids &&
+                      (incoming().type != 'dm' || (
+                        incoming().uids is list &&
+                        incoming().uids.size() == 2 &&
+                        incoming().uids[0] != incoming().uids[1] &&
+                        (incoming().uids[0] < incoming().uids[1]
+                          ? chatId == 'dm_' + incoming().uids[0] + '_' + incoming().uids[1]
+                          : chatId == 'dm_' + incoming().uids[1] + '_' + incoming().uids[0])
+                      ));
       allow update: if isSignedIn() && !isLevel3Vendor() && (isAdmin() || request.auth.uid in resource.data.uids);
       
       match /messages/{messageId} {
@@ -350,15 +372,42 @@ service cloud.firestore {
     }
 
     match /friendships/{friendshipId} {
-      allow read, list: if isSignedIn() && !isLevel3Vendor() && (isAdmin() || request.auth.uid in resource.data.uids);
-      allow create: if isSignedIn() && !isLevel3Vendor() && request.auth.uid in incoming().uids;
+      allow get: if isSignedIn() && !isLevel3Vendor() && (resource == null || isAdmin() || request.auth.uid in resource.data.uids);
+      allow list: if isSignedIn() && !isLevel3Vendor() && (isAdmin() || request.auth.uid in resource.data.uids);
+      allow create: if isSignedIn() && !isLevel3Vendor() &&
+                      isValidId(friendshipId) &&
+                      request.auth.uid in incoming().uids &&
+                      incoming().uids is list &&
+                      incoming().uids.size() == 2 &&
+                      incoming().uids[0] != incoming().uids[1] &&
+                      (incoming().uids[0] < incoming().uids[1]
+                        ? friendshipId == 'friend_' + incoming().uids[0] + '_' + incoming().uids[1]
+                        : friendshipId == 'friend_' + incoming().uids[1] + '_' + incoming().uids[0]);
       allow delete: if isSignedIn() && (isAdmin() || request.auth.uid in resource.data.uids);
     }
 
     match /friend_requests/{requestId} {
-      allow read, list: if isSignedIn() && !isLevel3Vendor() && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
-      allow create: if isSignedIn() && !isLevel3Vendor() && incoming().fromUid == request.auth.uid;
-      allow update, delete: if isSignedIn() && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+      allow get: if isSignedIn() && !isLevel3Vendor() && (resource == null || resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+      allow list: if isSignedIn() && !isLevel3Vendor() && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+      allow create: if isSignedIn() && !isLevel3Vendor() &&
+                      isValidId(requestId) &&
+                      incoming().fromUid == request.auth.uid &&
+                      incoming().toUid is string &&
+                      incoming().toUid != request.auth.uid &&
+                      incoming().status == 'pending' &&
+                      (incoming().fromUid < incoming().toUid
+                        ? requestId == 'req_' + incoming().fromUid + '_' + incoming().toUid
+                        : requestId == 'req_' + incoming().toUid + '_' + incoming().fromUid);
+      allow update: if isSignedIn() && !isLevel3Vendor() &&
+                      resource.data.toUid == request.auth.uid &&
+                      resource.data.status == 'pending' &&
+                      incoming().fromUid == resource.data.fromUid &&
+                      incoming().toUid == resource.data.toUid &&
+                      incoming().status in ['accepted', 'declined', 'rejected'];
+      allow delete: if isSignedIn() && (
+        (resource.data.fromUid == request.auth.uid && resource.data.status == 'pending') ||
+        resource.data.toUid == request.auth.uid
+      );
     }
 
     match /progress/{progressId} {
@@ -465,6 +514,87 @@ service cloud.firestore {
       allow read, list: if isSignedIn();
       allow create: if isSignedIn() && (incoming().vendorId == request.auth.uid || incoming().type == 'commission' || isAdmin());
       allow update, delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 4. ADMIN MCP SERVER (TOKENS, STAGED PROPOSALS, AUDIT LOGS)
+    // ===============================================================
+
+    function isValidMcpProposalCreate(data) {
+      return data.status == 'pending' &&
+             data.actionType in ['create_note', 'update_note', 'create_question_sheet', 'add_questions', 'update_questions'] &&
+             data.targetCollection in ['notes', 'questionSheets'] &&
+             data.courseId is string && data.courseId.size() > 0 &&
+             data.At is string && data.At.size() > 0 &&
+             data.createdByAdminUid is string &&
+             data.createdByTokenId is string &&
+             data.serverIntegrity is string && data.serverIntegrity.size() == 64 &&
+             exists(/databases/$(database)/documents/mcp_tokens/$(data.createdByTokenId)) &&
+             get(/databases/$(database)/documents/mcp_tokens/$(data.createdByTokenId)).data.isRevoked == false &&
+             get(/databases/$(database)/documents/mcp_tokens/$(data.createdByTokenId)).data.adminUid == data.createdByAdminUid &&
+             (
+               get(/databases/$(database)/documents/mcp_tokens/$(data.createdByTokenId)).data.adminLevel == '5' ||
+               get(/databases/$(database)/documents/mcp_tokens/$(data.createdByTokenId)).data.At.lower() == data.At.lower()
+             ) &&
+             exists(/databases/$(database)/documents/users/$(data.createdByAdminUid)) &&
+             get(/databases/$(database)/documents/users/$(data.createdByAdminUid)).data.get('isBanned', false) != true &&
+             (
+               get(/databases/$(database)/documents/users/$(data.createdByAdminUid)).data.get('level', '1') in ['4', '5'] ||
+               get(/databases/$(database)/documents/users/$(data.createdByAdminUid)).data.get('email', '') == 'successugochukwuchi@gmail.com'
+             );
+    }
+
+    match /mcp_tokens/{tokenId} {
+      allow get, list: if isNotBanned() && (isLevel5() || (isLevel4() && existing().get('At', 'futo').lower() == callerAt()));
+      allow create: if isValidId(tokenId) &&
+                      isNotBanned() &&
+                      (isLevel5() || (isLevel4() && incoming().At.lower() == callerAt() && incoming().adminLevel == '4')) &&
+                      incoming().tokenId == tokenId &&
+                      incoming().adminUid == request.auth.uid &&
+                      incoming().tokenHash is string && incoming().tokenHash.size() == 64 &&
+                      incoming().isRevoked == false;
+      allow update: if isNotBanned() &&
+                      (isLevel5() || (isLevel4() && existing().get('At', 'futo').lower() == callerAt())) &&
+                      incoming().diff(existing()).affectedKeys().hasOnly(['isRevoked', 'revokedAt', 'revokedBy', 'lastUsedAt']) &&
+                      incoming().isRevoked is bool;
+      allow delete: if isLevel5();
+    }
+
+    match /mcp_token_verifiers/{tokenHash} {
+      allow list: if false;
+      allow get: if isSignedIn() && tokenHash.matches('^[a-f0-9]{64}$');
+      allow create: if tokenHash.matches('^[a-f0-9]{64}$') &&
+                      isNotBanned() &&
+                      (isLevel5() || (isLevel4() && incoming().At.lower() == callerAt() && incoming().adminLevel == '4')) &&
+                      incoming().adminUid == request.auth.uid &&
+                      incoming().tokenId is string &&
+                      incoming().isRevoked == false;
+      allow update: if isNotBanned() &&
+                      (isLevel5() || (isLevel4() && existing().get('At', 'futo').lower() == callerAt())) &&
+                      incoming().diff(existing()).affectedKeys().hasOnly(['isRevoked', 'expiresAt']);
+      allow delete: if isLevel5();
+    }
+
+    match /mcp_proposals/{proposalId} {
+      allow get, list: if isNotBanned() && (isLevel5() || (isLevel4() && existing().get('At', 'futo').lower() == callerAt()));
+      allow create: if isSignedIn() && isValidMcpProposalCreate(incoming());
+      allow update: if isNotBanned() &&
+                      (isLevel5() || (isLevel4() && existing().get('At', 'futo').lower() == callerAt())) &&
+                      existing().status == 'pending' &&
+                      incoming().status in ['approved', 'rejected'] &&
+                      incoming().reviewedByUid == request.auth.uid &&
+                      incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedByUid', 'reviewedByName', 'reviewedAt', 'reviewReason', 'appliedTargetId']);
+      allow delete: if isLevel5();
+    }
+
+    match /mcp_audit_logs/{logId} {
+      allow get, list: if isNotBanned() && (isLevel5() || (isLevel4() && existing().get('At', 'futo').lower() == callerAt()));
+      allow create: if isSignedIn() &&
+                      incoming().eventType is string &&
+                      incoming().adminUid is string &&
+                      incoming().At is string &&
+                      incoming().status in ['ok', 'error', 'denied'];
+      allow update, delete: if false;
     }
   }
 }
