@@ -1296,95 +1296,111 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
           if (!open && !submittingDecision) setSelectedProposal(null);
         }}
       >
-        <DialogContent className="max-w-4xl max-h-[90vh] flex flex-col">
+        <DialogContent className="w-[96vw] max-w-[96vw] sm:max-w-[96vw] md:max-w-[96vw] lg:max-w-[96vw] xl:max-w-[95vw] h-[94vh] max-h-[94vh] flex flex-col p-5 gap-3 overflow-hidden">
           {selectedProposal && (
             <>
-              <DialogHeader>
-                <DialogTitle className="flex flex-wrap items-center gap-2">
+              <DialogHeader className="shrink-0 pr-8 gap-1">
+                <DialogTitle className="flex flex-wrap items-center gap-2 text-lg">
                   <span>{ACTION_LABELS[selectedProposal.actionType]}</span>
                   <span className="text-sm font-normal text-muted-foreground">
                     · {selectedProposal.courseCode} ({selectedProposal.At.toUpperCase()})
                   </span>
                 </DialogTitle>
-                <DialogDescription>
+                <DialogDescription className="text-xs sm:text-sm">
                   {selectedProposal.diffSummary?.summaryText || selectedProposal.rationale}
                 </DialogDescription>
               </DialogHeader>
 
               {staleWarning && (
-                <div className="p-3 rounded-lg border border-amber-500/50 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">
+                <div className="shrink-0 px-3 py-2 rounded-lg border border-amber-500/50 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">
                   <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
                   <span>{staleWarning}</span>
                 </div>
               )}
 
               {selectedProposal.rationale && (
-                <div className="text-xs text-muted-foreground bg-muted/40 rounded-lg p-2.5 border">
+                <div className="shrink-0 text-xs text-muted-foreground bg-muted/40 rounded-lg px-3 py-2 border leading-relaxed">
                   <strong className="text-foreground">Agent Rationale: </strong>
                   {selectedProposal.rationale}
                 </div>
               )}
 
               {/* Inspector View Tabs */}
-              <div className="flex items-center gap-1.5 border-b pb-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={inspectorView === 'preview' ? 'default' : 'ghost'}
-                  onClick={() => setInspectorView('preview')}
-                  className="h-7 text-xs gap-1.5"
-                >
-                  <Eye className="h-3.5 w-3.5" />
-                  <span>Student Preview</span>
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={inspectorView === 'diff' ? 'default' : 'ghost'}
-                  onClick={() => setInspectorView('diff')}
-                  className="h-7 text-xs gap-1.5"
-                >
-                  <FileDiff className="h-3.5 w-3.5" />
-                  <span>PLX / Diff</span>
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={inspectorView === 'diagnostics' ? 'default' : 'ghost'}
-                  onClick={() => setInspectorView('diagnostics')}
-                  className="h-7 text-xs gap-1.5"
-                >
-                  <Code2 className="h-3.5 w-3.5" />
-                  <span>
-                    Verification ({selectedProposal.verificationReport?.errorCount || 0}E /{' '}
-                    {selectedProposal.verificationReport?.warningCount || 0}W)
-                  </span>
-                </Button>
+              <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b pb-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={inspectorView === 'preview' ? 'default' : 'ghost'}
+                    onClick={() => setInspectorView('preview')}
+                    className="h-8 text-xs gap-1.5"
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                    <span>Student Preview</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={inspectorView === 'diff' ? 'default' : 'ghost'}
+                    onClick={() => setInspectorView('diff')}
+                    className="h-8 text-xs gap-1.5"
+                  >
+                    <FileDiff className="h-3.5 w-3.5" />
+                    <span>PLX / Diff</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={inspectorView === 'diagnostics' ? 'default' : 'ghost'}
+                    onClick={() => setInspectorView('diagnostics')}
+                    className={`h-8 text-xs gap-1.5 ${
+                      inspectorView !== 'diagnostics' &&
+                      (selectedProposal.verificationReport?.errorCount || 0) > 0
+                        ? 'text-destructive hover:text-destructive'
+                        : inspectorView !== 'diagnostics' &&
+                            (selectedProposal.verificationReport?.warningCount || 0) > 0
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : ''
+                    }`}
+                  >
+                    <Code2 className="h-3.5 w-3.5" />
+                    <span>
+                      Verification ({selectedProposal.verificationReport?.errorCount || 0}E /{' '}
+                      {selectedProposal.verificationReport?.warningCount || 0}W)
+                    </span>
+                  </Button>
+                </div>
+
+                <div className="text-[11px] text-muted-foreground hidden sm:block">
+                  Agent: <strong className="text-foreground">{selectedProposal.createdByTokenLabel}</strong>
+                  {' · '}
+                  {new Date(selectedProposal.createdAt).toLocaleString()}
+                </div>
               </div>
 
-              <div className="flex-1 overflow-y-auto pr-1 space-y-4 min-h-[240px] max-h-[52vh]">
+              <div className="flex-1 min-h-0 overflow-y-auto pr-2 space-y-4">
                 {inspectorView === 'preview' && (
                   <div className="space-y-4">
                     {selectedProposal.targetCollection === 'notes' && (
-                      <div className="p-4 rounded-xl border bg-background space-y-3">
-                        <div className="border-b pb-2">
+                      <div className="p-5 sm:p-6 rounded-xl border bg-background space-y-4">
+                        <div className="border-b pb-3">
                           <div className="text-xs uppercase tracking-wider text-muted-foreground">
                             {selectedProposal.proposedPayload?.type || 'lecture'} Note Preview
                           </div>
-                          <div className="text-lg font-bold text-foreground">
+                          <div className="text-xl font-bold text-foreground mt-0.5">
                             {selectedProposal.proposedPayload?.title}
                           </div>
                         </div>
-                        <div className="space-y-2">
+                        <div className="space-y-3">
                           {parsedProposalBlocks.map((b, idx) => renderNoteBlockPreview(b, idx))}
                         </div>
                       </div>
                     )}
 
                     {selectedProposal.targetCollection === 'questionSheets' && (
-                      <div className="space-y-3">
+                      <div className="space-y-4">
                         {selectedProposal.actionType === 'create_question_sheet' && (
-                          <div className="p-3 rounded-lg bg-muted/40 border text-xs flex flex-wrap gap-3">
+                          <div className="p-3 rounded-lg bg-muted/40 border text-xs flex flex-wrap gap-4">
                             <span>
                               <strong>Level:</strong>{' '}
                               {selectedProposal.proposedPayload?.academicLevel}
@@ -1401,49 +1417,51 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
                             </span>
                           </div>
                         )}
-                        {previewQuestions.map((q, qi) => (
-                          <div key={q.id || qi} className="p-3.5 rounded-xl border space-y-2">
-                            <div className="text-xs font-semibold text-muted-foreground">
-                              Question {q.order || qi + 1}
-                              {q.id ? ` (${q.id})` : ''}
-                            </div>
-                            <div className="text-sm font-medium">
-                              <MathMarkdown content={q.text} />
-                            </div>
-                            <div className="p-2 rounded bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-800 dark:text-emerald-200">
-                              <strong>Correct: </strong>
-                              <MathMarkdown content={q.correctAnswer} />
-                            </div>
-                            <div className="space-y-1">
-                              {(q.incorrectAnswers || []).map((inc, ii) => (
-                                <div
-                                  key={ii}
-                                  className="p-2 rounded bg-muted/40 border text-xs text-muted-foreground"
-                                >
-                                  Distractor {ii + 1}: <MathMarkdown content={inc} />
-                                </div>
-                              ))}
-                            </div>
-                            {q.explanation && (
-                              <div className="text-xs text-muted-foreground border-t pt-2">
-                                <strong>Explanation: </strong>
-                                <MathMarkdown content={q.explanation} />
+                        <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+                          {previewQuestions.map((q, qi) => (
+                            <div key={q.id || qi} className="p-4 rounded-xl border bg-background space-y-2.5">
+                              <div className="text-xs font-semibold text-muted-foreground">
+                                Question {q.order || qi + 1}
+                                {q.id ? ` (${q.id})` : ''}
                               </div>
-                            )}
-                          </div>
-                        ))}
+                              <div className="text-sm font-medium">
+                                <MathMarkdown content={q.text} />
+                              </div>
+                              <div className="p-2.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-800 dark:text-emerald-200">
+                                <strong>Correct: </strong>
+                                <MathMarkdown content={q.correctAnswer} />
+                              </div>
+                              <div className="space-y-1.5">
+                                {(q.incorrectAnswers || []).map((inc, ii) => (
+                                  <div
+                                    key={ii}
+                                    className="p-2 rounded bg-muted/40 border text-xs text-muted-foreground"
+                                  >
+                                    Distractor {ii + 1}: <MathMarkdown content={inc} />
+                                  </div>
+                                ))}
+                              </div>
+                              {q.explanation && (
+                                <div className="text-xs text-muted-foreground border-t pt-2">
+                                  <strong>Explanation: </strong>
+                                  <MathMarkdown content={q.explanation} />
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
                       </div>
                     )}
                   </div>
                 )}
 
                 {inspectorView === 'diff' && (
-                  <div className="grid gap-3 md:grid-cols-2">
-                    <div className="space-y-1.5">
+                  <div className="grid gap-4 lg:grid-cols-2 h-full">
+                    <div className="flex flex-col space-y-1.5 min-h-[380px]">
                       <div className="text-xs font-semibold text-muted-foreground">
                         Before (Live Snapshot)
                       </div>
-                      <pre className="p-3 rounded-lg bg-muted/40 border text-[11px] font-mono whitespace-pre-wrap break-words max-h-96 overflow-y-auto">
+                      <pre className="flex-1 p-4 rounded-lg bg-muted/40 border text-xs font-mono whitespace-pre-wrap break-words min-h-[420px] max-h-[62vh] overflow-y-auto leading-relaxed">
                         {selectedProposal.diffSummary?.beforePlxPreview ||
                           selectedProposal.beforeSnapshot?.plx ||
                           (selectedProposal.beforeSnapshot?.beforeQuestions
@@ -1455,11 +1473,11 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
                             : '(New creation — no prior live content)')}
                       </pre>
                     </div>
-                    <div className="space-y-1.5">
+                    <div className="flex flex-col space-y-1.5 min-h-[380px]">
                       <div className="text-xs font-semibold text-primary">
                         After (Proposed Content)
                       </div>
-                      <pre className="p-3 rounded-lg bg-slate-950 text-slate-100 border border-slate-800 text-[11px] font-mono whitespace-pre-wrap break-words max-h-96 overflow-y-auto">
+                      <pre className="flex-1 p-4 rounded-lg bg-slate-950 text-slate-100 border border-slate-800 text-xs font-mono whitespace-pre-wrap break-words min-h-[420px] max-h-[62vh] overflow-y-auto leading-relaxed">
                         {selectedProposal.diffSummary?.plxPreview ||
                           JSON.stringify(
                             selectedProposal.proposedPayload?.changedQuestions ||
@@ -1474,53 +1492,80 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
                 )}
 
                 {inspectorView === 'diagnostics' && (
-                  <div className="space-y-3">
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-                      <div className="p-2.5 rounded-lg border">
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 text-xs">
+                      <div className="p-3 rounded-lg border bg-background">
+                        <div className="text-muted-foreground">Errors / Warnings</div>
+                        <div className="font-bold text-base mt-0.5">
+                          <span className="text-destructive">
+                            {selectedProposal.verificationReport?.errorCount ?? 0}E
+                          </span>
+                          {' / '}
+                          <span className="text-amber-600 dark:text-amber-400">
+                            {selectedProposal.verificationReport?.warningCount ?? 0}W
+                          </span>
+                        </div>
+                      </div>
+                      <div className="p-3 rounded-lg border bg-background">
                         <div className="text-muted-foreground">Total Blocks</div>
-                        <div className="font-bold text-base">
+                        <div className="font-bold text-base mt-0.5">
                           {selectedProposal.verificationReport?.totalBlocks ?? '—'}
                         </div>
                       </div>
-                      <div className="p-2.5 rounded-lg border">
+                      <div className="p-3 rounded-lg border bg-background">
                         <div className="text-muted-foreground">Math Expressions</div>
-                        <div className="font-bold text-base">
+                        <div className="font-bold text-base mt-0.5">
                           {selectedProposal.verificationReport?.mathExpressionsChecked ?? '—'}
                         </div>
                       </div>
-                      <div className="p-2.5 rounded-lg border">
+                      <div className="p-3 rounded-lg border bg-background">
                         <div className="text-muted-foreground">Questions</div>
-                        <div className="font-bold text-base">
+                        <div className="font-bold text-base mt-0.5">
                           {selectedProposal.verificationReport?.questionsCount ??
                             previewQuestions.length}
                         </div>
                       </div>
-                      <div className="p-2.5 rounded-lg border">
+                      <div className="p-3 rounded-lg border bg-background">
                         <div className="text-muted-foreground">Integrity HMAC</div>
-                        <div className="font-mono text-[11px] truncate">
+                        <div className="font-mono text-xs truncate mt-1">
                           {selectedProposal.serverIntegrity
-                            ? `${selectedProposal.serverIntegrity.slice(0, 12)}…`
+                            ? `${selectedProposal.serverIntegrity.slice(0, 14)}…`
                             : '—'}
                         </div>
                       </div>
                     </div>
 
                     {selectedProposal.verificationReport?.issues?.length ? (
-                      <div className="space-y-2">
+                      <div className="space-y-2.5">
                         {selectedProposal.verificationReport.issues.map((iss, idx) => (
                           <div
                             key={idx}
-                            className={`p-2.5 rounded-lg border text-xs ${
+                            className={`p-3.5 rounded-lg border text-xs space-y-2 ${
                               iss.severity === 'error'
                                 ? 'border-destructive/50 bg-destructive/10 text-destructive'
-                                : 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                                : 'border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-200'
                             }`}
                           >
-                            <div className="font-semibold">
-                              [{iss.severity.toUpperCase()}] {iss.code} · {iss.tag || iss.category} (Line{' '}
-                              {iss.line})
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="font-semibold text-sm">
+                                [{iss.severity.toUpperCase()}] {iss.code} · {iss.tag || iss.category}
+                              </div>
+                              <div className="font-mono text-[11px] px-2 py-0.5 rounded bg-background/70 border">
+                                Line {iss.line}
+                              </div>
                             </div>
-                            <div>{iss.message}</div>
+                            <div className="text-xs leading-relaxed">{iss.message}</div>
+                            {iss.snippet && (
+                              <pre className="p-2.5 rounded bg-slate-950 text-slate-100 border border-slate-800 font-mono text-[11px] whitespace-pre-wrap break-words overflow-x-auto">
+                                {iss.snippet}
+                              </pre>
+                            )}
+                            {iss.suggestion && (
+                              <div className="p-2 rounded bg-background/80 border text-foreground text-xs">
+                                <strong>Suggestion: </strong>
+                                {iss.suggestion}
+                              </div>
+                            )}
                           </div>
                         ))}
                       </div>
@@ -1535,20 +1580,21 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
               </div>
 
               {selectedProposal.status === 'pending' ? (
-                <div className="space-y-3 border-t pt-3">
-                  <div className="space-y-1">
+                <div className="shrink-0 border-t pt-3 flex flex-col lg:flex-row lg:items-end gap-3">
+                  <div className="flex-1 space-y-1">
                     <Label htmlFor="mcp-review-note" className="text-xs">
                       Review Note / Rejection Reason (optional)
                     </Label>
                     <Textarea
                       id="mcp-review-note"
-                      rows={2}
+                      rows={1}
+                      className="min-h-[40px] max-h-24 resize-y"
                       placeholder="Add optional verification note or reason if rejecting..."
                       value={reviewReason}
                       onChange={(e) => setReviewReason(e.target.value)}
                     />
                   </div>
-                  <DialogFooter className="gap-2 sm:gap-2">
+                  <DialogFooter className="mx-0 mb-0 rounded-none border-0 bg-transparent p-0 gap-2 sm:gap-2 shrink-0">
                     <Button
                       type="button"
                       variant="outline"
@@ -1575,7 +1621,7 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
                   </DialogFooter>
                 </div>
               ) : (
-                <div className="border-t pt-3 text-xs text-muted-foreground">
+                <div className="shrink-0 border-t pt-3 text-xs text-muted-foreground">
                   Reviewed by <strong>{selectedProposal.reviewedByName}</strong> on{' '}
                   {selectedProposal.reviewedAt
                     ? new Date(selectedProposal.reviewedAt).toLocaleString()
