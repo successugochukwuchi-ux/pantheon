@@ -508,6 +508,7 @@ export interface McpAuditLog {
     | 'tool_call'
     | 'proposal_created'
     | 'proposal_updated'
+    | 'proposal_deleted'
     | 'proposal_approved'
     | 'proposal_rejected';
   tokenId?: string;

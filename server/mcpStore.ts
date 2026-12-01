@@ -9,8 +9,10 @@ import {
   addDoc,
   setDoc,
   updateDoc,
+  deleteDoc,
   query,
   where,
+  serverTimestamp,
 } from 'firebase/firestore';
 import { signInAnonymously } from 'firebase/auth';
 import { serverDb, serverAuth } from './firebaseServer.js';
@@ -705,6 +707,37 @@ export class McpFirestoreStore {
       }
     } catch (mirrorErr: any) {
       console.warn('[MCPStore] Staged mirror update warning:', mirrorErr?.message || mirrorErr);
+    }
+  }
+
+  async deletePendingStagingProposal(
+    ctx: McpSessionContext,
+    proposalId: string
+  ): Promise<void> {
+    await ensureServerFirestoreAuth();
+    const cleanId = String(proposalId || '').trim();
+    if (!cleanId) {
+      throw new Error('proposalId is required.');
+    }
+    if (!/^[a-f0-9]{64}$/.test(ctx.tokenHash)) {
+      throw new Error('Invalid MCP token verifier context.');
+    }
+
+    const proposalRef = doc(serverDb, 'mcp_proposals', cleanId);
+    // Step 1: Stamp short-lived delete intent verified against mcp_token_verifiers & campus scope.
+    await updateDoc(proposalRef, {
+      deleteRequestedByTokenHash: ctx.tokenHash,
+      deleteRequestedAt: serverTimestamp(),
+    });
+
+    // Step 2: Delete the pending proposal document from mcp_proposals.
+    await deleteDoc(proposalRef);
+
+    // Step 3: Best-effort cleanup of the token-scoped staged mirror document.
+    try {
+      await deleteDoc(doc(serverDb, 'mcp_token_verifiers', ctx.tokenHash, 'staged', cleanId));
+    } catch (mirrorErr: any) {
+      console.warn('[MCPStore] Staged mirror delete warning:', mirrorErr?.message || mirrorErr);
     }
   }
 

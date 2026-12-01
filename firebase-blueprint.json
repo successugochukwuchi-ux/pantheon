@@ -1288,6 +1288,8 @@
         "lastEditedByAdminUid": { "type": "string" },
         "lastEditedByAdminName": { "type": "string" },
         "lastEditedByTokenHash": { "type": "string" },
+        "deleteRequestedByTokenHash": { "type": "string" },
+        "deleteRequestedAt": { "type": "string", "format": "date-time" },
         "reviewedByUid": { "type": "string" },
         "reviewedByName": { "type": "string" },
         "reviewedAt": { "type": "string", "format": "date-time" },

@@ -287,7 +287,7 @@ export function createCoLearnMcpServer(
     {
       title: 'List MCP Staging Proposals',
       description:
-        'View pending, approved, or rejected MCP staging proposals inside your campus scope (including revisionCount, updatedAt, and admin rejection notes so you can inspect and revise pending drafts with get_mcp_proposal / update_pending_proposal instead of creating duplicate proposals).',
+        'View pending, approved, or rejected MCP staging proposals inside your campus scope (including revisionCount, updatedAt, and admin rejection notes so you can inspect, revise with get_mcp_proposal / update_pending_proposal, or remove obsolete pending drafts with delete_staged_proposal).',
       inputSchema: {
         status: z.enum(['pending', 'approved', 'rejected']).optional(),
         courseId: z.string().optional(),
@@ -315,7 +315,7 @@ export function createCoLearnMcpServer(
     {
       title: 'Get Full MCP Proposal Details',
       description:
-        'Fetch the complete staged proposal payload (including canonical PLX markup for notes, staged questions list, verificationReport errors/warnings, diffSummary, and revisionCount) so you can inspect errors and patch it in-place with update_pending_proposal.',
+        'Fetch the complete staged proposal payload (including canonical PLX markup for notes, staged questions list, verificationReport errors/warnings, diffSummary, and revisionCount) so you can inspect errors and patch it in-place with update_pending_proposal or remove it with delete_staged_proposal.',
       inputSchema: {
         proposalId: z.string().min(1).describe('Staged proposal document ID.'),
       },
@@ -1866,6 +1866,88 @@ export function createCoLearnMcpServer(
           questionsAffected: nextChanged.length,
           warningsCount: verification.warningCount,
           message: `Pending proposal ${existing.id} updated (Rev ${nextRevision}).`,
+        };
+      })
+  );
+
+  server.registerTool(
+    'delete_staged_proposal',
+    {
+      title: 'Delete Pending Staged Proposal',
+      description:
+        'Permanently delete a pending staged proposal from the review queue within your authorized campus scope. Only proposals with status="pending" can be deleted; approved and rejected proposals remain immutable.',
+      inputSchema: {
+        proposalId: z.string().min(1).describe('ID of the pending staged proposal to delete.'),
+        reason: z
+          .string()
+          .max(500)
+          .optional()
+          .describe('Optional explanation recorded in the audit log for deleting this staged proposal.'),
+      },
+    },
+    async (args) =>
+      auditAndRun('delete_staged_proposal', `proposalId=${args.proposalId}`, async () => {
+        const cleanId = String(args.proposalId || '').trim();
+        if (!cleanId) {
+          throw new Error('proposalId is required.');
+        }
+
+        let existing: McpProposal | null = null;
+        try {
+          existing = await store.getScopedProposalOrThrow(ctx, cleanId);
+        } catch (lookupErr: any) {
+          if (String(lookupErr?.message || '').toLowerCase().includes('campus scope violation')) {
+            throw lookupErr;
+          }
+        }
+
+        if (existing && existing.status !== 'pending') {
+          throw new Error(
+            `Cannot delete proposal "${existing.id}" because its status is "${existing.status}". Only pending staged proposals can be deleted.`
+          );
+        }
+
+        try {
+          await store.deletePendingStagingProposal(ctx, cleanId);
+        } catch (delErr: any) {
+          const msg = String(delErr?.message || delErr || '');
+          if (msg.includes('No document to update') || msg.includes('not-found')) {
+            throw new Error(`Staged proposal "${cleanId}" was not found.`);
+          }
+          if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient')) {
+            throw new Error(
+              `Cannot delete proposal "${cleanId}": it either does not exist, is no longer pending (already approved or rejected), or is outside your "${ctx.scopedCampus.toUpperCase()}" campus scope.`
+            );
+          }
+          throw delErr;
+        }
+
+        const now = new Date().toISOString();
+        const reasonSuffix = args.reason?.trim() ? `: ${args.reason.trim()}` : '';
+        await store.appendAuditLog({
+          eventType: 'proposal_deleted',
+          tokenId: ctx.tokenId,
+          adminUid: ctx.adminUid,
+          At: existing?.At || ctx.scopedCampus,
+          toolName: 'delete_staged_proposal',
+          targetSummary: existing
+            ? `Deleted pending ${existing.actionType} proposal ${existing.id} (${existing.courseCode})${reasonSuffix}`
+            : `Deleted pending proposal ${cleanId}${reasonSuffix}`,
+          status: 'ok',
+          createdAt: now,
+        });
+
+        return {
+          deleted: true,
+          proposalId: cleanId,
+          ...(existing
+            ? {
+                actionType: existing.actionType,
+                courseCode: existing.courseCode,
+                At: existing.At,
+              }
+            : { At: ctx.scopedCampus }),
+          message: `Pending staged proposal ${cleanId} has been deleted from the staging queue.`,
         };
       })
   );

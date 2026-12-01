@@ -544,6 +544,23 @@ service cloud.firestore {
              );
     }
 
+    function isValidActiveMcpTokenHashForCampus(tokenHash, targetAt) {
+      return tokenHash is string &&
+             tokenHash.matches('^[a-f0-9]{64}$') &&
+             exists(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)) &&
+             get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.isRevoked == false &&
+             (
+               get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.adminLevel == '5' ||
+               get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.At.lower() == targetAt.lower()
+             ) &&
+             exists(/databases/$(database)/documents/users/$(get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.adminUid)) &&
+             get(/databases/$(database)/documents/users/$(get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.adminUid)).data.get('isBanned', false) != true &&
+             (
+               get(/databases/$(database)/documents/users/$(get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.adminUid)).data.get('level', '1') in ['4', '5'] ||
+               get(/databases/$(database)/documents/users/$(get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.adminUid)).data.get('email', '') == 'successugochukwuchi@gmail.com'
+             );
+    }
+
     function isValidMcpProposalAgentRevision(existingData, incomingData) {
       return existingData.status == 'pending' &&
              incomingData.status == 'pending' &&
@@ -557,8 +574,6 @@ service cloud.firestore {
              incomingData.createdAt == existingData.createdAt &&
              incomingData.serverIntegrity is string && incomingData.serverIntegrity.size() == 64 &&
              incomingData.baseHash is string && incomingData.baseHash.size() > 0 &&
-             incomingData.lastEditedByTokenHash is string &&
-             incomingData.lastEditedByTokenHash.matches('^[a-f0-9]{64}$') &&
              incomingData.diff(existingData).affectedKeys().hasOnly([
                'rationale',
                'baseHash',
@@ -575,18 +590,23 @@ service cloud.firestore {
                'lastEditedByAdminName',
                'lastEditedByTokenHash'
              ]) &&
-             exists(/databases/$(database)/documents/mcp_token_verifiers/$(incomingData.lastEditedByTokenHash)) &&
-             get(/databases/$(database)/documents/mcp_token_verifiers/$(incomingData.lastEditedByTokenHash)).data.isRevoked == false &&
-             (
-               get(/databases/$(database)/documents/mcp_token_verifiers/$(incomingData.lastEditedByTokenHash)).data.adminLevel == '5' ||
-               get(/databases/$(database)/documents/mcp_token_verifiers/$(incomingData.lastEditedByTokenHash)).data.At.lower() == existingData.At.lower()
-             ) &&
-             exists(/databases/$(database)/documents/users/$(get(/databases/$(database)/documents/mcp_token_verifiers/$(incomingData.lastEditedByTokenHash)).data.adminUid)) &&
-             get(/databases/$(database)/documents/users/$(get(/databases/$(database)/documents/mcp_token_verifiers/$(incomingData.lastEditedByTokenHash)).data.adminUid)).data.get('isBanned', false) != true &&
-             (
-               get(/databases/$(database)/documents/users/$(get(/databases/$(database)/documents/mcp_token_verifiers/$(incomingData.lastEditedByTokenHash)).data.adminUid)).data.get('level', '1') in ['4', '5'] ||
-               get(/databases/$(database)/documents/users/$(get(/databases/$(database)/documents/mcp_token_verifiers/$(incomingData.lastEditedByTokenHash)).data.adminUid)).data.get('email', '') == 'successugochukwuchi@gmail.com'
-             );
+             isValidActiveMcpTokenHashForCampus(incomingData.lastEditedByTokenHash, existingData.At);
+    }
+
+    function isValidMcpProposalDeleteIntent(existingData, incomingData) {
+      return existingData.status == 'pending' &&
+             incomingData.status == 'pending' &&
+             incomingData.actionType == existingData.actionType &&
+             incomingData.targetCollection == existingData.targetCollection &&
+             incomingData.targetDocId == existingData.targetDocId &&
+             incomingData.courseId == existingData.courseId &&
+             incomingData.At == existingData.At &&
+             incomingData.createdByAdminUid == existingData.createdByAdminUid &&
+             incomingData.createdByTokenId == existingData.createdByTokenId &&
+             incomingData.createdAt == existingData.createdAt &&
+             incomingData.deleteRequestedAt == request.time &&
+             incomingData.diff(existingData).affectedKeys().hasOnly(['deleteRequestedByTokenHash', 'deleteRequestedAt']) &&
+             isValidActiveMcpTokenHashForCampus(incomingData.deleteRequestedByTokenHash, existingData.At);
     }
 
     match /mcp_tokens/{tokenId} {
@@ -634,7 +654,14 @@ service cloud.firestore {
                                     get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.isRevoked == false
                                   )
                                 );
-        allow delete: if isLevel5();
+        allow delete: if isLevel5() || (
+          isSignedIn() &&
+          isValidId(proposalId) &&
+          tokenHash.matches('^[a-f0-9]{64}$') &&
+          existing().status == 'pending' &&
+          exists(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)) &&
+          get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.isRevoked == false
+        );
       }
     }
 
@@ -652,9 +679,21 @@ service cloud.firestore {
         ) || (
           isSignedIn() &&
           isValidMcpProposalAgentRevision(existing(), incoming())
+        ) || (
+          isSignedIn() &&
+          isValidMcpProposalDeleteIntent(existing(), incoming())
         )
       );
-      allow delete: if isLevel5();
+      allow delete: if isLevel5() || (
+        isValidId(proposalId) &&
+        isSignedIn() &&
+        existing().status == 'pending' &&
+        'deleteRequestedAt' in existing() &&
+        existing().deleteRequestedAt is timestamp &&
+        request.time <= existing().deleteRequestedAt + duration.value(30, 's') &&
+        'deleteRequestedByTokenHash' in existing() &&
+        isValidActiveMcpTokenHashForCampus(existing().deleteRequestedByTokenHash, existing().At)
+      );
     }
 
     match /mcp_audit_logs/{logId} {

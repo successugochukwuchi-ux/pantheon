@@ -363,7 +363,7 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         setSelectedProposal((prev) => {
           if (!prev) return null;
           const fresh = list.find((item) => item.id === prev.id);
-          return fresh || prev;
+          return fresh || null;
         });
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'mcp_proposals')
