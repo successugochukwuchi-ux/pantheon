@@ -52,10 +52,9 @@ export function getBackendCandidates(apiPath: string): string[] {
 
   if (isStaticHost()) {
     // On static deployments like Wasmer (which use wasmer/static-server),
-    // relative /api/* will return 405 or index.html due to --spa routing.
-    // Prioritize the live Render backend first to avoid failed calls.
+    // relative /api/* returns 404, 405, or index.html due to --spa routing.
+    // Route directly to the live Render backend without hitting the static host.
     candidates.push(`${RENDER_BACKEND_URL}${cleanPath}`);
-    candidates.push(localUrl);
   } else {
     // In local development or full-stack environments (Render, local Express),
     // use the local endpoint first, with Render backend as fallback.

@@ -56,12 +56,35 @@ function resolveRequestOriginRestriction(req: Request, res: Response): boolean {
   const origin = req.headers.origin;
   if (!origin) return true; // Non-browser MCP clients (Claude Desktop, Cursor, curl) have no Origin header
   const allowedOrigins = new Set<string>();
-  const appUrl = (process.env.APP_URL || '').trim();
-  if (appUrl && appUrl !== 'MY_APP_URL') {
+  const allowedHostnames = new Set<string>([
+    'localhost',
+    '127.0.0.1',
+    '::1',
+    '[::1]',
+    'colearn.com.ng',
+    'colearn.ng',
+  ]);
+
+  const registerAllowedEntry = (entry: string) => {
+    const trimmed = entry.trim();
+    if (!trimmed || trimmed === 'MY_APP_URL') return;
     try {
-      allowedOrigins.add(new URL(appUrl).origin);
-    } catch {}
+      const parsed = new URL(trimmed.includes('://') ? trimmed : `https://${trimmed}`);
+      allowedOrigins.add(parsed.origin);
+      allowedHostnames.add(parsed.hostname.toLowerCase());
+    } catch {
+      allowedHostnames.add(trimmed.toLowerCase());
+    }
+  };
+
+  if (process.env.APP_URL) registerAllowedEntry(process.env.APP_URL);
+  if (process.env.FRONTEND_URL) registerAllowedEntry(process.env.FRONTEND_URL);
+  if (process.env.ALLOWED_ORIGINS) {
+    for (const part of process.env.ALLOWED_ORIGINS.split(',')) {
+      registerAllowedEntry(part);
+    }
   }
+
   const host = req.headers['x-forwarded-host'] || req.headers.host;
   const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
   if (host) {
@@ -76,12 +99,17 @@ function resolveRequestOriginRestriction(req: Request, res: Response): boolean {
   } catch {}
 
   const isTrustedHostedFrontend =
-    parsedOriginHostname === 'localhost' ||
-    parsedOriginHostname === '127.0.0.1' ||
+    allowedHostnames.has(parsedOriginHostname) ||
+    parsedOriginHostname.endsWith('.colearn.com.ng') ||
+    parsedOriginHostname.endsWith('.colearn.ng') ||
     parsedOriginHostname.endsWith('.onrender.com') ||
     parsedOriginHostname.endsWith('.run.app') ||
     parsedOriginHostname.endsWith('.wasmer.app') ||
-    parsedOriginHostname.endsWith('.wasmer.net');
+    parsedOriginHostname.endsWith('.wasmer.net') ||
+    parsedOriginHostname.endsWith('.netlify.app') ||
+    parsedOriginHostname.endsWith('.vercel.app') ||
+    parsedOriginHostname.endsWith('.pages.dev') ||
+    parsedOriginHostname.endsWith('.github.io');
 
   if (allowedOrigins.has(origin) || isTrustedHostedFrontend) {
     res.setHeader('Access-Control-Allow-Origin', origin);
@@ -116,6 +144,7 @@ export function mountMcpRoutes(app: Express): void {
     }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Max-Age', '86400');
     if (req.method === 'OPTIONS') {
       return res.sendStatus(204);
     }
@@ -232,6 +261,7 @@ export function mountMcpRoutes(app: Express): void {
           'Access-Control-Allow-Headers',
           'Content-Type, Authorization, X-CoLearn-Mcp-Token, mcp-session-id, mcp-protocol-version'
         );
+        res.setHeader('Access-Control-Max-Age', '86400');
         return res.sendStatus(204);
       }
 

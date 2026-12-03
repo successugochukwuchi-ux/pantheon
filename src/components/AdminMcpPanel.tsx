@@ -33,6 +33,7 @@ import { toast } from 'sonner';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { getBackendCandidates, RENDER_BACKEND_URL } from '../lib/backendConfig';
+import { sha256 } from '../lib/crypto';
 import { computeContentHash, parseStoredNoteContent } from '../lib/plxSerializer';
 import { MathMarkdown } from './MathMarkdown';
 import { Button } from './ui/button';
@@ -267,6 +268,7 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
   const [proposals, setProposals] = useState<McpProposal[]>([]);
   const [tokens, setTokens] = useState<McpTokenRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<McpAuditLog[]>([]);
+  const [resolvedRenderBase, setResolvedRenderBase] = useState<string>(RENDER_BACKEND_URL);
   const [mcpEndpoint, setMcpEndpoint] = useState<string>(`${RENDER_BACKEND_URL}/mcp`);
 
   // Proposal inspector state
@@ -288,8 +290,18 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
     'http'
   );
 
-  const callBackendApi = async (apiPath: string, init: RequestInit) => {
-    const candidates = getBackendCandidates(apiPath);
+  const callBackendApi = async (
+    apiPath: string,
+    init: RequestInit,
+    customBackendBase?: string
+  ) => {
+    const cleanPath = apiPath.startsWith('/') ? apiPath : `/${apiPath}`;
+    const baseCandidates = getBackendCandidates(cleanPath);
+    const preferredBase = (customBackendBase || resolvedRenderBase || '').trim().replace(/\/+$/, '');
+    const candidates = preferredBase
+      ? Array.from(new Set([`${preferredBase}${cleanPath}`, ...baseCandidates]))
+      : baseCandidates;
+
     let lastErr: any = null;
     for (const url of candidates) {
       try {
@@ -299,10 +311,15 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         const data = await resp.json().catch(() => null);
         if (resp.ok && data?.success) return data;
         if (resp.status === 401 || resp.status === 403 || resp.status === 400) {
-          throw new Error(data?.error || `Request rejected (${resp.status})`);
+          const authErr: any = new Error(data?.error || `Request rejected (${resp.status})`);
+          authErr.isExplicitRejection = true;
+          throw authErr;
         }
         lastErr = new Error(data?.error || `Backend responded with HTTP ${resp.status}`);
       } catch (err: any) {
+        if (err?.isExplicitRejection) {
+          throw err;
+        }
         lastErr = err;
         if (
           err?.message?.includes('Only Level 4') ||
@@ -318,30 +335,36 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
 
   useEffect(() => {
     let cancelled = false;
-    // Resolve custom Render backend URL if configured in Firestore
-    getDoc(doc(db, 'system', 'takano_pay'))
-      .then((snap) => {
+    (async () => {
+      let effectiveBase = RENDER_BACKEND_URL;
+      try {
+        const snap = await getDoc(doc(db, 'system', 'takano_pay'));
         if (!cancelled && snap.exists()) {
           const rUrl = String(snap.data()?.renderBackendUrl || '').trim().replace(/\/+$/, '');
-          if (rUrl) setMcpEndpoint(`${rUrl}/mcp`);
+          if (rUrl) {
+            effectiveBase = rUrl;
+            setResolvedRenderBase(rUrl);
+            setMcpEndpoint(`${rUrl}/mcp`);
+          }
         }
-      })
-      .catch(() => {});
+      } catch {}
 
-    if (!user) return;
-    user
-      .getIdToken()
-      .then((idToken) =>
-        callBackendApi('/api/admin/mcp/status', {
-          headers: { Authorization: `Bearer ${idToken}` },
-        })
-      )
-      .then((data) => {
+      if (!user || cancelled) return;
+      try {
+        const idToken = await user.getIdToken();
+        const data = await callBackendApi(
+          '/api/admin/mcp/status',
+          { headers: { Authorization: `Bearer ${idToken}` } },
+          effectiveBase
+        );
         if (!cancelled && data?.mcpEndpoint) {
           setMcpEndpoint(data.mcpEndpoint);
         }
-      })
-      .catch(() => {});
+      } catch {
+        // Non-fatal on static hosts if Render backend is waking or pending CORS update
+      }
+    })();
+
     return () => {
       cancelled = true;
     };
@@ -467,29 +490,127 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
     return [];
   }, [selectedProposal]);
 
+  const buildClientSideScopedToken = async (label: string, expiresInDays: number) => {
+    if (!user) throw new Error('You must be signed in.');
+    if (!window.crypto?.getRandomValues || !window.crypto?.subtle) {
+      throw new Error('Secure Web Crypto is unavailable in this browser context.');
+    }
+
+    const adminLevel: '4' | '5' = isLevel5 ? '5' : '4';
+    const isAdminEligible =
+      isLevel5 || String(profile?.level || '').trim() === '4';
+    if (!isAdminEligible || profile?.isBanned) {
+      throw new Error('Only active Level 4 or Level 5 administrators may create MCP tokens.');
+    }
+
+    const idBytes = new Uint8Array(8);
+    window.crypto.getRandomValues(idBytes);
+    const idHex = Array.from(idBytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    const tokenId = `tok_${idHex}`;
+
+    const secretBytes = new Uint8Array(24);
+    window.crypto.getRandomValues(secretBytes);
+    let binary = '';
+    for (let i = 0; i < secretBytes.length; i++) {
+      binary += String.fromCharCode(secretBytes[i]);
+    }
+    const secret = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const rawToken = `clmcp_${tokenId}_${secret}`;
+    const tokenHash = await sha256(rawToken);
+
+    const safeDays = Math.min(Math.max(Math.floor(Number(expiresInDays) || 30), 1), 365);
+    const now = new Date();
+    const expires = new Date(now.getTime() + safeDays * 24 * 60 * 60 * 1000);
+    const cleanLabel = label.trim().slice(0, 80) || 'Admin MCP Client';
+    const adminEmail = profile?.email || user.email || '';
+    const adminUsername = profile?.username || adminEmail || user.uid;
+
+    const tokenRecord: Omit<McpTokenRecord, 'id'> = {
+      tokenId,
+      tokenPrefix: `${rawToken.slice(0, 14)}...${rawToken.slice(-4)}`,
+      tokenHash,
+      label: cleanLabel,
+      adminUid: user.uid,
+      adminEmail,
+      adminUsername,
+      adminLevel,
+      At: userUni,
+      createdAt: now.toISOString(),
+      expiresAt: expires.toISOString(),
+      isRevoked: false,
+    };
+
+    const verifierRecord = {
+      tokenId,
+      tokenHash,
+      label: cleanLabel,
+      adminUid: user.uid,
+      adminLevel,
+      At: userUni,
+      createdAt: now.toISOString(),
+      expiresAt: expires.toISOString(),
+      isRevoked: false,
+    };
+
+    return { rawToken, tokenRecord, verifierRecord };
+  };
+
   const handleMintToken = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user) return;
     setMintingToken(true);
     try {
-      const idToken = await user.getIdToken();
-      const data = await callBackendApi('/api/admin/mcp/tokens', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          label: tokenLabel.trim() || 'Admin MCP Client',
-          expiresInDays: Number(tokenExpiryDays) || 30,
-        }),
-      });
+      const cleanLabel = tokenLabel.trim() || 'Admin MCP Client';
+      const safeDays = Number(tokenExpiryDays) || 30;
 
-      const { rawToken, tokenRecord, verifierRecord } = data;
+      let rawToken: string;
+      let tokenRecord: Omit<McpTokenRecord, 'id'>;
+      let verifierRecord: Record<string, any>;
+      let usedClientFallback = false;
+
+      try {
+        const idToken = await user.getIdToken();
+        const data = await callBackendApi('/api/admin/mcp/tokens', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            label: cleanLabel,
+            expiresInDays: safeDays,
+          }),
+        });
+        rawToken = data.rawToken;
+        tokenRecord = data.tokenRecord;
+        verifierRecord = data.verifierRecord;
+      } catch (backendErr: any) {
+        if (backendErr?.isExplicitRejection) {
+          throw backendErr;
+        }
+        const localMinted = await buildClientSideScopedToken(cleanLabel, safeDays);
+        rawToken = localMinted.rawToken;
+        tokenRecord = localMinted.tokenRecord;
+        verifierRecord = localMinted.verifierRecord;
+        usedClientFallback = true;
+      }
+
       const batch = writeBatch(db);
       batch.set(doc(db, 'mcp_tokens', tokenRecord.tokenId), tokenRecord);
       batch.set(doc(db, 'mcp_token_verifiers', tokenRecord.tokenHash), verifierRecord);
       await batch.commit();
+
+      if (usedClientFallback) {
+        await addDoc(collection(db, 'mcp_audit_logs'), {
+          eventType: 'token_minted',
+          tokenId: tokenRecord.tokenId,
+          adminUid: user.uid,
+          At: tokenRecord.At,
+          targetSummary: `Minted Level ${tokenRecord.adminLevel} MCP token "${tokenRecord.label}" (${isLevel5 ? 'ALL' : tokenRecord.At})`,
+          status: 'ok',
+          createdAt: tokenRecord.createdAt,
+        }).catch(() => {});
+      }
 
       setRevealedToken({
         rawToken,
