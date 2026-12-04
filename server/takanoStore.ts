@@ -153,6 +153,7 @@ class TakanoStore {
   }
 
   public async saveConfig(newConfig: Partial<TakanoConfig>, callerIdToken?: string): Promise<Record<string, any>> {
+    await this.readyPromise;
     const incomingPass = typeof newConfig.imapPassword === 'string' ? newConfig.imapPassword.replace(/\s+/g, '') : '';
     const incomingKey = typeof newConfig.llmApiKey === 'string' ? newConfig.llmApiKey.trim() : '';
 
@@ -177,7 +178,10 @@ class TakanoStore {
       if (callerIdToken) {
         const { projectId, firestoreDatabaseId } = getFirebaseProjectConfig();
         const encodedDb = encodeURIComponent(firestoreDatabaseId || '(default)');
-        const fieldEntries = Object.entries(this.config);
+        const fieldEntries = Object.entries(this.config).filter(([k, v]) => {
+          if ((k === 'imapPassword' || k === 'llmApiKey') && !v) return false;
+          return true;
+        });
         const maskParams = fieldEntries
           .map(([k]) => `updateMask.fieldPaths=${encodeURIComponent(k)}`)
           .join('&');
@@ -425,6 +429,9 @@ class TakanoStore {
         if (snap.exists()) {
           order = snap.data() as PaymentOrder;
           this.orders.set(orderId, order);
+          if (order.status === 'PENDING' && new Date(order.expiresAt).getTime() > Date.now()) {
+            this.notifyOrderListeners('ORDER_CREATED', order);
+          }
         }
       } catch (e) {
         console.warn(`[TakanoStore] Error fetching order ${orderId}:`, e);

@@ -273,8 +273,20 @@ export function mountMcpRoutes(app: Express): void {
 
       const ctx = await authenticateMcpBearerToken(rawToken);
       const sessionIdHeader = req.headers['mcp-session-id'] as string | undefined;
+      const isInitPost = req.method === 'POST' && isInitializeRequest(req.body);
 
-      if (sessionIdHeader) {
+      // Ensure StreamableHTTPServerTransport does not reject JSON-only or */* POST clients with 406
+      const origAccept = String(req.headers.accept || '');
+      const clientAcceptsSse = origAccept.includes('text/event-stream');
+      if (req.method === 'POST') {
+        const acceptsJsonOrWildcard =
+          !origAccept || origAccept.includes('*/*') || origAccept.includes('application/json');
+        if (acceptsJsonOrWildcard && (!origAccept.includes('application/json') || !clientAcceptsSse)) {
+          req.headers.accept = 'application/json, text/event-stream';
+        }
+      }
+
+      if (sessionIdHeader && !isInitPost) {
         const existing = activeHttpSessions.get(sessionIdHeader);
         if (!existing) {
           return res.status(404).json({
@@ -309,11 +321,12 @@ export function mountMcpRoutes(app: Express): void {
         return res.status(405).send('Method Not Allowed');
       }
 
-      // New session initialization
-      if (req.method === 'POST' && isInitializeRequest(req.body)) {
+      // New session initialization (also handles re-init if a stale mcp-session-id header was sent)
+      if (isInitPost) {
         const mcpServer = createCoLearnMcpServer(ctx, mcpStore);
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
+          enableJsonResponse: !clientAcceptsSse,
           onsessioninitialized: (sid) => {
             activeHttpSessions.set(sid, {
               sessionId: sid,
@@ -338,6 +351,18 @@ export function mountMcpRoutes(app: Express): void {
         await mcpServer.connect(transport);
         await transport.handleRequest(req as any, res as any, req.body);
         return;
+      }
+
+      if (req.method === 'GET' && !sessionIdHeader) {
+        res.setHeader('Allow', 'POST, DELETE, OPTIONS');
+        return res.status(405).json({
+          jsonrpc: '2.0',
+          error: {
+            code: -32000,
+            message: 'Method Not Allowed: Send a POST initialize request to open a Streamable HTTP MCP session.',
+          },
+          id: null,
+        });
       }
 
       return res.status(400).json({

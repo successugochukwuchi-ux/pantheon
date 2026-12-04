@@ -972,6 +972,7 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         {
           mcpServers: {
             colearnAdmin: {
+              type: 'http',
               url: mcpEndpoint,
               headers: {
                 Authorization: `Bearer ${rawTokenValue}`,

@@ -193,9 +193,17 @@ export async function resolveUserContextFromFirebaseIdToken(
   }
   const emailLower = (verified.email || profile.email || '').toLowerCase().trim();
   const levelStr = String(profile.level || '1').trim();
-  const isOverseer = levelStr === '5' || emailLower === OVERSEER_EMAIL;
-  const isAdmin = levelStr === '4' || isOverseer;
-  const isVendor = levelStr === '3';
+  const roleLower = String((profile as any).role || '').toLowerCase().trim();
+  const deptLower = String(profile.department || '').toLowerCase().trim();
+  const acadLower = String(profile.academicLevel || '').toLowerCase().trim();
+  const isOverseer = levelStr === '5' || emailLower === OVERSEER_EMAIL || roleLower === 'overseer';
+  const isAdmin =
+    levelStr === '4' ||
+    isOverseer ||
+    Boolean((profile as any).isAdmin) ||
+    roleLower === 'admin' ||
+    roleLower === 'superadmin';
+  const isVendor = levelStr === '3' || deptLower === 'vendor' || acadLower === 'vendor';
   return {
     uid: verified.uid,
     email: verified.email || profile.email || '',
