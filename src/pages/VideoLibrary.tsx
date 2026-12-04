@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { collection, query, where, getDocs, doc, getDoc } from 'firebase/firestore';
+import { useNavigate } from 'react-router-dom';
+import { collection, query, where, getDocs } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
@@ -11,16 +12,18 @@ import { Note, Course, VideoQuestion } from '../types';
 import { toast } from 'sonner';
 import ReactMarkdown from 'react-markdown';
 import remarkMath from 'remark-math';
-import rehypeKatex from 'rehype-katex';
 import remarkGfm from 'remark-gfm';
 import 'katex/dist/katex.min.css';
 import { ScientificCalculator } from '../components/ScientificCalculator';
 import { VideoPlayer } from '../components/VideoPlayer';
 import { prepareMarkdownMath } from '../components/SafeMathRenderer';
+import { customPlxComponents, SAFE_REHYPE_PLUGINS } from '../components/MathMarkdown';
+import { deterministicShuffle } from '../lib/utils';
 
 import { getFilteredCoursesForStudent } from '../lib/courseFilter';
 
 export default function VideoLibrary() {
+  const navigate = useNavigate();
   const { profile } = useAuth();
   const [courses, setCourses] = useState<Course[]>([]);
   const [selectedCourseId, setSelectedCourseId] = useState<string>('');
@@ -53,7 +56,7 @@ export default function VideoLibrary() {
       const videoNotes = allNotes.filter(n => n.videoUrl);
       const sorted = videoNotes.sort((a, b) => (a.title || '').localeCompare(b.title || '', undefined, { sensitivity: 'base' }));
       
-      const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4';
+      const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4' && profile?.level !== '5';
       if (isUnactivatedStudent) {
         setNotes(sorted.slice(0, 1));
       } else {
@@ -93,7 +96,7 @@ export default function VideoLibrary() {
     return correct;
   };
 
-  const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4';
+  const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4' && profile?.level !== '5';
 
   return (
     <div className="container mx-auto py-8 px-4 max-w-6xl">
@@ -108,7 +111,7 @@ export default function VideoLibrary() {
             <p className="font-bold">Free Preview Mode</p>
             <p className="text-muted-foreground text-xs mt-0.5">You are only seeing the oldest video lesson for each course. Activate your account to unlock all video lessons and quizzes.</p>
           </div>
-          <Button size="sm" variant="outline" className="border-amber-500/30 text-amber-600 hover:bg-amber-500/20 shrink-0" onClick={() => window.location.href = '/activate'}>
+          <Button size="sm" variant="outline" className="border-amber-500/30 text-amber-600 hover:bg-amber-500/20 shrink-0" onClick={() => navigate('/activate')}>
             Unlock All
           </Button>
         </div>
@@ -234,13 +237,17 @@ export default function VideoLibrary() {
                   
                   <div className="grid gap-6">
                     {questions.map((q, idx) => {
-                      const options = [...q.incorrectAnswers, q.correctAnswer].sort();
+                      const options = deterministicShuffle(
+                        [...(q.incorrectAnswers || []), q.correctAnswer],
+                        (o) => o,
+                        q.id
+                      );
                       return (
                         <Card key={q.id} className="border-none shadow-sm ring-1 ring-border overflow-hidden">
                           <CardHeader className="bg-muted/20 pb-4">
                             <span className="text-xs font-bold text-primary uppercase tracking-widest mb-2 block">Question {idx + 1}</span>
                             <CardTitle className="text-lg leading-relaxed">
-                              <ReactMarkdown remarkPlugins={[remarkMath, remarkGfm]} rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: false }]]}>
+                              <ReactMarkdown remarkPlugins={[remarkMath, remarkGfm]} rehypePlugins={SAFE_REHYPE_PLUGINS} components={customPlxComponents}>
                                 {prepareMarkdownMath(q.text)}
                               </ReactMarkdown>
                             </CardTitle>
@@ -269,11 +276,11 @@ export default function VideoLibrary() {
                                     onClick={() => setUserAnswers(prev => ({ ...prev, [q.id]: opt }))}
                                     className={buttonClass}
                                   >
-                                    <span className="flex-1">
-                                      <ReactMarkdown remarkPlugins={[remarkMath, remarkGfm]} rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: false }]]}>
-                                        {prepareMarkdownMath(opt)}
-                                      </ReactMarkdown>
-                                    </span>
+                                      <span className="flex-1">
+                                        <ReactMarkdown remarkPlugins={[remarkMath, remarkGfm]} rehypePlugins={SAFE_REHYPE_PLUGINS} components={customPlxComponents}>
+                                          {prepareMarkdownMath(opt)}
+                                        </ReactMarkdown>
+                                      </span>
                                     {showResults && isCorrect && <CheckCircle2 className="h-5 w-5 shrink-0" />}
                                   </button>
                                 );
@@ -303,7 +310,7 @@ export default function VideoLibrary() {
                   ) : (
                     <Card className="bg-primary text-primary-foreground border-none rounded-2xl shadow-xl overflow-hidden p-8 text-center flex flex-col items-center gap-4">
                       <div className="h-20 w-20 rounded-full bg-primary-foreground/20 flex items-center justify-center text-3xl font-bold">
-                        {Math.round((calculateScore() / questions.length) * 100)}%
+                        {questions.length > 0 ? Math.round((calculateScore() / questions.length) * 100) : 0}%
                       </div>
                       <div>
                         <h3 className="text-2xl font-bold">Quiz Performance</h3>

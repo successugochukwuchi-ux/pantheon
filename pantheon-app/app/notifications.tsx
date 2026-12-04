@@ -139,10 +139,16 @@ export default function NotificationsScreen() {
           AsyncStorage.getItem(`colearn_notifs_${profile.uid}`),
         ]);
         if (cancelled) return;
-        if (clearedRaw) setClearedAnnouncements(JSON.parse(clearedRaw));
+        if (clearedRaw) {
+          const parsedCleared = JSON.parse(clearedRaw);
+          if (Array.isArray(parsedCleared)) setClearedAnnouncements(parsedCleared);
+        }
         if (cachedRaw) {
-          setRawItems(JSON.parse(cachedRaw));
-          setLoading(false);
+          const parsedCached = JSON.parse(cachedRaw);
+          if (Array.isArray(parsedCached)) {
+            setRawItems(parsedCached);
+            setLoading(false);
+          }
         }
       } catch (err) {
         console.error("Error loading cached notifications:", err);
@@ -195,7 +201,7 @@ export default function NotificationsScreen() {
         const userLevel = (profile.academicLevel || '100').replace('LVL', '').replace('lvl', '');
 
         const filteredAnn = allAnn.filter((ann: any) => {
-          if (ann.At && profile.At && ann.At !== profile.At) return false;
+          if (ann.At && profile.At && String(ann.At).toLowerCase() !== String(profile.At).toLowerCase()) return false;
           if (ann.targetType === 'all') return true;
           if (ann.targetType === 'uid' && ann.targetValue === profile.uid) return true;
 
@@ -210,7 +216,8 @@ export default function NotificationsScreen() {
         const getTs = (dateStr: any) => {
           if (!dateStr) return 0;
           try {
-            return new Date(dateStr).getTime();
+            const ts = new Date(dateStr).getTime();
+            return Number.isFinite(ts) ? ts : 0;
           } catch {
             return 0;
           }
@@ -231,27 +238,27 @@ export default function NotificationsScreen() {
     return () => { cancelled = true; };
   }, [profile?.uid, profile?.department, profile?.academicLevel, profile?.At]);
 
-  // Mark all as read
+  // Mark all as read (chunked under 500 batch limit)
   const handleMarkAllRead = async () => {
     if (!profile || items.length === 0) return;
     try {
-      const batch = writeBatch(db);
-      let count = 0;
+      const toUpdate = items.filter(item => !item.isAnnouncement && !item.isRead);
+      if (toUpdate.length === 0) {
+        Alert.alert('Info', 'No unread notifications.');
+        return;
+      }
       const markedIds = new Set<string>();
-      items.forEach(item => {
-        if (!item.isAnnouncement && !item.isRead) {
+      for (let i = 0; i < toUpdate.length; i += 450) {
+        const chunk = toUpdate.slice(i, i + 450);
+        const batch = writeBatch(db);
+        chunk.forEach(item => {
           batch.update(doc(db, 'notifications', item.id), { isRead: true });
           markedIds.add(item.id);
-          count++;
-        }
-      });
-      if (count > 0) {
+        });
         await batch.commit();
-        setRawItems(prev => prev.map(it => markedIds.has(it.id) ? { ...it, isRead: true } : it));
-        Alert.alert('Success', 'All notifications marked as read!');
-      } else {
-        Alert.alert('Info', 'No unread notifications.');
       }
+      setRawItems(prev => prev.map(it => markedIds.has(it.id) ? { ...it, isRead: true } : it));
+      Alert.alert('Success', 'All notifications marked as read!');
     } catch (err) {
       console.error("Error marking all read:", err);
     }
@@ -270,24 +277,22 @@ export default function NotificationsScreen() {
           style: 'destructive',
           onPress: async () => {
             try {
-              const batch = writeBatch(db);
-              let userNotifsCount = 0;
-              const newClearedAnnIds = [...clearedAnnouncements];
-
-              rawItems.forEach(item => {
-                if (!item.isAnnouncement) {
+              const toDelete = rawItems.filter(item => !item.isAnnouncement);
+              for (let i = 0; i < toDelete.length; i += 450) {
+                const chunk = toDelete.slice(i, i + 450);
+                const batch = writeBatch(db);
+                chunk.forEach(item => {
                   batch.delete(doc(db, 'notifications', item.id));
-                  userNotifsCount++;
-                } else {
-                  if (!newClearedAnnIds.includes(item.id)) {
-                    newClearedAnnIds.push(item.id);
-                  }
-                }
-              });
-
-              if (userNotifsCount > 0) {
+                });
                 await batch.commit();
               }
+
+              const newClearedAnnIds = [...clearedAnnouncements];
+              rawItems.forEach(item => {
+                if (item.isAnnouncement && !newClearedAnnIds.includes(item.id)) {
+                  newClearedAnnIds.push(item.id);
+                }
+              });
 
               setRawItems(prev => prev.filter(it => it.isAnnouncement));
               AsyncStorage.removeItem(`colearn_notifs_${profile.uid}`).catch(() => {});

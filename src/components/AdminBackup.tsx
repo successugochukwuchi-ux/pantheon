@@ -256,17 +256,37 @@ export function AdminBackup() {
 
       const sheetIds = new Set(matchedSheets.map(s => s.id));
 
-      // 4. Fetch questions
+      // 4. Fetch questions from both embedded sheet.questions and legacy questions collection
       const questionsSnap = await getDocs(collection(db, 'questions'));
-      const matchedQuestions = questionsSnap.docs
+      const legacyQuestions = questionsSnap.docs
         .map(d => ({ id: d.id, ...d.data() } as Question))
         .filter(q => sheetIds.has(q.sheetId));
+
+      let totalQuestionsCount = 0;
+      const seenQuestionKeys = new Set<string>();
+      matchedSheets.forEach(sheet => {
+        const embedded = Array.isArray((sheet as any).questions) ? ((sheet as any).questions as Question[]) : [];
+        embedded.forEach((q, idx) => {
+          const key = `${sheet.id}::${q.id || `${q.text || ''}::${q.correctAnswer || ''}::${idx}`}`;
+          if (!seenQuestionKeys.has(key)) {
+            seenQuestionKeys.add(key);
+            totalQuestionsCount++;
+          }
+        });
+      });
+      legacyQuestions.forEach(q => {
+        const key = `${q.sheetId}::${q.id || `${q.text || ''}::${q.correctAnswer || ''}`}`;
+        if (!seenQuestionKeys.has(key)) {
+          seenQuestionKeys.add(key);
+          totalQuestionsCount++;
+        }
+      });
 
       setUniStats({
         coursesCount: matchedCourses.length,
         notesCount: matchedNotes.length,
         sheetsCount: matchedSheets.length,
-        questionsCount: matchedQuestions.length,
+        questionsCount: totalQuestionsCount,
         coursesList: matchedCourses.map(c => ({ id: c.id, code: c.code, title: c.title }))
       });
     } catch (err) {
@@ -325,21 +345,35 @@ export function AdminBackup() {
 
       const sheetIds = new Set(matchedSheets.map(s => s.id));
 
-      // Step 4: Fetch Questions
+      // Step 4: Fetch Questions from both embedded sheet.questions and legacy questions collection
       setProgressStatus(`Fetching questions...`);
       const questionsSnap = await getDocs(collection(db, 'questions'));
       const matchedQuestions = questionsSnap.docs
         .map(d => ({ id: d.id, ...d.data() } as Question))
         .filter(q => sheetIds.has(q.sheetId));
 
-      // Group questions by sheetId
+      // Group questions by sheetId, merging embedded sheet.questions and legacy questions without duplicates
       const questionsBySheet = new Map<string, Question[]>();
-      matchedQuestions.forEach(q => {
-        if (!questionsBySheet.has(q.sheetId)) {
-          questionsBySheet.set(q.sheetId, []);
+      const seenPerSheet = new Map<string, Set<string>>();
+
+      const addQuestionToSheet = (sheetId: string, q: Question) => {
+        if (!questionsBySheet.has(sheetId)) {
+          questionsBySheet.set(sheetId, []);
+          seenPerSheet.set(sheetId, new Set());
         }
-        questionsBySheet.get(q.sheetId)!.push(q);
+        const key = q.id || `${q.text || ''}::${q.correctAnswer || ''}`;
+        const seen = seenPerSheet.get(sheetId)!;
+        if (!seen.has(key)) {
+          seen.add(key);
+          questionsBySheet.get(sheetId)!.push(q);
+        }
+      };
+
+      matchedSheets.forEach(sheet => {
+        const embedded = Array.isArray((sheet as any).questions) ? ((sheet as any).questions as Question[]) : [];
+        embedded.forEach(q => addQuestionToSheet(sheet.id, q));
       });
+      matchedQuestions.forEach(q => addQuestionToSheet(q.sheetId, q));
 
       // Step 5: Build ZIP structure
       setProgressStatus(`Compiling files into PLX formats...`);

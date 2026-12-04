@@ -41,13 +41,17 @@ function selectBestApkUrl(rel: MobileSystemRelease): string {
   const isArm64 = archs.some((a) => a.includes('arm64') || a.includes('aarch64') || a.includes('v8'));
   const isArm32 = archs.some((a) => a.includes('armeabi') || a.includes('armv7'));
 
+  const arm64 = rel.downloadUrlArm64?.trim() || '';
+  const fallback = rel.downloadUrl?.trim() || '';
+  const arm32 = rel.downloadUrlArm32?.trim() || '';
+
   if (isArm64) {
-    return rel.downloadUrlArm64 || rel.downloadUrl || rel.downloadUrlArm32 || '';
+    return arm64 || fallback || arm32;
   }
   if (isArm32) {
-    return rel.downloadUrlArm32 || rel.downloadUrl || rel.downloadUrlArm64 || '';
+    return arm32 || fallback || arm64;
   }
-  return rel.downloadUrl || rel.downloadUrlArm64 || rel.downloadUrlArm32 || '';
+  return fallback || arm64 || arm32;
 }
 
 type UpdatePhase = 'prompt' | 'downloading' | 'ready' | 'error';
@@ -189,6 +193,12 @@ export function AppUpdater() {
     cleanupInstalledBuildApksOnLaunch().finally(() => {
       checkAppVersion();
     });
+    return () => {
+      if (downloadResumableRef.current) {
+        downloadResumableRef.current.cancelAsync().catch(() => {});
+        downloadResumableRef.current = null;
+      }
+    };
   }, [cleanupInstalledBuildApksOnLaunch, checkAppVersion]);
 
   const launchApkInstaller = useCallback(async (localApkUri: string) => {
@@ -277,8 +287,12 @@ export function AppUpdater() {
 
     // Handle Play Store / App Store releases natively when configured
     if (Platform.OS === 'android' && release.hostMode === 'playstore' && release.playStoreUrl) {
+      if (!/^https?:\/\//i.test(release.playStoreUrl.trim())) {
+        Alert.alert('Error', 'Invalid Play Store link.');
+        return;
+      }
       try {
-        await Linking.openURL(release.playStoreUrl);
+        await Linking.openURL(release.playStoreUrl.trim());
       } catch {
         Alert.alert('Error', 'Could not open Play Store listing.');
       }
@@ -286,8 +300,8 @@ export function AppUpdater() {
     }
 
     if (Platform.OS !== 'android') {
-      const storeUrl = release.appStoreUrl || release.downloadUrl;
-      if (!storeUrl) {
+      const storeUrl = (release.appStoreUrl || release.downloadUrl || '').trim();
+      if (!storeUrl || !/^https?:\/\//i.test(storeUrl)) {
         Alert.alert('Unavailable', 'Update link is currently unavailable. Please try again later.');
         return;
       }
@@ -300,7 +314,7 @@ export function AppUpdater() {
     }
 
     const url = selectBestApkUrl(release);
-    if (!url) {
+    if (!url || !/^https?:\/\//i.test(url)) {
       Alert.alert('Unavailable', 'Update link is currently unavailable. Please try again later.');
       return;
     }

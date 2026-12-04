@@ -69,6 +69,7 @@ export default function AdminDiscipline() {
 
   // University specific departments
   const [uniDepartments, setUniDepartments] = useState<string[]>([]);
+  const [disciplineToDelete, setDisciplineToDelete] = useState<{ id: string; name: string } | null>(null);
 
   // Edit university departments states
   const [editUniDeptsDialogOpen, setEditUniDeptsDialogOpen] = useState(false);
@@ -150,7 +151,11 @@ export default function AdminDiscipline() {
       try {
         const uSnap = await getDoc(doc(db, 'universities', universityId));
         if (uSnap.exists()) {
-          setUniDepartments(uSnap.data().departments || []);
+          const rawDepts = uSnap.data().departments || [];
+          const normalizedDepts = Array.isArray(rawDepts)
+            ? rawDepts.map((d: any) => (typeof d === 'string' ? d : d?.name || '')).filter(Boolean)
+            : [];
+          setUniDepartments(normalizedDepts);
         }
       } catch (err) {
         console.error("Error fetching university departments:", err);
@@ -224,8 +229,14 @@ export default function AdminDiscipline() {
     }
   };
 
-  const handleDeleteDiscipline = async (id: string, name: string) => {
-    if (!confirm(`Are you sure you want to delete the discipline "${name}"? This action cannot be undone.`)) return;
+  const handleDeleteDiscipline = (id: string, name: string) => {
+    setDisciplineToDelete({ id, name });
+  };
+
+  const confirmDeleteDiscipline = async () => {
+    if (!disciplineToDelete) return;
+    const { id } = disciplineToDelete;
+    setDisciplineToDelete(null);
     try {
       await deleteDoc(doc(db, 'disciplines', id));
       toast.success('Discipline deleted successfully');
@@ -932,6 +943,21 @@ export default function AdminDiscipline() {
 
           <DialogFooter className="mt-4 pt-3 border-t">
             <Button onClick={() => setEditUniDeptsDialogOpen(false)} variant="secondary" className="w-full">Done</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!disciplineToDelete} onOpenChange={(open) => !open && setDisciplineToDelete(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Delete Discipline</DialogTitle>
+            <DialogDescription>
+              Are you sure you want to delete the discipline &ldquo;{disciplineToDelete?.name}&rdquo;? This action cannot be undone.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDisciplineToDelete(null)}>Cancel</Button>
+            <Button variant="destructive" onClick={confirmDeleteDiscipline}>Delete Discipline</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

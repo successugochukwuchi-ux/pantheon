@@ -148,9 +148,15 @@ export default function Chat() {
   // Fetch all courses for note selector
   useEffect(() => {
     if (!profile) return;
+    const isLevel5 = profile.level === '5' || String(profile.level) === '5' || profile.email?.toLowerCase() === 'successugochukwuchi@gmail.com';
+    const userUni = (profile.At || 'futo').toLowerCase().trim();
     const q = query(collection(db, 'courses'), orderBy('code', 'asc'));
     getDocs(q).then((snapshot) => {
-      setCourses(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Course)));
+      let loaded = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Course)).filter(c => !c.disabled);
+      if (!isLevel5 && profile?.At) {
+        loaded = loaded.filter(c => (c.At || 'futo').toLowerCase().trim() === userUni);
+      }
+      setCourses(loaded);
     }).catch((error) => {
       const isLowLevel = profile.level === '1';
       if (!isLowLevel) {
@@ -168,6 +174,16 @@ export default function Chat() {
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const updateData = async () => {
         try {
+          // Load friendships once instead of per-DM query
+          const fQuery = query(collection(db, 'friendships'), where('uids', 'array-contains', user.uid));
+          const fSnap = await getDocs(fQuery);
+          const friendUids = new Set<string>();
+          fSnap.docs.forEach(fd => {
+            (fd.data().uids || []).forEach((id: string) => {
+              if (id !== user.uid) friendUids.add(id);
+            });
+          });
+
           const chatList: ChatRoom[] = [];
           for (const d of snapshot.docs) {
             const data = d.data();
@@ -175,15 +191,7 @@ export default function Chat() {
             
             if (data.type === 'dm') {
               const friendUid = data.uids.find((id: string) => id !== user.uid);
-              if (!friendUid) continue;
-
-              // Verify friendship exists in the friendships collection as chatting is restricted to friends or study group members
-              const fQuery = query(collection(db, 'friendships'), where('uids', 'array-contains', user.uid));
-              const fSnap = await getDocs(fQuery);
-              const isFriend = fSnap.docs.some(doc => (doc.data().uids || []).includes(friendUid));
-
-              if (!isFriend) {
-                // Skip chats with people who are no longer friends
+              if (!friendUid || !friendUids.has(friendUid)) {
                 continue;
               }
 
@@ -196,24 +204,31 @@ export default function Chat() {
             chatList.push({ id: d.id, ...data, friendProfile } as ChatRoom);
           }
 
-          // Fetch Course Discussions
+          // Fetch Course Discussions for user's campus and active semester
           const systemDoc = await getDoc(doc(db, 'system', 'config'));
           const systemConfig = systemDoc.exists() ? systemDoc.data() : null;
           const currentSemester = systemConfig?.currentSemester || '1st';
 
-          const qCourses = query(
-            collection(db, 'courses'),
-            where('semester', '==', currentSemester)
-          );
-          const courseSnap = await getDocs(qCourses);
-          const userCourses = courseSnap.docs.map(doc_ => ({ id: doc_.id, ...doc_.data() } as Course));
-          
-          const discussionList = userCourses.map(c => ({
+          let discussionList: any[] = [];
+          if (currentSemester !== 'none') {
+            const qCourses = query(
+              collection(db, 'courses'),
+              where('semester', '==', currentSemester)
+            );
+            const courseSnap = await getDocs(qCourses);
+            const isLevel5 = profile?.level === '5' || String(profile?.level) === '5' || profile?.email?.toLowerCase() === 'successugochukwuchi@gmail.com';
+            const userUni = (profile?.At || 'futo').toLowerCase().trim();
+            const userCourses = courseSnap.docs
+              .map(doc_ => ({ id: doc_.id, ...doc_.data() } as Course))
+              .filter(c => !c.disabled && (isLevel5 || !profile?.At || (c.At || 'futo').toLowerCase().trim() === userUni));
+            
+            discussionList = userCourses.map(c => ({
               id: c.id,
               type: 'discussion',
               name: `${c.code} Discussion`,
               lastMessage: `Join ${c.code} study group`
-          } as any));
+            }));
+          }
 
           const dedupedChats = deduplicateDmChats(chatList, user.uid);
           const allConversations = [...dedupedChats, ...discussionList];
@@ -248,7 +263,7 @@ export default function Chat() {
     });
 
     return () => unsubscribe();
-  }, [user]);
+  }, [user, profile]);
 
   // Fetch friends for group chat creation
   useEffect(() => {
@@ -472,10 +487,10 @@ export default function Chat() {
     );
   };
 
+  const [isLeaveGroupDialogOpen, setIsLeaveGroupDialogOpen] = useState(false);
+
   const handleLeaveGroup = async () => {
     if (!user || !activeChat || activeChat.type !== 'group') return;
-    
-    if (!confirm('Are you sure you want to leave this group?')) return;
 
     try {
       const newUids = activeChat.uids.filter(id => id !== user.uid);
@@ -493,6 +508,7 @@ export default function Chat() {
         });
         toast.success('You left the group');
       }
+      setIsLeaveGroupDialogOpen(false);
       setActiveChat(null);
     } catch (err) {
       toast.error('Failed to leave group');
@@ -581,7 +597,7 @@ export default function Chat() {
     });
   };
 
-  const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4';
+  const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4' && profile?.level !== '5';
   if (isUnactivatedStudent) {
     return (
       <div className="flex flex-col items-center justify-center min-h-[400px] text-center p-6 space-y-4 max-w-2xl mx-auto py-20">
@@ -594,7 +610,7 @@ export default function Chat() {
           Chat with classmates and start collaborations in real time by activating your account now!
         </p>
         <div className="pt-2">
-          <Button size="lg" onClick={() => window.location.href = '/activate'}>
+          <Button size="lg" onClick={() => navigate('/activate')}>
             Go to Activation Page
           </Button>
         </div>
@@ -893,7 +909,7 @@ export default function Chat() {
                     {activeChat.type === 'group' && (
                     <>
                       <DropdownMenuSeparator />
-                      <DropdownMenuItem onClick={handleLeaveGroup} className="text-destructive focus:text-destructive">
+                      <DropdownMenuItem onClick={() => setIsLeaveGroupDialogOpen(true)} className="text-destructive focus:text-destructive">
                         <LogOut className="mr-2 h-4 w-4" />
                         Leave Group
                       </DropdownMenuItem>
@@ -1128,6 +1144,21 @@ export default function Chat() {
           </div>
         )}
       </Card>
+
+      <Dialog open={isLeaveGroupDialogOpen} onOpenChange={setIsLeaveGroupDialogOpen}>
+        <DialogContent className="sm:max-w-[400px]">
+          <DialogHeader>
+            <DialogTitle>Leave Group Chat</DialogTitle>
+            <DialogDescription>
+              Are you sure you want to leave "{activeChat?.name || 'this group'}"? If you are the last member, the group will be deleted.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setIsLeaveGroupDialogOpen(false)}>Cancel</Button>
+            <Button variant="destructive" onClick={handleLeaveGroup}>Leave Group</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

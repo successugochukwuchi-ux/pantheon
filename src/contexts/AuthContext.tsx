@@ -282,6 +282,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       const devices = userData.devices || [];
       const currentDevices = devices.filter((d: any) => d.semester === semester);
+      const otherSemesterDevices = devices.filter((d: any) => d.semester !== semester);
       const deviceWord = limitCount === 1 ? 'device' : 'devices';
 
       let deviceId = await getUserDeviceUUID(firebaseUser.uid);
@@ -314,11 +315,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               addedAt: new Date().toISOString()
             };
             currentDevices.push(newDevice);
-            await updateDoc(doc(db, 'users', firebaseUser.uid), { devices: currentDevices }).catch(() => {});
+            await updateDoc(doc(db, 'users', firebaseUser.uid), { devices: [...otherSemesterDevices, ...currentDevices] }).catch(() => {});
           }
         } else if (matched.name !== deviceName) {
           matched.name = deviceName;
-          await updateDoc(doc(db, 'users', firebaseUser.uid), { devices: currentDevices }).catch(() => {});
+          await updateDoc(doc(db, 'users', firebaseUser.uid), { devices: [...otherSemesterDevices, ...currentDevices] }).catch(() => {});
         }
       } else {
         if (currentDevices.length >= limitCount) {
@@ -346,7 +347,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             addedAt: new Date().toISOString()
           };
           currentDevices.push(newDevice);
-          await updateDoc(doc(db, 'users', firebaseUser.uid), { devices: currentDevices }).catch(() => {});
+          await updateDoc(doc(db, 'users', firebaseUser.uid), { devices: [...otherSemesterDevices, ...currentDevices] }).catch(() => {});
         }
       }
     } catch (err) {
@@ -413,14 +414,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, [user]);
 
-  useEffect(() => {
-    if (user && profile && hasLiveSystemConfig) {
-      const sem = systemConfig?.currentSemester || currentSemesterRef.current || '1st';
-      const limit = normalizeDeviceLimit(systemConfig?.deviceLimit);
-      verifyDeviceInBackground(user, profile, sem, limit);
-    }
-  }, [user, profile, hasLiveSystemConfig, systemConfig?.currentSemester, systemConfig?.deviceLimit]);
-
   const [uniSemester, setUniSemester] = useState<Semester | null>(null);
 
   useEffect(() => {
@@ -472,6 +465,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     return systemConfig;
   }, [systemConfig, profile?.At, profile?.level, profile?.email, user?.email, uniSemester]);
+
+  useEffect(() => {
+    if (user && profile && hasLiveSystemConfig && effectiveSystemConfig) {
+      const sem = effectiveSystemConfig.currentSemester || currentSemesterRef.current || '1st';
+      const limit = normalizeDeviceLimit(effectiveSystemConfig.deviceLimit);
+      verifyDeviceInBackground(user, profile, sem, limit);
+    }
+  }, [user, profile, hasLiveSystemConfig, effectiveSystemConfig?.currentSemester, effectiveSystemConfig?.deviceLimit]);
 
   return (
     <AuthContext.Provider value={{ user, profile, systemConfig: effectiveSystemConfig, promoConfig, loading, isAuthReady, isSystemConfigReady, isOnline }}>

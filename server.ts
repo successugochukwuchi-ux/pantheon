@@ -12,9 +12,90 @@ import { generateEdgeTTS, streamEdgeTTS, synthesizeViaGoogleTTS, MICROSOFT_VOICE
 import { autoCorrectQuestionData, autoCorrectLatexSyntax, autoCorrectNoteContent } from "./src/lib/latexAutoCorrect";
 import { takanoStore } from "./server/takanoStore.js";
 import { emailWorker } from "./server/emailWorker.js";
-import { doc, getDoc } from "firebase/firestore";
-import { serverDb } from "./server/firebaseServer.js";
+import { collection, doc, getDoc, getDocs, query, where } from "firebase/firestore";
+import { serverDb, ensureServerFirestoreAuth } from "./server/firebaseServer.js";
 import { mountMcpRoutes } from "./server/mcpHttp.js";
+import { resolveUserContextFromFirebaseIdToken, AuthenticatedUserContext } from "./server/mcpStore.js";
+
+function getBearerTokenFromReq(req: express.Request): string {
+  const raw = String(req.headers.authorization || "").trim();
+  if (raw.toLowerCase().startsWith("bearer ")) {
+    return raw.slice(7).trim();
+  }
+  return "";
+}
+
+async function requireAuthenticatedUser(req: express.Request): Promise<AuthenticatedUserContext> {
+  const token = getBearerTokenFromReq(req);
+  if (!token) {
+    const err: any = new Error("Missing Authorization: Bearer token.");
+    err.statusCode = 401;
+    throw err;
+  }
+  try {
+    return await resolveUserContextFromFirebaseIdToken(token);
+  } catch (authErr: any) {
+    const err: any = new Error(authErr?.message || "Invalid or expired authentication token.");
+    err.statusCode = 401;
+    throw err;
+  }
+}
+
+function isPrivateOrDisallowedHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h) return true;
+  if (
+    h === "localhost" ||
+    h === "0.0.0.0" ||
+    h === "::1" ||
+    h === "metadata.google.internal" ||
+    h === "metadata" ||
+    h.endsWith(".local") ||
+    h.endsWith(".internal") ||
+    h.endsWith(".localhost")
+  ) {
+    return true;
+  }
+  // Block IPv4 literals in private, loopback, link-local, or CGNAT ranges
+  const ipv4Match = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
+    if (
+      a === 10 ||
+      a === 127 ||
+      a === 0 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return true;
+    }
+  }
+  // Block IPv6 private/link-local/loopback literals
+  if (h.includes(":")) {
+    if (h === "::" || h === "::1" || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function assertSafeExternalBaseUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error("Invalid external base URL.");
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error("External AI endpoints must use HTTPS.");
+  }
+  if (isPrivateOrDisallowedHostname(parsed.hostname)) {
+    throw new Error("Target host is not permitted for outbound server requests.");
+  }
+  return parsed.toString().replace(/\/+$/, "");
+}
 
 async function startServer() {
   const app = express();
@@ -49,7 +130,6 @@ async function startServer() {
       res.setHeader("Access-Control-Allow-Origin", "*");
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, PATCH, DELETE");
       res.setHeader("Access-Control-Allow-Headers", "X-Requested-With,content-type,Authorization");
-      res.setHeader("Access-Control-Allow-Credentials", "true");
 
       if (req.method === "OPTIONS") {
         return res.sendStatus(200);
@@ -59,10 +139,9 @@ async function startServer() {
     next();
   });
 
-  // Enable JSON and raw body parsing with high limit for direct file proxy uploads (up to 500MB)
-  app.use(express.json({ limit: "500mb" }));
-  app.use(express.urlencoded({ limit: "500mb", extended: true }));
-  app.use(express.raw({ limit: "500mb", type: "*/*" }));
+  // Enable JSON and URL-encoded parsing (raw binary parsing is scoped to upload-github-release only so req.pipe works in upload-apk)
+  app.use(express.json({ limit: "50mb" }));
+  app.use(express.urlencoded({ limit: "50mb", extended: true }));
 
   // API routes FIRST
   app.get("/api/health", (req, res) => {
@@ -72,6 +151,30 @@ async function startServer() {
   // Mount Level 4/5 Scoped Admin MCP Server (Remote HTTP + Token Mint/Revoke API)
   mountMcpRoutes(app);
 
+  // Pre-signup minimal referral code resolver (returns only UID, never PII)
+  app.get("/api/referrals/resolve", async (req, res) => {
+    try {
+      const code = String(req.query.code || "").trim();
+      if (!code || code.length > 128) {
+        return res.status(400).json({ success: false, exists: false, referrerUid: null, error: "Invalid referral code." });
+      }
+      await ensureServerFirestoreAuth();
+      const directSnap = await getDoc(doc(serverDb, "users", code));
+      if (directSnap.exists()) {
+        return res.json({ success: true, exists: true, referrerUid: directSnap.id });
+      }
+      const byStudentSnap = await getDocs(
+        query(collection(serverDb, "users"), where("studentId", "==", code))
+      );
+      if (!byStudentSnap.empty) {
+        return res.json({ success: true, exists: true, referrerUid: byStudentSnap.docs[0].id });
+      }
+      return res.json({ success: true, exists: false, referrerUid: null });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, exists: false, referrerUid: null, error: err?.message || "Failed to resolve referral code." });
+    }
+  });
+
   // --- Takano Pay Automated Bank Transfer Engine Endpoints ---
 
   // 1. GET /api/takano/config - Get bank details and current configuration for checkout
@@ -80,6 +183,16 @@ async function startServer() {
       const config = await takanoStore.loadConfig();
       const retailPrices = await takanoStore.getRetailPrices();
       const workerStatus = emailWorker.getStatus();
+
+      let isOverseer = false;
+      const bearer = getBearerTokenFromReq(req);
+      if (bearer) {
+        try {
+          const user = await resolveUserContextFromFirebaseIdToken(bearer);
+          isOverseer = user.isOverseer;
+        } catch {}
+      }
+
       res.json({
         success: true,
         bankName: config.bankName,
@@ -95,29 +208,48 @@ async function startServer() {
           tier1To4Percent: 60,
           tier5PlusPercent: 50,
         },
-        imapUser: config.imapUser,
-        targetSender: config.targetSender,
-        llmModel: config.llmModel,
+        ...(isOverseer
+          ? {
+              imapUser: config.imapUser,
+              targetSender: config.targetSender,
+              llmModel: config.llmModel,
+              hasImapPassword: Boolean(config.imapPassword),
+              hasLlmApiKey: Boolean(config.llmApiKey),
+            }
+          : {}),
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  // 2. POST /api/takano/order/create - Allocate slot and create order
+  // 2. POST /api/takano/order/create - Allocate slot and create order (Vendor or Admin only)
   app.post("/api/takano/order/create", async (req, res) => {
     try {
-      const { vendorId, vendorStudentId, vendorName, numStandard = 0, numPlus = 0, university } = req.body;
-      if (!vendorId) {
-        return res.status(400).json({ success: false, error: "vendorId is required" });
+      const user = await requireAuthenticatedUser(req);
+      if (!user.isVendorOrAdmin) {
+        return res.status(403).json({ success: false, error: "Only vendors or administrators can create PIN restock orders." });
       }
+      const { vendorId, vendorStudentId, vendorName, numStandard = 0, numPlus = 0, university } = req.body || {};
+      const cleanStd = Math.floor(Number(numStandard) || 0);
+      const cleanPlus = Math.floor(Number(numPlus) || 0);
+      if (cleanStd < 0 || cleanPlus < 0 || cleanStd + cleanPlus < 1 || cleanStd + cleanPlus > 500) {
+        return res.status(400).json({ success: false, error: "Order quantity must be between 1 and 500 PINs with non-negative counts." });
+      }
+
+      const targetVendorId = user.isAdmin && typeof vendorId === "string" && vendorId.trim() ? vendorId.trim() : user.uid;
+      const targetStudentId =
+        user.isAdmin && typeof vendorStudentId === "string" && vendorStudentId.trim()
+          ? vendorStudentId.trim()
+          : user.studentId || targetVendorId;
+
       const order = await takanoStore.createRestockOrder({
-        vendorId,
-        vendorStudentId: vendorStudentId || vendorId,
-        vendorName,
-        numStandard: Number(numStandard) || 0,
-        numPlus: Number(numPlus) || 0,
-        university: university || "futo",
+        vendorId: targetVendorId,
+        vendorStudentId: targetStudentId,
+        vendorName: (user.isAdmin && vendorName) || user.username || "Vendor",
+        numStandard: cleanStd,
+        numPlus: cleanPlus,
+        university: user.isOverseer ? (university || user.campus) : user.campus,
       });
       const config = takanoStore.getConfig();
       res.json({
@@ -130,38 +262,54 @@ async function startServer() {
         },
       });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      res.status(err?.statusCode || 500).json({ success: false, error: err.message });
     }
   });
 
-  // 3. GET /api/takano/order/status/:orderId - Poll order status
+  // 3. GET /api/takano/order/status/:orderId - Poll order status (owner or Admin)
   app.get("/api/takano/order/status/:orderId", async (req, res) => {
     try {
+      const user = await requireAuthenticatedUser(req);
       const order = await takanoStore.getOrder(req.params.orderId);
       if (!order) {
         return res.status(404).json({ success: false, error: "Order not found" });
       }
+      if (!user.isAdmin && order.vendorId !== user.uid) {
+        return res.status(403).json({ success: false, error: "Access denied for this payment order." });
+      }
       res.json({ success: true, order });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      res.status(err?.statusCode || 500).json({ success: false, error: err.message });
     }
   });
 
-  // 4. POST /api/takano/order/cancel - Cancel pending order
+  // 4. POST /api/takano/order/cancel - Cancel pending order (owner or Admin)
   app.post("/api/takano/order/cancel", async (req, res) => {
     try {
-      const { orderId } = req.body;
-      const cancelled = await takanoStore.cancelOrder(orderId);
+      const user = await requireAuthenticatedUser(req);
+      const { orderId } = req.body || {};
+      const order = orderId ? await takanoStore.getOrder(String(orderId)) : null;
+      if (!order) {
+        return res.status(404).json({ success: false, error: "Order not found" });
+      }
+      if (!user.isAdmin && order.vendorId !== user.uid) {
+        return res.status(403).json({ success: false, error: "Access denied for this payment order." });
+      }
+      const cancelled = await takanoStore.cancelOrder(order.id);
       res.json({ success: cancelled });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      res.status(err?.statusCode || 500).json({ success: false, error: err.message });
     }
   });
 
-  // 5. POST /api/takano/simulate-test-credit - Immediate test simulation
+  // 5. POST /api/takano/simulate-test-credit - Immediate test simulation (Level 5 Overseer only)
   app.post("/api/takano/simulate-test-credit", async (req, res) => {
     try {
-      const { amount, senderName = "TAKANOPAYMENTTEST Payer" } = req.body;
+      const user = await requireAuthenticatedUser(req);
+      if (!user.isOverseer) {
+        return res.status(403).json({ success: false, error: "Level 5 Overseer privileges required." });
+      }
+      const { amount, senderName = "TAKANOPAYMENTTEST Payer" } = req.body || {};
       const parsedAmount = typeof amount === "number" ? amount : parseFloat(amount);
       if (!parsedAmount || isNaN(parsedAmount)) {
         return res.status(400).json({ success: false, error: "Valid amount is required" });
@@ -169,44 +317,78 @@ async function startServer() {
       const result = await takanoStore.handleIncomingCredit(parsedAmount, senderName, true);
       res.json({ success: true, result });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      res.status(err?.statusCode || 500).json({ success: false, error: err.message });
     }
   });
 
-  // 6. GET /api/takano/audit-logs - Real-time audit logs
-  app.get("/api/takano/audit-logs", (req, res) => {
-    res.json({ success: true, logs: takanoStore.getAuditLogs() });
+  // 6. GET /api/takano/audit-logs - Real-time audit logs (Level 5 Overseer only)
+  app.get("/api/takano/audit-logs", async (req, res) => {
+    try {
+      const user = await requireAuthenticatedUser(req);
+      if (!user.isOverseer) {
+        return res.status(403).json({ success: false, error: "Level 5 Overseer privileges required." });
+      }
+      res.json({ success: true, logs: takanoStore.getAuditLogs() });
+    } catch (err: any) {
+      res.status(err?.statusCode || 500).json({ success: false, error: err.message });
+    }
   });
 
-  // 7. POST /api/takano/scan-now - Trigger an immediate IMAP scan
+  // 7. POST /api/takano/scan-now - Trigger an immediate IMAP scan (Vendor with active purchase or Level 5 Overseer)
   app.post("/api/takano/scan-now", async (req, res) => {
     try {
-      const result = await emailWorker.scanOnce({ force: true });
+      const user = await requireAuthenticatedUser(req);
+      if (!user.isVendorOrAdmin) {
+        return res.status(403).json({ success: false, error: "Vendor or administrator privileges required." });
+      }
+      if (!user.isOverseer && !takanoStore.hasActiveVendorPurchase()) {
+        return res.json({
+          success: true,
+          result: { newEmailsProcessed: 0, errors: [], status: "STANDBY", message: "No active pending orders." },
+        });
+      }
+      const result = await emailWorker.scanOnce({ force: user.isOverseer });
       res.json({ success: true, result });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      res.status(err?.statusCode || 500).json({ success: false, error: err.message });
     }
   });
 
-  // 8. POST /api/takano/save-config - Update bank & IMAP config from Overseer
+  // 8. POST /api/takano/save-config - Update bank & IMAP config from Level 5 Overseer
   app.post("/api/takano/save-config", async (req, res) => {
     try {
-      const updated = await takanoStore.saveConfig(req.body);
+      const user = await requireAuthenticatedUser(req);
+      if (!user.isOverseer) {
+        return res.status(403).json({ success: false, error: "Level 5 Overseer privileges required." });
+      }
+      const body = req.body && typeof req.body === "object" ? { ...req.body } : {};
+      if (body.llmBaseUrl) {
+        body.llmBaseUrl = assertSafeExternalBaseUrl(String(body.llmBaseUrl));
+      }
+      if (body.renderBackendUrl) {
+        body.renderBackendUrl = assertSafeExternalBaseUrl(String(body.renderBackendUrl));
+      }
+      const bearer = getBearerTokenFromReq(req);
+      const updated = await takanoStore.saveConfig(body, bearer);
       res.json({ success: true, config: updated });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      res.status(err?.statusCode || 500).json({ success: false, error: err.message });
     }
   });
 
-  // 9. POST /api/takano/test-email-parser - Test email parser & authenticity validation directly
+  // 9. POST /api/takano/test-email-parser - Test email parser & authenticity validation (Level 5 Overseer only)
   app.post("/api/takano/test-email-parser", async (req, res) => {
     try {
-      const { body = "", subject = "", from = "" } = req.body;
+      const user = await requireAuthenticatedUser(req);
+      if (!user.isOverseer) {
+        return res.status(403).json({ success: false, error: "Level 5 Overseer privileges required." });
+      }
+      const { body = "", subject = "", from = "" } = req.body || {};
       const { analyzeEmailWithLLM } = await import("./server/llmService.js");
       const result = await analyzeEmailWithLLM(body, subject, from);
       res.json({ success: true, result });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err.message });
+      res.status(err?.statusCode || 500).json({ success: false, error: err.message });
     }
   });
 
@@ -464,8 +646,8 @@ async function startServer() {
     // Strip trailing slashes
     url = url.replace(/\/+$/, '');
 
-    // Upgrade insecure HTTP to HTTPS for remote domains
-    if (url.startsWith('http://') && !url.includes('localhost') && !url.includes('127.0.0.1') && !url.includes('192.168.') && !url.includes('10.') && !url.includes('172.16.')) {
+    // Always upgrade HTTP URLs to HTTPS for external calls
+    if (url.startsWith('http://')) {
       url = 'https://' + url.substring(7);
     }
 
@@ -491,7 +673,7 @@ async function startServer() {
       url = 'https://api.perplexity.ai';
     }
 
-    return url.replace(/\/+$/, '');
+    return assertSafeExternalBaseUrl(url.replace(/\/+$/, ''));
   }
 
   app.get("/api/hermes/chat", (req, res) => {
@@ -532,7 +714,8 @@ async function startServer() {
   }
 
   function createGeminiClient(apiKey: string, baseUrl?: string) {
-    const cleanBase = baseUrl && baseUrl.startsWith('http') ? baseUrl.replace(/\/+$/, '') : undefined;
+    const rawClean = baseUrl && baseUrl.startsWith('http') ? baseUrl.replace(/\/+$/, '') : undefined;
+    const cleanBase = rawClean ? assertSafeExternalBaseUrl(rawClean) : undefined;
     return new GoogleGenAI({
       apiKey,
       httpOptions: {
@@ -943,10 +1126,12 @@ ${truncatedNote}
         }
       }
 
+      let bodyConsumed = false;
       if (response && response.ok && response.body) {
         const upstreamContentType = response.headers.get('content-type') || '';
         if (upstreamContentType.includes('application/json')) {
           try {
+            bodyConsumed = true;
             const jsonBody: any = await raceTimeout(response.json(), 12000, 'Upstream JSON parse');
             const fullText = jsonBody?.choices?.[0]?.message?.content;
             if (fullText) {
@@ -958,6 +1143,7 @@ ${truncatedNote}
             console.warn("Failed reading JSON completion from upstream:", jsonErr);
           }
         } else {
+          bodyConsumed = true;
           const reader = response.body.getReader();
           try {
             const decoder = new TextDecoder();
@@ -1009,7 +1195,11 @@ ${truncatedNote}
         }
       }
 
-      const rawText = response ? await response.text().catch(() => '') : 'Network Connection Error';
+      const rawText = response && !bodyConsumed && !response.bodyUsed
+        ? await response.text().catch(() => '')
+        : response
+        ? `Upstream stream returned HTTP ${response.status} with empty output`
+        : 'Network Connection Error';
       let errInfo: any = {};
       try {
         errInfo = JSON.parse(rawText);
@@ -1479,14 +1669,14 @@ CRITICAL REQUIREMENTS:
   });
 
   app.get("/api/video-stream/:id", async (req, res) => {
-    const fileId = req.params.id;
-    if (!fileId) {
-      return res.status(400).send("File ID required");
+    const fileId = String(req.params.id || "").trim();
+    if (!/^[a-zA-Z0-9_-]{10,128}$/.test(fileId)) {
+      return res.status(400).send("Invalid Google Drive file ID");
     }
 
     try {
-      const gdUrl = `https://drive.google.com/uc?id=${fileId}&export=download`;
-      
+      const gdUrl = `https://drive.google.com/uc?id=${encodeURIComponent(fileId)}&export=download`;
+
       const requestHeaders: Record<string, string> = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36',
       };
@@ -1498,28 +1688,40 @@ CRITICAL REQUIREMENTS:
 
       const contentType = gdRes.headers.get('content-type') || '';
 
-      // If Google Drive returns HTML, we hit a virus confirmation screen or warning page
+      // If Google Drive returns HTML, resolve the virus confirmation screen forwarding Drive cookies
       if (contentType.includes('text/html')) {
         const htmlText = await gdRes.text();
-        const confirmTokenMatch = htmlText.match(/confirm=([^&"\s]+)/) || htmlText.match(/id="confirm"[^>]*value="([^"]+)"/) || htmlText.match(/name="confirm"[^>]*value="([^"]+)"/);
-        
+        const confirmTokenMatch =
+          htmlText.match(/confirm=([^&"\s]+)/) ||
+          htmlText.match(/id="confirm"[^>]*value="([^"]+)"/) ||
+          htmlText.match(/name="confirm"[^>]*value="([^"]+)"/);
+
         if (confirmTokenMatch) {
           const token = confirmTokenMatch[1];
-          const confirmUrl = `https://drive.google.com/uc?export=download&confirm=${token}&id=${fileId}`;
+          const confirmUrl = `https://drive.google.com/uc?export=download&confirm=${encodeURIComponent(token)}&id=${encodeURIComponent(fileId)}`;
+          const setCookies = (gdRes.headers as any).getSetCookie?.() as string[] | undefined;
+          const cookieHeader = Array.isArray(setCookies) && setCookies.length
+            ? setCookies.map((c) => c.split(';')[0]).join('; ')
+            : gdRes.headers.get('set-cookie')?.split(',')[0]?.split(';')[0] || '';
+          if (cookieHeader) {
+            const confirmedRes = await fetch(confirmUrl, {
+              headers: { ...requestHeaders, Cookie: cookieHeader },
+              redirect: 'follow',
+            });
+            if (confirmedRes.ok && !(confirmedRes.headers.get('content-type') || '').includes('text/html') && confirmedRes.url) {
+              return res.redirect(confirmedRes.url);
+            }
+          }
           return res.redirect(confirmUrl);
         } else {
-          // Fallback redirect
           return res.redirect(gdUrl);
         }
       }
 
-      // If it's already a direct stream resource, redirect to Google's resolved final URL
       return res.redirect(gdRes.url);
-
     } catch (err: any) {
       console.error("Error streaming Google Drive file:", err);
-      // Fallback
-      return res.redirect(`https://drive.google.com/uc?id=${fileId}&export=download`);
+      return res.redirect(`https://drive.google.com/uc?id=${encodeURIComponent(fileId)}&export=download`);
     }
   });
 
@@ -1530,168 +1732,171 @@ CRITICAL REQUIREMENTS:
   }
   app.use("/downloads", express.static(downloadsDir));
 
-  // GitHub Release Asset Proxy Upload Endpoint (Bypasses browser CORS for uploads.github.com)
-  app.post("/api/admin/upload-github-release", async (req, res) => {
-    try {
-      const owner = (req.query.owner as string)?.trim();
-      const repo = (req.query.repo as string)?.trim();
-      const tag = (req.query.tag as string)?.trim();
-      const token = (req.query.token as string)?.trim();
-      const fileName = (req.query.fileName as string)?.trim() || `colearn-${tag}.apk`;
-
-      console.log(`\n================ [GITHUB RELEASE PROXY UPLOAD] ================`);
-      console.log(`[GitHub Proxy] Upload initiated -> Repo: ${owner}/${repo} | Tag: ${tag} | File: ${fileName}`);
-
-      if (!owner || !repo || !tag || !token) {
-        console.error("[GitHub Proxy ERROR] Missing required parameters:", { owner, repo, tag, hasToken: !!token });
-        return res.status(400).json({ error: "Missing required query parameters (owner, repo, tag, token)." });
-      }
-
-      // 1. Fetch or create release
-      const releaseUrl = `https://api.github.com/repos/${owner}/${repo}/releases/tags/${tag}`;
-      console.log(`[GitHub Proxy] 1. Checking release tag ${tag} at ${releaseUrl}`);
-
-      let releaseRes = await fetch(releaseUrl, {
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          'Accept': 'application/vnd.github+json',
-          'User-Agent': 'CoLearn-App-Server'
+  // GitHub Release Asset Proxy Upload Endpoint (Bypasses browser CORS for uploads.github.com; Admin Level 4/5 only)
+  app.post(
+    "/api/admin/upload-github-release",
+    express.raw({ limit: "500mb", type: "*/*" }),
+    async (req, res) => {
+      try {
+        const user = await requireAuthenticatedUser(req);
+        if (!user.isAdmin) {
+          return res.status(403).json({ error: "Level 4 or Level 5 administrator privileges required." });
         }
-      });
 
-      let release: any;
-      if (releaseRes.ok) {
-        release = await releaseRes.json();
-        console.log(`[GitHub Proxy] Found existing release ID ${release.id} for tag ${tag}`);
-      } else if (releaseRes.status === 404) {
-        console.log(`[GitHub Proxy] Tag ${tag} not found. Creating new GitHub release tag ${tag}...`);
-        const createRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/releases`, {
+        const owner = (req.query.owner as string)?.trim();
+        const repo = (req.query.repo as string)?.trim();
+        const tag = (req.query.tag as string)?.trim();
+        const token = (req.query.token as string)?.trim();
+        const fileName = ((req.query.fileName as string)?.trim() || `colearn-${tag}.apk`).replace(/[^a-zA-Z0-9._-]/g, "_");
+
+        if (!owner || !repo || !tag || !token) {
+          return res.status(400).json({ error: "Missing required query parameters (owner, repo, tag, token)." });
+        }
+        if (!/^[a-zA-Z0-9._-]+$/.test(owner) || !/^[a-zA-Z0-9._-]+$/.test(repo) || !/^[a-zA-Z0-9._-]+$/.test(tag)) {
+          return res.status(400).json({ error: "Invalid owner, repo, or tag format." });
+        }
+
+        // 1. Fetch or create release
+        const releaseUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/tags/${encodeURIComponent(tag)}`;
+
+        let releaseRes = await fetch(releaseUrl, {
+          headers: {
+            'Authorization': `Bearer ${token}`,
+            'Accept': 'application/vnd.github+json',
+            'User-Agent': 'CoLearn-App-Server'
+          }
+        });
+
+        let release: any;
+        if (releaseRes.ok) {
+          release = await releaseRes.json();
+        } else if (releaseRes.status === 404) {
+          const createRes = await fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases`, {
+            method: 'POST',
+            headers: {
+              'Authorization': `Bearer ${token}`,
+              'Accept': 'application/vnd.github+json',
+              'Content-Type': 'application/json',
+              'User-Agent': 'CoLearn-App-Server'
+            },
+            body: JSON.stringify({
+              tag_name: tag,
+              name: `CoLearn Mobile ${tag}`,
+              body: `CoLearn Mobile Release ${tag}`,
+              draft: false,
+              prerelease: false,
+            })
+          });
+
+          if (!createRes.ok) {
+            const errData = await createRes.json().catch(() => ({}));
+            return res.status(createRes.status).json({
+              error: errData.message || `Failed to create release on GitHub (${createRes.status}). Verify repository permissions and PAT scopes.`,
+              detail: errData
+            });
+          }
+          release = await createRes.json();
+        } else {
+          const errData = await releaseRes.json().catch(() => ({}));
+          return res.status(releaseRes.status).json({
+            error: errData.message || `GitHub API error (${releaseRes.status})`,
+            detail: errData
+          });
+        }
+
+        if (!release || !release.upload_url) {
+          return res.status(500).json({ error: "Invalid release response from GitHub API" });
+        }
+
+        // 2. Remove existing conflicting asset if present
+        if (release.assets && Array.isArray(release.assets)) {
+          const existingAsset = release.assets.find((a: any) => a.name === fileName);
+          if (existingAsset) {
+            await fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/assets/${existingAsset.id}`, {
+              method: 'DELETE',
+              headers: {
+                'Authorization': `Bearer ${token}`,
+                'Accept': 'application/vnd.github+json',
+                'User-Agent': 'CoLearn-App-Server'
+              }
+            });
+          }
+        }
+
+        // 3. Validate upload URL stays on github.com and upload asset
+        const baseUrl = String(release.upload_url).replace(/\{.*?\}/, '');
+        const parsedUpload = new URL(baseUrl);
+        if (parsedUpload.protocol !== 'https:' || !parsedUpload.hostname.endsWith('github.com')) {
+          return res.status(400).json({ error: "Unexpected GitHub upload URL host." });
+        }
+        const uploadEndpoint = `${baseUrl}?name=${encodeURIComponent(fileName)}`;
+
+        let fileBuffer: Buffer;
+        if (Buffer.isBuffer(req.body) && req.body.length > 0) {
+          fileBuffer = req.body;
+        } else {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) {
+            chunks.push(chunk);
+          }
+          fileBuffer = Buffer.concat(chunks);
+        }
+
+        const ghUploadRes = await fetch(uploadEndpoint, {
           method: 'POST',
           headers: {
             'Authorization': `Bearer ${token}`,
             'Accept': 'application/vnd.github+json',
-            'Content-Type': 'application/json',
+            'Content-Type': 'application/vnd.android.package-archive',
+            'Content-Length': fileBuffer.length.toString(),
             'User-Agent': 'CoLearn-App-Server'
           },
-          body: JSON.stringify({
-            tag_name: tag,
-            name: `CoLearn Mobile ${tag}`,
-            body: `CoLearn Mobile Release ${tag}`,
-            draft: false,
-            prerelease: false,
-          })
+          body: fileBuffer
         });
 
-        if (!createRes.ok) {
-          const errData = await createRes.json().catch(() => ({}));
-          console.error(`[GitHub Proxy ERROR] Failed to create release (${createRes.status}):`, JSON.stringify(errData, null, 2));
-          return res.status(createRes.status).json({ 
-            error: errData.message || `Failed to create release on GitHub (${createRes.status}). Verify repository permissions and PAT scopes.`,
-            detail: errData
+        const responseText = await ghUploadRes.text();
+        let responseJson: any = {};
+        try {
+          responseJson = JSON.parse(responseText);
+        } catch {
+          responseJson = { raw: responseText };
+        }
+
+        if (ghUploadRes.ok) {
+          return res.json({
+            success: true,
+            downloadUrl: responseJson.browser_download_url,
+            asset: responseJson
+          });
+        } else {
+          return res.status(ghUploadRes.status).json({
+            error: responseJson.message || `GitHub Release asset upload failed (${ghUploadRes.status})`,
+            detail: responseJson
           });
         }
-        release = await createRes.json();
-        console.log(`[GitHub Proxy] Successfully created release ID ${release.id} for tag ${tag}`);
-      } else {
-        const errData = await releaseRes.json().catch(() => ({}));
-        console.error(`[GitHub Proxy ERROR] GitHub API returned ${releaseRes.status}:`, JSON.stringify(errData, null, 2));
-        return res.status(releaseRes.status).json({
-          error: errData.message || `GitHub API error (${releaseRes.status})`,
-          detail: errData
-        });
+      } catch (err: any) {
+        console.error("[GitHub Proxy EXCEPTION]:", err);
+        return res.status(err?.statusCode || 500).json({ error: err.message || "Internal server error during GitHub upload proxy." });
       }
-
-      if (!release || !release.upload_url) {
-        console.error("[GitHub Proxy ERROR] Invalid release response from GitHub:", release);
-        return res.status(500).json({ error: "Invalid release response from GitHub API" });
-      }
-
-      // 2. Remove existing conflicting asset if present
-      if (release.assets && Array.isArray(release.assets)) {
-        const existingAsset = release.assets.find((a: any) => a.name === fileName);
-        if (existingAsset) {
-          console.log(`[GitHub Proxy] 2. Deleting existing conflicting asset ID ${existingAsset.id} (${fileName})...`);
-          await fetch(`https://api.github.com/repos/${owner}/${repo}/releases/assets/${existingAsset.id}`, {
-            method: 'DELETE',
-            headers: {
-              'Authorization': `Bearer ${token}`,
-              'Accept': 'application/vnd.github+json',
-              'User-Agent': 'CoLearn-App-Server'
-            }
-          });
-        }
-      }
-
-      // 3. Buffer incoming binary file and upload to uploads.github.com
-      const baseUrl = release.upload_url.replace(/\{.*?\}/, '');
-      const uploadEndpoint = `${baseUrl}?name=${encodeURIComponent(fileName)}`;
-      console.log(`[GitHub Proxy] 3. Streaming binary payload to ${uploadEndpoint}`);
-
-      let fileBuffer: Buffer;
-      if (Buffer.isBuffer(req.body) && req.body.length > 0) {
-        fileBuffer = req.body;
-      } else {
-        const chunks: Buffer[] = [];
-        for await (const chunk of req) {
-          chunks.push(chunk);
-        }
-        fileBuffer = Buffer.concat(chunks);
-      }
-
-      console.log(`[GitHub Proxy] Received file buffer: ${fileBuffer.length} bytes (${(fileBuffer.length / (1024 * 1024)).toFixed(2)} MB)`);
-
-      const ghUploadRes = await fetch(uploadEndpoint, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          'Accept': 'application/vnd.github+json',
-          'Content-Type': 'application/vnd.android.package-archive',
-          'Content-Length': fileBuffer.length.toString(),
-          'User-Agent': 'CoLearn-App-Server'
-        },
-        body: fileBuffer
-      });
-
-      const responseText = await ghUploadRes.text();
-      let responseJson: any = {};
-      try {
-        responseJson = JSON.parse(responseText);
-      } catch {
-        responseJson = { raw: responseText };
-      }
-
-      if (ghUploadRes.ok) {
-        console.log(`[GitHub Proxy SUCCESS] Asset uploaded successfully! Permanent URL:`, responseJson.browser_download_url);
-        console.log(`=================================================================\n`);
-        return res.json({
-          success: true,
-          downloadUrl: responseJson.browser_download_url,
-          asset: responseJson
-        });
-      } else {
-        console.error(`[GitHub Proxy ERROR] Upload to GitHub CDN failed (${ghUploadRes.status}):`, JSON.stringify(responseJson, null, 2));
-        console.log(`=================================================================\n`);
-        return res.status(ghUploadRes.status).json({
-          error: responseJson.message || `GitHub Release asset upload failed (${ghUploadRes.status})`,
-          detail: responseJson
-        });
-      }
-
-    } catch (err: any) {
-      console.error("[GitHub Proxy EXCEPTION]:", err);
-      return res.status(500).json({ error: err.message || "Internal server error during GitHub upload proxy." });
     }
-  });
+  );
 
-  // High-Capacity Direct APK Upload Endpoint (up to 200MB)
-  app.post("/api/admin/upload-apk", (req, res) => {
+  // High-Capacity Direct APK Upload Endpoint (up to 200MB; Admin Level 4/5 only)
+  app.post("/api/admin/upload-apk", async (req, res) => {
     try {
+      const user = await requireAuthenticatedUser(req);
+      if (!user.isAdmin) {
+        return res.status(403).json({ error: "Level 4 or Level 5 administrator privileges required." });
+      }
+
       const rawFileName = (req.query.fileName as string) || `colearn-release-${Date.now()}.apk`;
-      const sanitizedName = rawFileName.replace(/[^a-zA-Z0-9_.-]/g, "_");
+      const sanitizedName = path.basename(rawFileName).replace(/[^a-zA-Z0-9_.-]/g, "_");
       const targetFilePath = path.join(downloadsDir, sanitizedName);
+      if (!targetFilePath.startsWith(downloadsDir)) {
+        return res.status(400).json({ error: "Invalid file path." });
+      }
 
       const writeStream = fs.createWriteStream(targetFilePath);
-
       req.pipe(writeStream);
 
       writeStream.on("finish", () => {
@@ -1708,7 +1913,7 @@ CRITICAL REQUIREMENTS:
       });
     } catch (err: any) {
       console.error("APK Upload Handler Error:", err);
-      res.status(500).json({ error: err.message || "Server error handling APK upload" });
+      res.status(err?.statusCode || 500).json({ error: err.message || "Server error handling APK upload" });
     }
   });
 

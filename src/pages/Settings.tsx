@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { updateProfile, updatePassword } from 'firebase/auth';
 import { doc, updateDoc, collection, query, where, getDocs } from 'firebase/firestore';
 import { auth, db } from '../firebase';
@@ -15,6 +16,7 @@ import { useTitle } from '../hooks/useTitle';
 
 export default function Settings() {
   useTitle('Settings');
+  const navigate = useNavigate();
   const { user, profile } = useAuth();
   const { theme, setTheme, customColors, setCustomColors } = useTheme();
   const [username, setUsername] = useState(profile?.username || '');
@@ -657,7 +659,7 @@ export default function Settings() {
                 <Button 
                   variant="outline" 
                   size="sm" 
-                  onClick={() => window.location.href = '/feedback'}
+                  onClick={() => navigate('/feedback')}
                   className="font-bold text-xs"
                 >
                   Open Feedback Form

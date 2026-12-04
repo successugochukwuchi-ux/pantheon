@@ -129,6 +129,9 @@ export default function ProfileSettingsScreen() {
 
   useEffect(() => {
     getDefaultVoice().then((v) => setSelectedVoice(v));
+    return () => {
+      stopSpeech().catch(() => {});
+    };
   }, []);
 
   // Custom photo upload state
@@ -140,8 +143,9 @@ export default function ProfileSettingsScreen() {
     if (profile) {
       setUsername(profile.username || '');
       setMobileNumber(profile.mobileNumber || '');
+      setHideAchievements(!!profile.hideAchievements);
       setSeed(profile.uid || '');
-      
+
       const photo = profile.photoURL || '';
       if (photo) {
         const isDicebear = photo.includes('dicebear.com');
@@ -150,7 +154,11 @@ export default function ProfileSettingsScreen() {
           const match = photo.match(/\/7\.x\/([^/]+)\/(svg|png)\?seed=([^&]+)/);
           if (match) {
             setStyle(match[1]);
-            setSeed(match[3]);
+            try {
+              setSeed(decodeURIComponent(match[3]));
+            } catch {
+              setSeed(match[3]);
+            }
           }
         } else {
           setAvatarSource('custom');
@@ -182,12 +190,14 @@ export default function ProfileSettingsScreen() {
       const uri = result.assets[0].uri;
       setUploading(true);
 
-      const fileType = uri.split('.').pop() || 'jpg';
+      const rawExt = (uri.split('?')[0].split('.').pop() || 'jpg').toLowerCase();
+      const fileType = ['jpg', 'jpeg', 'png', 'webp'].includes(rawExt) ? rawExt : 'jpg';
+      const mimeType = fileType === 'jpg' ? 'image/jpeg' : `image/${fileType}`;
       const formData = new FormData();
       formData.append('file', {
         uri: uri,
         name: `photo.${fileType}`,
-        type: `image/${fileType}`,
+        type: mimeType,
       } as any);
       formData.append('upload_preset', 'colodge_unsigned');
       formData.append('folder', 'colodge_listings');
@@ -195,9 +205,6 @@ export default function ProfileSettingsScreen() {
       const response = await fetch('https://api.cloudinary.com/v1_1/lfrjrbtz/upload', {
         method: 'POST',
         body: formData,
-        headers: {
-          'Content-Type': 'multipart/form-data',
-        },
       });
 
       if (!response.ok) {
@@ -227,15 +234,23 @@ export default function ProfileSettingsScreen() {
 
   const handleSave = async () => {
     if (!user) return;
+    const trimmedUsername = username.trim();
+    if (trimmedUsername.length < 3 || trimmedUsername.length > 30) {
+      Alert.alert('Invalid Username', 'Display username must be between 3 and 30 characters.');
+      return;
+    }
+    const cleanSeed = encodeURIComponent((seed || user.uid).trim() || user.uid);
     setLoading(true);
     try {
       const photoURL = avatarSource === 'custom' && customPhotoURL
         ? customPhotoURL
-        : `https://api.dicebear.com/7.x/${style}/svg?seed=${seed}`;
+        : `https://api.dicebear.com/7.x/${style}/svg?seed=${cleanSeed}`;
 
       await updateDoc(doc(db, 'users', user.uid), {
-        username,
-        mobileNumber,
+        username: trimmedUsername,
+        username_lower: trimmedUsername.toLowerCase(),
+        mobileNumber: mobileNumber.trim(),
+        hideAchievements,
         photoURL,
       });
       Alert.alert('Success', 'Profile updated successfully');
@@ -271,7 +286,7 @@ export default function ProfileSettingsScreen() {
         <View style={s.card}>
           <View style={s.avatarContainer}>
              <Image 
-               source={{ uri: avatarSource === 'custom' && customPhotoURL ? customPhotoURL : `https://api.dicebear.com/7.x/${style}/png?seed=${seed}` }} 
+               source={{ uri: avatarSource === 'custom' && customPhotoURL ? customPhotoURL : `https://api.dicebear.com/7.x/${style}/png?seed=${encodeURIComponent((seed || user?.uid || 'student').trim())}` }} 
                style={s.avatar} 
              />
           </View>

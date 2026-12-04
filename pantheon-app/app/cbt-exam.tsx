@@ -18,6 +18,7 @@ import { F } from '../components/Theme';
 import { useTheme } from '../context/ThemeContext';
 import { QuestionRenderer } from '../components/QuestionRenderer';
 import { isCourseDownloadedLocal, getLocalQuestions, parseFirestoreQuestion, getLocalCourse, saveQuestionsBatchLocal } from '../lib/db';
+import { fisherYatesShuffle } from '../lib/noteCache';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { collection, query, where, getDocs, doc, getDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
@@ -71,12 +72,13 @@ const QUESTION_BANK: Record<string, { q: string; opts: string[]; answer: number 
 
 function getQuestions(courseId: string, count: number) {
   const bank = QUESTION_BANK[courseId] ?? QUESTION_BANK.default;
-  const shuffled = [...bank].sort(() => Math.random() - 0.5);
+  const safeCount = Math.max(1, count);
+  const shuffled = fisherYatesShuffle(bank);
   const base = [];
-  while (base.length < count) {
+  while (base.length < safeCount) {
     base.push(...shuffled);
   }
-  return base.slice(0, count).map((q, i) => ({ ...q, num: i + 1 }));
+  return base.slice(0, safeCount).map((q, i) => ({ ...q, num: i + 1 }));
 }
 
 function pad(n: number) { return String(n).padStart(2, '0'); }
@@ -96,14 +98,17 @@ export default function CbtExamScreen() {
   }>();
 
   const courseId = params.courseId ?? 'mth101';
-  const totalSeconds = (parseInt(params.duration) || 0) * 60;
-  const numQ = parseInt(params.limit) || 40;
+  const parsedDuration = parseInt(params.duration || '0', 10);
+  const totalSeconds = (Number.isFinite(parsedDuration) && parsedDuration > 0 ? parsedDuration : 0) * 60;
+  const parsedLimit = parseInt(params.limit || '40', 10);
+  const numQ = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 200) : 40;
   const timerEnabled = totalSeconds > 0;
 
   const [questions, setQuestions] = useState<any[]>([]);
   const [loadingQuestions, setLoadingQuestions] = useState(true);
   const [courseCode, setCourseCode] = useState('');
   const sessionStartedRef = useRef(false);
+  const submittedRef = useRef(false);
 
   useEffect(() => {
     const localC = getLocalCourse(courseId);
@@ -133,7 +138,7 @@ export default function CbtExamScreen() {
         if (isCourseDownloadedLocal(courseId)) {
           const dbQs = getLocalQuestions(courseId);
           if (dbQs && dbQs.length > 0) {
-            const shuffled = [...dbQs].sort(() => Math.random() - 0.5);
+            const shuffled = fisherYatesShuffle(dbQs);
             qList = shuffled.slice(0, numQ).map((q, i) => ({ ...q, num: i + 1 }));
             console.log("[CbtExam] Questions locked from local SQLite database:", qList.length);
           }
@@ -148,20 +153,22 @@ export default function CbtExamScreen() {
           console.log("[CbtExam] Offline DB empty/not downloaded. Fetching from Firestore for course:", courseId);
           const sheetsQuery = query(
             collection(db, 'questionSheets'),
-            where('courseId', '==', courseId),
-            where('isAvailable', '==', true)
+            where('courseId', '==', courseId)
           );
           const sheetsSnap = await getDocs(sheetsQuery);
-          const sheetIds = sheetsSnap.docs.map(doc => doc.id);
+          const availableSheets = sheetsSnap.docs.filter(d => d.data().isAvailable === true);
+          const sheetIds = availableSheets.map(doc => doc.id);
           
           if (sheetIds.length > 0) {
             // 1. Primary: Extract embedded questions from sheets (0 extra reads!)
             const embeddedQuestions: any[] = [];
-            for (const sDoc of sheetsSnap.docs) {
+            for (const sDoc of availableSheets) {
               const sData = sDoc.data();
               if (Array.isArray(sData.questions) && sData.questions.length > 0) {
-                for (const q of sData.questions) {
-                  embeddedQuestions.push(parseFirestoreQuestion(q.id, { ...q, courseId, sheetId: sDoc.id }));
+                for (let qIdx = 0; qIdx < sData.questions.length; qIdx++) {
+                  const q = sData.questions[qIdx];
+                  const qId = q.id || `${sDoc.id}_q_${qIdx}`;
+                  embeddedQuestions.push(parseFirestoreQuestion(qId, { ...q, id: qId, courseId, sheetId: sDoc.id }));
                 }
               }
             }
@@ -192,7 +199,7 @@ export default function CbtExamScreen() {
               } catch (e) {
                 console.error("[CbtExam] Error caching questions locally:", e);
               }
-              const shuffled = flattened.sort(() => Math.random() - 0.5);
+              const shuffled = fisherYatesShuffle(flattened);
               qList = shuffled.slice(0, numQ).map((q, i) => ({ ...q, num: i + 1 }));
               console.log("[CbtExam] Questions locked and cached to SQLite:", qList.length);
             }
@@ -290,7 +297,10 @@ export default function CbtExamScreen() {
   }, [currentIdx]);
 
   const handleSubmit = useCallback((auto = false) => {
+    if (submittedRef.current) return;
     const confirm = () => {
+      if (submittedRef.current) return;
+      submittedRef.current = true;
       const elapsed = Math.floor((Date.now() - started) / 1000);
       const correct = questions.filter((q, i) => answers[i] === q.answer).length;
       

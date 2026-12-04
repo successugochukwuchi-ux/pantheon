@@ -144,7 +144,12 @@ export default function SocialHubScreen() {
   const { isKeyboardVisible } = useKeyboardHeight();
   const scrollRef = useRef<ScrollView>(null);
 
-  const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4';
+  const isUnactivatedStudent =
+    (!profile || !profile.isActivated) &&
+    profile?.level !== '3' &&
+    profile?.level !== '4' &&
+    profile?.level !== '5' &&
+    profile?.permissionLevel !== '5';
 
   const [activeTab, setActiveTab] = useState<'Friends' | 'Requests' | 'Groups'>('Friends');
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -164,21 +169,21 @@ export default function SocialHubScreen() {
     if (!profile || isUnactivatedStudent) return;
 
     const cacheKey = `colearn_social_${profile.uid}`;
-    let hasCached = false;
+    let cancelled = false;
+    let liveLoaded = false;
 
     AsyncStorage.getItem(cacheKey)
       .then((raw) => {
-        if (!raw) return;
+        if (!raw || cancelled || liveLoaded) return;
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed.friends)) setFriendsList(parsed.friends);
-        if (Array.isArray(parsed.groups)) setGroupsList(parsed.groups);
-        if (Array.isArray(parsed.requests)) setRequestsList(parsed.requests);
-        hasCached = true;
-        setLoading(false);
+        if (parsed && typeof parsed === 'object') {
+          if (Array.isArray(parsed.friends)) setFriendsList(parsed.friends);
+          if (Array.isArray(parsed.groups)) setGroupsList(parsed.groups);
+          if (Array.isArray(parsed.requests)) setRequestsList(parsed.requests);
+          setLoading(false);
+        }
       })
       .catch(() => {});
-
-    if (!hasCached) setLoading(true);
 
     const latestCache = { friends: [] as any[], groups: [] as any[], requests: [] as any[] };
     const persistCache = () => {
@@ -235,6 +240,8 @@ export default function SocialHubScreen() {
       where('uids', 'array-contains', profile.uid)
     );
     const unsubGroups = onSnapshot(qGroups, (snapshot) => {
+      if (cancelled) return;
+      liveLoaded = true;
       const list = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
       latestCache.groups = list;
       setGroupsList(list);
@@ -247,6 +254,8 @@ export default function SocialHubScreen() {
       where('uids', 'array-contains', profile.uid)
     );
     const unsubFriendships = onSnapshot(qFriendships, (snapshot) => {
+      if (cancelled) return;
+      liveLoaded = true;
       latestFriendships = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
       syncFriendsList();
     });
@@ -258,6 +267,8 @@ export default function SocialHubScreen() {
       where('uids', 'array-contains', profile.uid)
     );
     const unsubDMs = onSnapshot(qDMs, (snapshot) => {
+      if (cancelled) return;
+      liveLoaded = true;
       latestDmRooms = snapshot.docs.map(d => ({ id: d.id, ...d.data() as any }));
       syncFriendsList();
     });
@@ -269,6 +280,8 @@ export default function SocialHubScreen() {
       where('status', '==', 'pending')
     );
     const unsubRequests = onSnapshot(qRequests, (snapshot) => {
+      if (cancelled) return;
+      liveLoaded = true;
       const seenSenders = new Set<string>();
       const list: any[] = [];
       for (const d of snapshot.docs) {
@@ -284,6 +297,7 @@ export default function SocialHubScreen() {
     });
 
     return () => {
+      cancelled = true;
       unsubGroups();
       unsubFriendships();
       unsubDMs();

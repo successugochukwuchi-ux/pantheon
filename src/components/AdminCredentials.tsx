@@ -26,7 +26,7 @@ export default function AdminCredentials() {
   const [editValue, setEditValue] = useState('');
   const [uniLoading, setUniLoading] = useState(false);
 
-  const universityId = profile?.At || 'futo';
+  const universityId = (profile?.At || 'futo').toLowerCase().trim();
 
   const fetchCredentials = async () => {
     try {
@@ -58,7 +58,8 @@ export default function AdminCredentials() {
       const snap = await getDoc(uniRef);
       if (snap.exists()) {
         const data = snap.data();
-        setDepartments(data.departments || []);
+        const rawDepts = Array.isArray(data.departments) ? data.departments : [];
+        setDepartments(rawDepts.map((d: any) => (typeof d === 'string' ? d : d?.name || '')).filter(Boolean));
       } else {
         // Fallback or auto-create if missing
         const defaultDeps = [

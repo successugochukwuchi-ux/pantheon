@@ -26,11 +26,37 @@ try {
 }
 
 const serverApp = getApps().find(a => a.name === 'server-app') || initializeApp(firebaseConfig, 'server-app');
-export const serverDb = getFirestore(serverApp);
+export const serverDb = getFirestore(serverApp, firebaseConfig.firestoreDatabaseId || '(default)');
 export const serverAuth = getAuth(serverApp);
 
-// Initialize server session so serverDb operations have an authenticated context
-signInAnonymously(serverAuth).catch(err => {
-  console.warn('[FirebaseServer] Anonymous auth notice:', err?.message || err);
-});
+let serverAuthPromise: Promise<void> | null = null;
 
+export function ensureServerFirestoreAuth(): Promise<void> {
+  if (serverAuth.currentUser) {
+    return Promise.resolve();
+  }
+  if (!serverAuthPromise) {
+    serverAuthPromise = signInAnonymously(serverAuth)
+      .then(() => undefined)
+      .catch((err) => {
+        console.warn('[FirebaseServer] Anonymous auth notice:', err?.message || err);
+      })
+      .finally(() => {
+        if (!serverAuth.currentUser) {
+          serverAuthPromise = null;
+        }
+      });
+  }
+  return serverAuthPromise;
+}
+
+export function getFirebaseProjectConfig(): { projectId: string; firestoreDatabaseId: string; apiKey?: string } {
+  return {
+    projectId: firebaseConfig.projectId || 'pantheon-study',
+    firestoreDatabaseId: firebaseConfig.firestoreDatabaseId || '(default)',
+    apiKey: firebaseConfig.apiKey,
+  };
+}
+
+// Initialize server session so serverDb operations have an authenticated context
+void ensureServerFirestoreAuth();

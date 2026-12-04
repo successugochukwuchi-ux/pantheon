@@ -72,10 +72,10 @@ const STUN_SERVERS: RTCIceServer[] = [
 ];
 
 export const DEFAULT_TURN_CONFIG: TurnConfig = {
-  enabled: true,
-  turnUrl: 'free.expressturn.com:3478',
-  username: '000000002110604429',
-  password: 'sxIG9WI/Ghq1G61Q/qPydjqh9fY=',
+  enabled: false,
+  turnUrl: '',
+  username: '',
+  password: '',
 };
 
 const TURN_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -99,7 +99,7 @@ async function getTurnConfig(forceRefresh = false): Promise<TurnConfig> {
       return resolved;
     }
   } catch (err) {
-    console.warn('[CompeteVoice] Could not read system/webrtc, using default ExpressTURN config:', err);
+    console.warn('[CompeteVoice] Could not read system/webrtc, falling back to STUN-only config:', err);
   }
   cachedTurnConfig = { data: DEFAULT_TURN_CONFIG, fetchedAt: Date.now() };
   return DEFAULT_TURN_CONFIG;

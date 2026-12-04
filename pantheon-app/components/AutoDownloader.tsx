@@ -235,13 +235,14 @@ export function AutoDownloader() {
           const questionsData: any[] = [];
           for (const s of sheetsData) {
             if (Array.isArray(s.questions) && s.questions.length > 0) {
-              for (const q of s.questions) {
+              s.questions.forEach((q: any, qIdx: number) => {
                 questionsData.push({
                   ...q,
+                  id: q.id || `${s.id}_q_${qIdx}`,
                   sheetId: s.id,
                   courseId: course.id,
                 });
-              }
+              });
             } else {
               try {
                 const qQuery = query(collection(db, 'questions'), where('sheetId', '==', s.id));

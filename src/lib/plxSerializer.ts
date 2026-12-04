@@ -434,14 +434,14 @@ function validateSingleKatex(
       displayMode,
       throwOnError: true,
       strict: 'ignore',
-      trust: true,
+      trust: false,
       output: 'html',
     });
   } catch (err: any) {
     const healed = autoCorrectMathExpression(expr);
     let healable = false;
     try {
-      katex.renderToString(healed, { displayMode, throwOnError: true, strict: 'ignore', trust: true, output: 'html' });
+      katex.renderToString(healed, { displayMode, throwOnError: true, strict: 'ignore', trust: false, output: 'html' });
       healable = true;
     } catch {}
     issues.push({

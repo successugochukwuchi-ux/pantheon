@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { fisherYatesShuffle } from '../../lib/utils';
 import { collection, query, getDocs, doc, getDoc, updateDoc, where, Timestamp, increment } from 'firebase/firestore';
 import { db } from '../../firebase';
 import { useAuth } from '../../contexts/AuthContext';
@@ -85,7 +86,7 @@ const parsePlxQuestions = (text: string) => {
       questionsList.push({
         question: questionText,
         correct: correctVal,
-        options: [correctVal, ...incorrectVals].sort(() => 0.5 - Math.random()),
+        options: fisherYatesShuffle([correctVal, ...incorrectVals]),
         explanation: explanationVal
       });
     }

@@ -17,6 +17,7 @@ import { Input } from './ui/input';
 import { Label } from './ui/label';
 import { Textarea } from './ui/textarea';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog';
 import { toast } from 'sonner';
 import { 
   Smartphone, 
@@ -403,19 +404,17 @@ export default function AdminMobileControl() {
             toast.success(`APK uploaded to GitHub Release ${tagName}!`);
           }
         } else {
-          console.warn(`[GitHub Upload direct upload HTTP ${xhr.status}]. Opening 1-click release uploader page...`);
-          toast.info(`Release ${tagName} created! Opening GitHub Release page to drop ${assetFileName}...`);
-          window.open(releasePageUrl, '_blank');
+          console.warn(`[GitHub Upload direct upload HTTP ${xhr.status}]. Release tag ${tagName} created.`);
+          toast.info(`Release ${tagName} created! Attach ${assetFileName} at: ${releasePageUrl}`);
         }
         setGhUploading(false);
         setGhUploadingSlot(null);
       };
 
       xhr.onerror = (evt) => {
-        console.warn('[GitHub Upload CORS/XHR restriction]. Release tag created! Opening 1-click GitHub Release editor...', evt);
+        console.warn('[GitHub Upload CORS/XHR restriction]. Release tag created.', evt);
         toast.success(`Release tag ${tagName} created on GitHub! Direct CDN download URL is ready.`);
-        toast.info(`Opening GitHub Release page in new tab to attach ${assetFileName} file...`);
-        window.open(releasePageUrl, '_blank');
+        toast.info(`Attach ${assetFileName} manually at: ${releasePageUrl}`);
         setGhUploading(false);
         setGhUploadingSlot(null);
       };
@@ -554,19 +553,29 @@ export default function AdminMobileControl() {
     }
   };
 
-  const handleDeleteVersion = async (e: React.MouseEvent, version: AppVersionRecord) => {
+  const [versionToDelete, setVersionToDelete] = useState<AppVersionRecord | null>(null);
+
+  const handleDeleteVersion = (e: React.MouseEvent, version: AppVersionRecord) => {
     e.stopPropagation();
-    if (!confirm(`Are you sure you want to delete version v${version.versionNumber}?`)) return;
+    setVersionToDelete(version);
+  };
+
+  const confirmDeleteVersion = async () => {
+    if (!versionToDelete) return;
+    const version = versionToDelete;
+    setVersionToDelete(null);
 
     try {
       await deleteDoc(doc(db, 'app_versions', version.id));
       toast.success(`Version v${version.versionNumber} deleted.`);
 
       if (version.isActive) {
-        toast.info('The deleted version was active. Setting the newest remaining version as active...');
         const remaining = versions.filter(v => v.id !== version.id);
         if (remaining.length > 0) {
-          handleSetActive(remaining[0]);
+          toast.info('The deleted version was active. Setting the newest remaining version as active...');
+          await handleSetActive(remaining[0]);
+        } else {
+          await deleteDoc(doc(db, 'system', 'mobile')).catch(() => {});
         }
       }
     } catch (err: any) {
@@ -1485,6 +1494,20 @@ export default function AdminMobileControl() {
           </div>
         </div>
       )}
+      <Dialog open={!!versionToDelete} onOpenChange={(open) => !open && setVersionToDelete(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Delete App Version</DialogTitle>
+            <DialogDescription>
+              Are you sure you want to delete version v{versionToDelete?.versionNumber}? This cannot be undone.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setVersionToDelete(null)}>Cancel</Button>
+            <Button variant="destructive" onClick={confirmDeleteVersion}>Delete Version</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

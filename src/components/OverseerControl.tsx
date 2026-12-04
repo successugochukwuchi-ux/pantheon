@@ -207,15 +207,17 @@ export default function OverseerControl() {
 
   // Takano Pay & Bank Setup States
   const [takanoBankName, setTakanoBankName] = useState('PalmPay');
-  const [takanoAccountNumber, setTakanoAccountNumber] = useState('8123456789');
+  const [takanoAccountNumber, setTakanoAccountNumber] = useState('');
   const [takanoAccountName, setTakanoAccountName] = useState('Takano Activation Pins Ltd');
   const [takanoImapHost, setTakanoImapHost] = useState('imap.gmail.com');
   const [takanoImapPort, setTakanoImapPort] = useState(993);
-  const [takanoImapUser, setTakanoImapUser] = useState('successugochukwuchi@gmail.com');
-  const [takanoImapPassword, setTakanoImapPassword] = useState('vgvvugojqnqpcfme');
-  const [takanoTargetSender, setTakanoTargetSender] = useState('successcugo@gmail.com');
+  const [takanoImapUser, setTakanoImapUser] = useState('');
+  const [takanoImapPassword, setTakanoImapPassword] = useState('');
+  const [takanoHasImapPassword, setTakanoHasImapPassword] = useState(false);
+  const [takanoTargetSender, setTakanoTargetSender] = useState('');
   const [takanoLlmBaseUrl, setTakanoLlmBaseUrl] = useState('https://api.xkiro.com/v1');
-  const [takanoLlmApiKey, setTakanoLlmApiKey] = useState('sk-xt-8efce7fdc46238b3456fafcf36713ce45ff83a0a52df9581');
+  const [takanoLlmApiKey, setTakanoLlmApiKey] = useState('');
+  const [takanoHasLlmApiKey, setTakanoHasLlmApiKey] = useState(false);
   const [takanoLlmModel, setTakanoLlmModel] = useState('qwen/qwen3.8-omni-flash:free');
   const [takanoScannerEnabled, setTakanoScannerEnabled] = useState(true);
   const [takanoScannerStatus, setTakanoScannerStatus] = useState<'STANDBY' | 'ACTIVE_SCANNING' | 'DISABLED'>('STANDBY');
@@ -236,9 +238,10 @@ export default function OverseerControl() {
 
   // WebRTC TURN Relay (ExpressTURN) Credentials — stored in Firestore system/webrtc
   const [turnEnabled, setTurnEnabled] = useState(true);
-  const [turnUrl, setTurnUrl] = useState('free.expressturn.com:3478');
-  const [turnUsername, setTurnUsername] = useState('000000002110604429');
-  const [turnPassword, setTurnPassword] = useState('sxIG9WI/Ghq1G61Q/qPydjqh9fY=');
+  const [turnUrl, setTurnUrl] = useState('');
+  const [turnUsername, setTurnUsername] = useState('');
+  const [turnPassword, setTurnPassword] = useState('');
+  const [turnHasSavedPassword, setTurnHasSavedPassword] = useState(false);
   const [turnShowPassword, setTurnShowPassword] = useState(false);
   const [turnSaving, setTurnSaving] = useState(false);
 
@@ -308,24 +311,31 @@ export default function OverseerControl() {
 
   const handleSaveTurnConfig = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (turnEnabled && (!turnUrl.trim() || !turnUsername.trim() || !turnPassword.trim())) {
+    if (turnEnabled && (!turnUrl.trim() || !turnUsername.trim() || (!turnPassword.trim() && !turnHasSavedPassword))) {
       toast.error('Please enter TURN server address, username, and password (or disable TURN relay).');
       return;
     }
     setTurnSaving(true);
     try {
+      const updateData: Record<string, any> = {
+        enabled: turnEnabled,
+        turnUrl: turnUrl.trim(),
+        username: turnUsername.trim(),
+        updatedAt: Date.now(),
+        updatedBy: user?.email || user?.uid || 'overseer',
+      };
+      if (turnPassword.trim()) {
+        updateData.password = turnPassword.trim();
+      }
       await setDoc(
         doc(db, 'system', 'webrtc'),
-        {
-          enabled: turnEnabled,
-          turnUrl: turnUrl.trim(),
-          username: turnUsername.trim(),
-          password: turnPassword.trim(),
-          updatedAt: Date.now(),
-          updatedBy: user?.email || user?.uid || 'overseer',
-        },
+        updateData,
         { merge: true }
       );
+      if (turnPassword.trim()) {
+        setTurnHasSavedPassword(true);
+        setTurnPassword('');
+      }
       toast.success('TURN relay credentials saved to Firestore (system/webrtc).');
     } catch (err: any) {
       console.error('Error saving TURN config:', err);
@@ -338,9 +348,10 @@ export default function OverseerControl() {
   const handleResetTurnDefaults = () => {
     setTurnEnabled(true);
     setTurnUrl('free.expressturn.com:3478');
-    setTurnUsername('000000002110604429');
-    setTurnPassword('sxIG9WI/Ghq1G61Q/qPydjqh9fY=');
-    toast.info('ExpressTURN default credentials loaded. Click "Save TURN Credentials" to persist.');
+    setTurnUsername('');
+    setTurnPassword('');
+    setTurnHasSavedPassword(false);
+    toast.info('Default ExpressTURN relay host loaded. Enter your TURN username and password, then click "Save TURN Credentials".');
   };
 
   const handleTestEmailParser = async (e: React.FormEvent) => {
@@ -391,27 +402,46 @@ export default function OverseerControl() {
 
   const handleSaveTakanoConfig = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanedImapPass = takanoImapPassword.replace(/\s+/g, '');
+    const cleanedLlmKey = takanoLlmApiKey.trim();
+    if (!cleanedImapPass && !takanoHasImapPassword) {
+      toast.error('Please enter an IMAP App Password.');
+      return;
+    }
+    if (!cleanedLlmKey && !takanoHasLlmApiKey) {
+      toast.error('Please enter an LLM API Key.');
+      return;
+    }
+
     setTakanoSaving(true);
     try {
-      const payload = {
+      const payload: Record<string, any> = {
         bankName: takanoBankName.trim(),
         accountNumber: takanoAccountNumber.trim(),
         accountName: takanoAccountName.trim(),
         imapHost: takanoImapHost.trim(),
         imapPort: Number(takanoImapPort) || 993,
         imapUser: takanoImapUser.trim(),
-        imapPassword: takanoImapPassword.replace(/\s+/g, ''),
         targetSender: takanoTargetSender.trim(),
         llmBaseUrl: takanoLlmBaseUrl.trim(),
-        llmApiKey: takanoLlmApiKey.trim(),
         llmModel: takanoLlmModel.trim(),
         scannerEnabled: takanoScannerEnabled,
         renderBackendUrl: takanoRenderBackendUrl.trim()
       };
+      if (cleanedImapPass) payload.imapPassword = cleanedImapPass;
+      if (cleanedLlmKey) payload.llmApiKey = cleanedLlmKey;
 
       await setDoc(doc(db, 'system', 'takano_pay'), payload, { merge: true });
       await TakanoPayService.saveConfig(payload).catch(() => {});
 
+      if (cleanedImapPass) {
+        setTakanoHasImapPassword(true);
+        setTakanoImapPassword('');
+      }
+      if (cleanedLlmKey) {
+        setTakanoHasLlmApiKey(true);
+        setTakanoLlmApiKey('');
+      }
       toast.success("Bank details & Takano credentials saved successfully in Firestore!");
     } catch (err: any) {
       console.error("Error saving Takano config:", err);
@@ -499,10 +529,10 @@ export default function OverseerControl() {
           if (tData.imapHost) setTakanoImapHost(tData.imapHost);
           if (tData.imapPort) setTakanoImapPort(tData.imapPort);
           if (tData.imapUser) setTakanoImapUser(tData.imapUser);
-          if (tData.imapPassword) setTakanoImapPassword(tData.imapPassword);
+          if (tData.imapPassword) setTakanoHasImapPassword(true);
           if (tData.targetSender) setTakanoTargetSender(tData.targetSender);
           if (tData.llmBaseUrl) setTakanoLlmBaseUrl(tData.llmBaseUrl);
-          if (tData.llmApiKey) setTakanoLlmApiKey(tData.llmApiKey);
+          if (tData.llmApiKey) setTakanoHasLlmApiKey(true);
           if (tData.llmModel) setTakanoLlmModel(tData.llmModel);
           if (tData.renderBackendUrl) setTakanoRenderBackendUrl(tData.renderBackendUrl);
           if (typeof tData.scannerEnabled === 'boolean') setTakanoScannerEnabled(tData.scannerEnabled);
@@ -519,7 +549,7 @@ export default function OverseerControl() {
           if (typeof wData.enabled === 'boolean') setTurnEnabled(wData.enabled);
           if (wData.turnUrl) setTurnUrl(wData.turnUrl);
           if (wData.username) setTurnUsername(wData.username);
-          if (wData.password) setTurnPassword(wData.password);
+          if (wData.password) setTurnHasSavedPassword(true);
         }
       } catch (wErr) {
         console.warn("Could not fetch system/webrtc:", wErr);
@@ -3084,7 +3114,7 @@ export default function OverseerControl() {
                 <Label htmlFor="turnUsername" className="font-semibold">TURN Username</Label>
                 <Input
                   id="turnUsername"
-                  placeholder="000000002110604429"
+                  placeholder="Enter TURN username"
                   value={turnUsername}
                   onChange={(e) => setTurnUsername(e.target.value)}
                   className="font-mono text-xs"
@@ -3100,7 +3130,7 @@ export default function OverseerControl() {
                   <Input
                     id="turnPassword"
                     type={turnShowPassword ? 'text' : 'password'}
-                    placeholder="Enter TURN credential"
+                    placeholder={turnHasSavedPassword ? 'Saved (leave blank to keep existing)' : 'Enter TURN credential'}
                     value={turnPassword}
                     onChange={(e) => setTurnPassword(e.target.value)}
                     className="font-mono text-xs pr-9"
@@ -3560,9 +3590,9 @@ export default function OverseerControl() {
                     type="password"
                     value={takanoImapPassword}
                     onChange={(e) => setTakanoImapPassword(e.target.value)}
-                    placeholder="16-character Google App Password"
+                    placeholder={takanoHasImapPassword ? "Saved (leave blank to keep existing)" : "16-character Google App Password"}
                     className="font-mono text-xs"
-                    required
+                    required={!takanoHasImapPassword}
                   />
                   <p className="text-[10px] text-muted-foreground">Spaces are stripped automatically</p>
                 </div>
@@ -3605,8 +3635,9 @@ export default function OverseerControl() {
                     type="password"
                     value={takanoLlmApiKey}
                     onChange={(e) => setTakanoLlmApiKey(e.target.value)}
+                    placeholder={takanoHasLlmApiKey ? "Saved (leave blank to keep existing)" : "Enter API Key"}
                     className="font-mono text-xs"
-                    required
+                    required={!takanoHasLlmApiKey}
                   />
                 </div>
 

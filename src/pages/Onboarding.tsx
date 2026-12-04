@@ -93,11 +93,13 @@ export default function Onboarding() {
       }
     };
     fetchUniversities();
-  }, [selectedUniversityId]);
+  }, []);
 
   const selectedUni = universities.find(u => u.id === selectedUniversityId);
-  const availableDepartments = selectedUni 
+  const availableDepartments: string[] = selectedUni 
     ? (Array.isArray(selectedUni.departments) ? selectedUni.departments : DEPARTMENTS)
+        .map((dept: any) => (typeof dept === 'string' ? dept : dept?.name || ''))
+        .filter(Boolean)
     : [];
 
   // Filter lists based on search queries
@@ -107,7 +109,7 @@ export default function Onboarding() {
   );
 
   const filteredDepts = availableDepartments.filter((dept: string) => 
-    dept?.toLowerCase().includes(deptSearch.toLowerCase())
+    dept.toLowerCase().includes(deptSearch.toLowerCase())
   );
 
   const validateStep1 = () => {

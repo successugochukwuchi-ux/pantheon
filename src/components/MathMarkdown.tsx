@@ -3,9 +3,104 @@ import ReactMarkdown from 'react-markdown';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import rehypeRaw from 'rehype-raw';
+import rehypeSanitize, { defaultSchema, type Options as SanitizeSchema } from 'rehype-sanitize';
 import remarkGfm from 'remark-gfm';
 import 'katex/dist/katex.min.css';
 import { prepareMarkdownMath } from './SafeMathRenderer';
+
+export const plxSanitizeSchema: SanitizeSchema = {
+  ...defaultSchema,
+  tagNames: [
+    ...(defaultSchema.tagNames || []),
+    'plx',
+    'text',
+    'list',
+    'ordered',
+    'diagram',
+    'table_data',
+    'ques',
+    'question',
+    'inc',
+    'exp',
+    'cor',
+    'video',
+    'b',
+    'i',
+    'u',
+    'math',
+    'semantics',
+    'mrow',
+    'mfrac',
+    'msup',
+    'msub',
+    'msubsup',
+    'msqrt',
+    'mroot',
+    'mtable',
+    'mtr',
+    'mtd',
+    'mi',
+    'mo',
+    'mn',
+    'mtext',
+    'mspace',
+    'mover',
+    'munder',
+    'munderover',
+    'mstyle',
+    'mpadded',
+    'mphantom',
+    'menclose',
+    'mfenced',
+    'annotation',
+    'annotation-xml',
+    'svg',
+    'path',
+    'line',
+    'rect',
+    'g',
+  ],
+  attributes: {
+    ...defaultSchema.attributes,
+    '*': [
+      ...((defaultSchema.attributes && defaultSchema.attributes['*']) || []),
+      'className',
+      'class',
+      'style',
+      'ariaHidden',
+      'aria-hidden',
+    ],
+    span: [
+      ...((defaultSchema.attributes && defaultSchema.attributes.span) || []),
+      'className',
+      'style',
+      'ariaHidden',
+    ],
+    div: [
+      ...((defaultSchema.attributes && defaultSchema.attributes.div) || []),
+      'className',
+      'style',
+    ],
+    svg: ['xmlns', 'width', 'height', 'viewBox', 'preserveAspectRatio', 'focusable', 'role'],
+    path: ['d', 'fill', 'stroke', 'strokeWidth', 'stroke-width'],
+    line: ['x1', 'y1', 'x2', 'y2', 'stroke', 'strokeWidth', 'stroke-width'],
+    rect: ['x', 'y', 'width', 'height', 'fill', 'stroke'],
+    math: ['xmlns', 'display'],
+    annotation: ['encoding'],
+    'annotation-xml': ['encoding'],
+    mfrac: ['linethickness'],
+    mspace: ['width'],
+    mstyle: ['scriptlevel', 'displaystyle'],
+    mpadded: ['width', 'height', 'depth', 'lspace', 'voffset'],
+    menclose: ['notation'],
+  },
+};
+
+export const SAFE_REHYPE_PLUGINS: any[] = [
+  rehypeRaw,
+  [rehypeSanitize, plxSanitizeSchema],
+  [rehypeKatex, { output: 'html', throwOnError: false, strict: false, errorColor: 'inherit' }],
+];
 
 interface MathMarkdownProps {
   content: string;
@@ -93,7 +188,7 @@ export const MathMarkdown: React.FC<MathMarkdownProps> = ({ content, className =
     <div className={`prose dark:prose-invert max-w-none text-current inline-block ${className}`}>
       <ReactMarkdown
         remarkPlugins={[remarkMath, remarkGfm]}
-        rehypePlugins={[rehypeRaw, [rehypeKatex, { output: 'html', throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+        rehypePlugins={SAFE_REHYPE_PLUGINS}
         components={customPlxComponents}
       >
         {prepared}
@@ -101,3 +196,4 @@ export const MathMarkdown: React.FC<MathMarkdownProps> = ({ content, className =
     </div>
   );
 };
+

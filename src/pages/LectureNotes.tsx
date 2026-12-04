@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { collection, getDocs, query, where } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
@@ -10,8 +11,6 @@ import { Search, BookOpen, ChevronRight, ArrowLeft, AlertCircle, Maximize2, Help
 import { Course, Note } from '../types';
 import ReactMarkdown from 'react-markdown';
 import remarkMath from 'remark-math';
-import rehypeKatex from 'rehype-katex';
-import rehypeRaw from 'rehype-raw';
 import remarkGfm from 'remark-gfm';
 import 'katex/dist/katex.min.css';
 import { Alert, AlertDescription, AlertTitle } from '../components/ui/alert';
@@ -28,9 +27,11 @@ import { searchNote } from '../lib/noteSearch';
 
 import { getFilteredCoursesForStudent } from '../lib/courseFilter';
 import { parsePlxStringToBlocks } from '../lib/plxParser';
-import { customPlxComponents } from '../components/MathMarkdown';
+import { customPlxComponents, SAFE_REHYPE_PLUGINS } from '../components/MathMarkdown';
+import { deterministicShuffle } from '../lib/utils';
 
 export default function LectureNotes() {
+  const navigate = useNavigate();
   const { systemConfig, profile } = useAuth();
   const [courses, setCourses] = useState<Course[]>([]);
   const [notes, setNotes] = useState<Note[]>([]);
@@ -78,7 +79,7 @@ export default function LectureNotes() {
       // Arranged in alphabetical order
       const sorted = allNotes.sort((a, b) => (a.title || '').localeCompare(b.title || '', undefined, { sensitivity: 'base' }));
       
-      const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4';
+      const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4' && profile?.level !== '5';
       if (isUnactivatedStudent) {
         setNotes(sorted.slice(0, 1));
       } else {
@@ -139,7 +140,7 @@ export default function LectureNotes() {
                   <h1 className="text-3xl font-bold mb-4">
                     <ReactMarkdown
                       remarkPlugins={[remarkMath, remarkGfm]}
-                      rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                      rehypePlugins={SAFE_REHYPE_PLUGINS}
                       components={customPlxComponents}
                     >
                       {prepareMarkdownMath(block.content)}
@@ -150,7 +151,7 @@ export default function LectureNotes() {
                   <h2 className="text-2xl font-bold mb-3">
                     <ReactMarkdown
                       remarkPlugins={[remarkMath, remarkGfm]}
-                      rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                      rehypePlugins={SAFE_REHYPE_PLUGINS}
                       components={customPlxComponents}
                     >
                       {prepareMarkdownMath(block.content)}
@@ -161,7 +162,7 @@ export default function LectureNotes() {
                   <div className="prose dark:prose-invert max-w-none">
                     <ReactMarkdown
                       remarkPlugins={[remarkMath, remarkGfm]}
-                      rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                      rehypePlugins={SAFE_REHYPE_PLUGINS}
                       components={customPlxComponents}
                     >
                       {prepareMarkdownMath(block.content)}
@@ -188,7 +189,7 @@ export default function LectureNotes() {
                                   <th key={colIndex} className="p-3.5 font-bold text-primary border-r border-border/60 last:border-r-0">
                                     <ReactMarkdown
                                       remarkPlugins={[remarkMath, remarkGfm]}
-                                      rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                                      rehypePlugins={SAFE_REHYPE_PLUGINS}
                                       components={customPlxComponents}
                                     >
                                       {prepareMarkdownMath(cell)}
@@ -214,7 +215,7 @@ export default function LectureNotes() {
                                   <td key={colIndex} className="p-3.5 text-foreground/90 border-r border-border/40 last:border-r-0 min-w-[120px]">
                                     <ReactMarkdown
                                       remarkPlugins={[remarkMath, remarkGfm]}
-                                      rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                                      rehypePlugins={SAFE_REHYPE_PLUGINS}
                                       components={customPlxComponents}
                                     >
                                       {prepareMarkdownMath(cell)}
@@ -263,7 +264,7 @@ export default function LectureNotes() {
                   <div className="prose dark:prose-invert max-w-none my-6">
                     <ReactMarkdown
                       remarkPlugins={[remarkMath, remarkGfm]}
-                      rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                      rehypePlugins={SAFE_REHYPE_PLUGINS}
                       components={customPlxComponents}
                     >
                       {prepareMarkdownMath(block.content)}
@@ -282,7 +283,7 @@ export default function LectureNotes() {
                           <CardTitle className="text-lg mt-2">
                             <ReactMarkdown
                               remarkPlugins={[remarkMath, remarkGfm]}
-                              rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                              rehypePlugins={SAFE_REHYPE_PLUGINS}
                               components={customPlxComponents}
                             >
                               {prepareMarkdownMath(data.question)}
@@ -291,16 +292,20 @@ export default function LectureNotes() {
                         </CardHeader>
                         <CardContent className="pt-6">
                           <div className="grid gap-3">
-                            {[
-                              { text: data.correct || '', isCorrect: true },
-                              ...(data.incorrect || []).map((a: string) => ({ text: a, isCorrect: false }))
-                            ].sort(() => Math.random() - 0.5).map((opt, i) => (
+                            {deterministicShuffle(
+                              [
+                                { text: data.correct || '', isCorrect: true },
+                                ...(data.incorrect || []).map((a: string) => ({ text: a, isCorrect: false }))
+                              ],
+                              (o) => o.text,
+                              block.id || data.question || ''
+                            ).map((opt, i) => (
                               <div key={i} className="group relative">
                                 <div className="w-full flex items-center justify-between p-4 rounded-xl border border-border bg-background hover:bg-muted transition-all cursor-help">
                                   <span className="flex-1 text-sm">
                                     <ReactMarkdown
                                       remarkPlugins={[remarkMath, remarkGfm]}
-                                      rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                                      rehypePlugins={SAFE_REHYPE_PLUGINS}
                                       components={customPlxComponents}
                                     >
                                       {prepareMarkdownMath(opt.text)}
@@ -325,7 +330,7 @@ export default function LectureNotes() {
                               <div className="text-sm text-muted-foreground italic">
                                 <ReactMarkdown
                                   remarkPlugins={[remarkMath, remarkGfm]}
-                                  rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                                  rehypePlugins={SAFE_REHYPE_PLUGINS}
                                   components={customPlxComponents}
                                 >
                                   {prepareMarkdownMath(data.explanation)}
@@ -372,7 +377,7 @@ export default function LectureNotes() {
   }
 
   if (selectedCourse) {
-    const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4';
+    const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4' && profile?.level !== '5';
     
     const searchFilteredNotes = notes
       .map(note => ({
@@ -428,7 +433,7 @@ export default function LectureNotes() {
               <p className="font-bold">Free Preview Mode</p>
               <p className="text-muted-foreground text-xs mt-0.5">You are only seeing the oldest topic. Activate your account to unlock all lectures and study materials.</p>
             </div>
-            <Button size="sm" variant="outline" className="border-amber-500/30 text-amber-600 hover:bg-amber-500/20 shrink-0" onClick={() => window.location.href = '/activate'}>
+            <Button size="sm" variant="outline" className="border-amber-500/30 text-amber-600 hover:bg-amber-500/20 shrink-0" onClick={() => navigate('/activate')}>
               Unlock All
             </Button>
           </div>

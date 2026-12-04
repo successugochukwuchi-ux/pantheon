@@ -91,26 +91,26 @@ export default function ChatListScreen() {
     if (!profile) return;
 
     const cacheKey = `colearn_chat_list_${profile.uid}`;
-    let hasCached = false;
+    let cancelled = false;
+    let liveLoaded = false;
 
     AsyncStorage.getItem(cacheKey)
       .then((raw) => {
-        if (!raw) return;
+        if (!raw || cancelled || liveLoaded) return;
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
           setChatRooms(parsed);
-          hasCached = true;
           setLoading(false);
         }
       })
       .catch(() => {});
 
-    if (!hasCached) setLoading(true);
-
     const chatsRef = collection(db, 'chats');
     const q = query(chatsRef, where('uids', 'array-contains', profile.uid));
 
     const unsubscribe = onSnapshot(q, async (snapshot) => {
+      if (cancelled) return;
+      liveLoaded = true;
       const rawRoomList = snapshot.docs.map(d => ({ id: d.id, ...d.data() as any }));
       const roomList = deduplicateDmChats(rawRoomList, profile.uid);
 
@@ -138,6 +138,8 @@ export default function ChatListScreen() {
         }
       }));
 
+      if (cancelled) return;
+
       // Filter nulls and sort by lastUpdatedAt declining
       const filteredHydrated = hydratedRooms
         .filter(Boolean)
@@ -150,9 +152,15 @@ export default function ChatListScreen() {
       setChatRooms(filteredHydrated);
       setLoading(false);
       AsyncStorage.setItem(cacheKey, JSON.stringify(filteredHydrated)).catch(() => {});
+    }, (err) => {
+      console.error('Chat list snapshot error:', err);
+      if (!cancelled) setLoading(false);
     });
 
-    return () => unsubscribe();
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
   }, [profile]);
 
   const filteredChats = useMemo(() => {

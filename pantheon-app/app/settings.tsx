@@ -156,7 +156,10 @@ export default function SettingsScreen() {
       Alert.alert('Offline', 'Please connect to the internet to check for academic updates.');
       return;
     }
-    if (!profile?.isActivated) {
+    const isPrivileged =
+      ['3', '4', '5'].includes(String(profile?.level || '')) ||
+      String(profile?.permissionLevel || '') === '5';
+    if (!profile?.isActivated && !isPrivileged) {
       Alert.alert('Activation Required', 'Your account must be activated to download and update academic materials.');
       return;
     }

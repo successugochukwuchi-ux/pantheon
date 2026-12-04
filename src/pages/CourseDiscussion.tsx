@@ -13,10 +13,10 @@ import { DiscussionMessage, Course, Note } from '../types';
 import { toast } from 'sonner';
 import ReactMarkdown from 'react-markdown';
 import remarkMath from 'remark-math';
-import rehypeKatex from 'rehype-katex';
 import remarkGfm from 'remark-gfm';
 import 'katex/dist/katex.min.css';
 import { prepareMarkdownMath } from '../components/SafeMathRenderer';
+import { customPlxComponents, SAFE_REHYPE_PLUGINS } from '../components/MathMarkdown';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from '../components/ui/dialog';
 
 export default function CourseDiscussion() {
@@ -155,7 +155,7 @@ export default function CourseDiscussion() {
 
   if (!course) return null;
 
-  const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4';
+  const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4' && profile?.level !== '5';
   if (isUnactivatedStudent) {
     return (
       <div className="flex flex-col items-center justify-center min-h-[400px] text-center p-6 space-y-4 max-w-2xl mx-auto py-20">
@@ -168,7 +168,7 @@ export default function CourseDiscussion() {
           Gain full peer dialogue and active community support by activating your account today!
         </p>
         <div className="pt-2">
-          <Button size="lg" onClick={() => window.location.href = '/activate'}>
+          <Button size="lg" onClick={() => navigate('/activate')}>
             Go to Activation Page
           </Button>
         </div>
@@ -207,7 +207,7 @@ export default function CourseDiscussion() {
             {messages.length > 0 ? (
               messages.map((msg) => {
                 const isMe = msg.userId === user?.uid;
-                const isAdmin = msg.userLevel === '3' || msg.userLevel === '4';
+                const isAdmin = msg.userLevel === '3' || msg.userLevel === '4' || msg.userLevel === '5';
                 const refNote = userNotes.find(n => n.id === msg.referencedNoteId);
                 
                 return (
@@ -228,7 +228,7 @@ export default function CourseDiscussion() {
                         : "bg-muted rounded-tl-none"
                     )}>
                     <div className="prose dark:prose-invert max-w-none">
-                      <ReactMarkdown remarkPlugins={[remarkMath, remarkGfm]} rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: false }]]}>
+                      <ReactMarkdown remarkPlugins={[remarkMath, remarkGfm]} rehypePlugins={SAFE_REHYPE_PLUGINS} components={customPlxComponents}>
                         {prepareMarkdownMath(msg.text)}
                       </ReactMarkdown>
                     </div>

@@ -15,7 +15,7 @@ import { useRouter, useLocalSearchParams } from 'expo-router';
 import { BottomNav } from '../components/BottomNav';
 import { KeyboardSafeContainer, useKeyboardHeight } from '../components/KeyboardSafeWrapper';
 import { F } from '../components/Theme';
-import { collection, query, limit, getDocs, addDoc, where } from 'firebase/firestore';
+import { collection, query, limit, getDocs, addDoc, where, doc, getDoc, updateDoc, arrayUnion } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
@@ -116,7 +116,7 @@ const FriendItem = React.memo(function FriendItem({
 
 export default function AddMembersScreen() {
   const router = useRouter();
-  const { groupName } = useLocalSearchParams();
+  const { groupName, existingChatId } = useLocalSearchParams<{ groupName?: string; existingChatId?: string }>();
   const { profile } = useAuth();
   const { colors: C } = useTheme();
   const s = useMemo(() => createStyles(C), [C]);
@@ -136,6 +136,16 @@ export default function AddMembersScreen() {
       if (!profile) return;
       setLoading(true);
       try {
+        let existingUids = new Set<string>([profile.uid]);
+        if (existingChatId) {
+          const chatSnap = await getDoc(doc(db, 'chats', String(existingChatId)));
+          if (chatSnap.exists()) {
+            const uids = chatSnap.data().uids || [];
+            if (Array.isArray(uids)) {
+              uids.forEach((uid: string) => existingUids.add(uid));
+            }
+          }
+        }
         const userUniversity = profile.At || 'futo';
         const qUsers = query(
           collection(db, 'users'),
@@ -145,7 +155,7 @@ export default function AddMembersScreen() {
         const snapshot = await getDocs(qUsers);
         const list = snapshot.docs
           .map(doc => ({ id: doc.id, ...doc.data() as Omit<Student, 'id'> }))
-          .filter(u => u.id !== profile?.uid); // exclude self
+          .filter(u => !existingUids.has(u.id));
         setStudents(list);
       } catch (err) {
         console.error("Error loading directory for groups:", err);
@@ -154,7 +164,7 @@ export default function AddMembersScreen() {
       }
     }
     loadDirectory();
-  }, [profile]);
+  }, [profile, existingChatId]);
 
   // Handle fuzzy search
   const displayedStudents = useMemo(() => {
@@ -181,7 +191,7 @@ export default function AddMembersScreen() {
   }, []);
 
   const handleCreateGroup = async () => {
-    if (!profile || !groupName) return;
+    if (!profile || (!groupName && !existingChatId)) return;
     if (selected.length === 0) {
       Alert.alert('Selection Error', 'Please select at least one study mate.');
       return;
@@ -189,25 +199,35 @@ export default function AddMembersScreen() {
 
     setSubmitting(true);
     try {
-      const gNameStr = String(groupName);
+      if (existingChatId) {
+        await updateDoc(doc(db, 'chats', String(existingChatId)), {
+          uids: arrayUnion(...selected.map(f => f.id)),
+          lastUpdatedAt: new Date().toISOString(),
+        });
+        Alert.alert('Members Added', `${selected.length} peer(s) added to "${groupName || 'Study Group'}".`, [
+          { text: 'Back to Chat', onPress: () => router.back() }
+        ]);
+      } else {
+        const gNameStr = String(groupName || 'Study Group').trim() || 'Study Group';
 
-      // Write to global Firestore chats collection
-      await addDoc(collection(db, 'chats'), {
-        type: 'group',
-        name: gNameStr,
-        uids: [profile.uid, ...selected.map(f => f.id)],
-        lastMessage: `Group "${gNameStr}" created by ${profile.username || 'Student'}`,
-        lastSenderId: profile.uid,
-        lastUpdatedAt: new Date().toISOString(),
-        At: profile.At || 'futo'
-      });
+        // Write to global Firestore chats collection
+        await addDoc(collection(db, 'chats'), {
+          type: 'group',
+          name: gNameStr,
+          uids: [profile.uid, ...selected.map(f => f.id)],
+          lastMessage: `Group "${gNameStr}" created by ${profile.username || 'Student'}`,
+          lastSenderId: profile.uid,
+          lastUpdatedAt: new Date().toISOString(),
+          At: profile.At || 'futo'
+        });
 
-      Alert.alert('Study Group Formed', `"${gNameStr}" has been created successfully. Let study commence!`, [
-        { text: 'Enter Group Chat', onPress: () => router.push('/social') }
-      ]);
+        Alert.alert('Study Group Formed', `"${gNameStr}" has been created successfully. Let study commence!`, [
+          { text: 'Enter Group Chat', onPress: () => router.push('/social') }
+        ]);
+      }
     } catch (e) {
       console.error("Failed to commit study group:", e);
-      Alert.alert('Creation Failed', 'Could not form the group. Try checking your network.');
+      Alert.alert('Action Failed', 'Could not update the study group. Try checking your network.');
     } finally {
       setSubmitting(false);
     }
@@ -216,7 +236,9 @@ export default function AddMembersScreen() {
   const renderHeader = useMemo(() => (
     <View>
       <Text style={[s.pageTitle, { color: C.ink }]}>Add Members</Text>
-      <Text style={[s.pageSub, { color: C.inkMid }]}>Create your COLEARN studying squad for: "{groupName}"</Text>
+      <Text style={[s.pageSub, { color: C.inkMid }]}>
+        {existingChatId ? `Invite peers to "${groupName || 'Study Group'}"` : `Create your COLEARN studying squad for: "${groupName || 'Study Group'}"`}
+      </Text>
 
       <View style={[s.searchContainer, { backgroundColor: C.surface, borderColor: C.border }]}>
         <SearchIcon />
@@ -313,7 +335,7 @@ export default function AddMembersScreen() {
               <ActivityIndicator size="small" color={C.bg} />
             ) : (
               <>
-                <Text style={[s.createBtnText, { color: C.bg }]}>Create Group</Text>
+                <Text style={[s.createBtnText, { color: C.bg }]}>{existingChatId ? 'Add Selected' : 'Create Group'}</Text>
                 <ArrowRightIcon />
               </>
             )}

@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '../components/ui/card';
-import { Button } from '../components/ui/button';
+import { Button, buttonVariants } from '../components/ui/button';
+import { cn } from '../lib/utils';
 import { MessageCircle, ShieldAlert } from 'lucide-react';
 import { getContactWhatsAppNumber } from '../services/credentialService';
 
@@ -15,10 +16,7 @@ export default function Banned() {
     });
   }, [profile?.At]);
 
-  const openAppeal = () => {
-    const message = encodeURIComponent(`Hello, my account (UID: ${profile?.uid}) has been banned. I want to appeal. Reason given: ${profile?.banReason}`);
-    window.open(`https://wa.me/${whatsappNumber}?text=${message}`, '_blank');
-  };
+  const appealUrl = `https://wa.me/${whatsappNumber}?text=${encodeURIComponent(`Hello, my account (UID: ${profile?.uid}) has been banned. I want to appeal. Reason given: ${profile?.banReason}`)}`;
 
   return (
     <div className="flex items-center justify-center min-h-[calc(100vh-16rem)]">
@@ -42,13 +40,15 @@ export default function Banned() {
           </p>
         </CardContent>
         <CardFooter>
-          <Button 
-            className="w-full bg-green-500 hover:bg-green-600 text-white"
-            onClick={openAppeal}
+          <a
+            href={appealUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={cn(buttonVariants(), "w-full bg-green-500 hover:bg-green-600 text-white")}
           >
             <MessageCircle className="mr-2 h-4 w-4" />
             Appeal via WhatsApp
-          </Button>
+          </a>
         </CardFooter>
       </Card>
       <footer className="mt-8 text-center text-xs text-muted-foreground">

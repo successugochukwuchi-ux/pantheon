@@ -21,6 +21,7 @@ import { db } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { getFilteredCoursesForStudent } from '../lib/courseFilter';
 import { getDownloadedCoursesLocal } from '../lib/db';
+import { sortCoursesAlphabetically } from '../lib/noteCache';
 
 interface Course {
   id: string;
@@ -103,11 +104,16 @@ const VideoCard = React.memo(function VideoCard({
 
 export default function VideoLibraryScreen() {
   const router = useRouter();
-  const { profile, systemConfig } = useAuth();
+  const { profile, systemConfig, isOffline } = useAuth();
   const { colors: C } = useTheme();
   const s = useMemo(() => createStyles(C), [C]);
 
-  const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4';
+  const isUnactivatedStudent =
+    (!profile || !profile.isActivated) &&
+    profile?.level !== '3' &&
+    profile?.level !== '4' &&
+    profile?.level !== '5' &&
+    profile?.permissionLevel !== '5';
 
   const [courses, setCourses] = useState<Course[]>([]);
   const [selectedCourse, setSelectedCourse] = useState<Course | null>(null);
@@ -118,13 +124,15 @@ export default function VideoLibraryScreen() {
   // 1. Fetch courses sorted by course code matching current active semester
   useEffect(() => {
     if (isUnactivatedStudent || !profile) return;
+    let active = true;
     setLoading(true);
 
     const applyCourseList = (filtered: Course[]) => {
-      filtered.sort((a, b) => (a.code || '').localeCompare(b.code || ''));
-      setCourses(filtered);
-      if (filtered.length > 0) {
-        setSelectedCourse(prev => (prev && filtered.some(c => c.id === prev.id)) ? prev : filtered[0]);
+      if (!active) return;
+      const sorted = sortCoursesAlphabetically(filtered);
+      setCourses(sorted);
+      if (sorted.length > 0) {
+        setSelectedCourse(prev => (prev && sorted.some(c => c.id === prev.id)) ? prev : sorted[0]);
       } else {
         setSelectedCourse(null);
       }
@@ -133,34 +141,40 @@ export default function VideoLibraryScreen() {
 
     const activeSemester = (!systemConfig?.currentSemester || systemConfig.currentSemester === 'none') ? '1st' : systemConfig.currentSemester;
 
-    // Primary: Check local SQLite courses first (0 Firestore reads)
-    try {
-      const localCourses = getDownloadedCoursesLocal();
-      if (localCourses && localCourses.length > 0) {
-        getFilteredCoursesForStudent(localCourses, profile, true, activeSemester).then(filtered => {
+    (async () => {
+      try {
+        const localCourses = getDownloadedCoursesLocal();
+        if (localCourses && localCourses.length > 0) {
+          const filtered = await getFilteredCoursesForStudent(localCourses, profile, true, activeSemester);
           if (filtered && filtered.length > 0) {
             applyCourseList(filtered as Course[]);
-          } else {
-            setLoading(false);
+            return;
           }
-        });
-        return; // Completely bypass Firestore
-      }
-    } catch (e) {}
+        }
+      } catch {}
 
-    const q = query(
-      collection(db, 'courses'),
-      where('semester', '==', activeSemester)
-    );
-    getDocs(q).then(async (snapshot) => {
-      const allCourses = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Course));
-      const filtered = await getFilteredCoursesForStudent(allCourses, profile, true, activeSemester);
-      applyCourseList(filtered);
-    }).catch((err) => {
-      console.error('Error fetching courses:', err);
-      setLoading(false);
-    });
-  }, [isUnactivatedStudent, profile?.uid, profile?.department, profile?.academicLevel, systemConfig?.currentSemester]);
+      if (isOffline) {
+        if (active) setLoading(false);
+        return;
+      }
+
+      try {
+        const q = query(
+          collection(db, 'courses'),
+          where('semester', '==', activeSemester)
+        );
+        const snapshot = await getDocs(q);
+        const allCourses = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Course));
+        const filtered = await getFilteredCoursesForStudent(allCourses, profile, true, activeSemester);
+        applyCourseList(filtered);
+      } catch (err) {
+        console.error('Error fetching courses:', err);
+        if (active) setLoading(false);
+      }
+    })();
+
+    return () => { active = false; };
+  }, [isUnactivatedStudent, isOffline, profile?.uid, profile?.department, profile?.academicLevel, profile?.level, profile?.permissionLevel, systemConfig?.currentSemester]);
 
   // 2. Fetch notes belonging to the selected course which have videoUrls
   useEffect(() => {

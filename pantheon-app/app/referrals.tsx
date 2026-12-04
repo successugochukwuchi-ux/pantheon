@@ -66,7 +66,7 @@ export default function ReferralsScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [copiedType, setCopiedType] = useState<'code' | 'link' | null>(null);
 
-  const level2Threshold = getLevel2ReferralThreshold(systemConfig);
+  const level2Threshold = Math.max(1, getLevel2ReferralThreshold(systemConfig) || 1);
   const isRestricted =
     profile?.level === '2' ||
     profile?.level === '3' ||
@@ -124,8 +124,10 @@ export default function ReferralsScreen() {
             };
           })
           .sort((a, b) => {
-            const ta = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-            const tb = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+            const rawA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+            const rawB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+            const ta = Number.isFinite(rawA) ? rawA : 0;
+            const tb = Number.isFinite(rawB) ? rawB : 0;
             return tb - ta;
           });
 
@@ -413,7 +415,7 @@ export default function ReferralsScreen() {
                   {item.username || 'CoLearn Student'}
                 </Text>
                 <Text style={[s.userDate, { color: C.inkLight }]}>
-                  {item.createdAt
+                  {item.createdAt && Number.isFinite(new Date(item.createdAt).getTime())
                     ? `Joined ${new Date(item.createdAt).toLocaleDateString()}`
                     : 'CoLearn Member'}
                 </Text>

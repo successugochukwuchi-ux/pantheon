@@ -44,7 +44,10 @@ export async function checkAndApplyAcademicUpdates(
   systemConfig: any,
   onProgress?: (msg: string) => void
 ): Promise<AcademicUpdateResult> {
-  if (!profile || !profile.isActivated) {
+  const isPrivileged =
+    ['3', '4', '5'].includes(String(profile?.level || '')) ||
+    String(profile?.permissionLevel || '') === '5';
+  if (!profile || (!profile.isActivated && !isPrivileged)) {
     throw new Error('Account must be active to check for academic updates.');
   }
 

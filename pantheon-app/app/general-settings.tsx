@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   View,
   Text,
@@ -10,10 +10,11 @@ import {
   ActivityIndicator,
   Alert,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { BottomNav } from '../components/BottomNav';
-import { C, F } from '../components/Theme';
+import { F } from '../components/Theme';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { db } from '../lib/firebase';
@@ -56,15 +57,44 @@ const THEME_OPTIONS = [
 
 export default function GeneralSettingsScreen() {
   const router = useRouter();
-  const { user, profile } = useAuth();
+  const { user } = useAuth();
   const { colors: C, themeName: activeTheme } = useTheme();
+  const s = useMemo(() => createStyles(C), [C]);
   const [loading, setLoading] = useState(false);
-  
+
+  const prefsKey = `colearn_notif_prefs_${user?.uid || 'default'}`;
   const [notifs, setNotifs] = useState({
     announcements: true,
     dms: true,
     groups: false,
   });
+
+  useEffect(() => {
+    let cancelled = false;
+    AsyncStorage.getItem(prefsKey)
+      .then((raw) => {
+        if (!cancelled && raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') {
+            setNotifs({
+              announcements: parsed.announcements !== false,
+              dms: parsed.dms !== false,
+              groups: !!parsed.groups,
+            });
+          }
+        }
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [prefsKey]);
+
+  const updateNotifPref = (key: 'announcements' | 'dms' | 'groups', value: boolean) => {
+    setNotifs((prev) => {
+      const next = { ...prev, [key]: value };
+      AsyncStorage.setItem(prefsKey, JSON.stringify(next)).catch(() => {});
+      return next;
+    });
+  };
 
   const handleThemeChange = async (themeId: string) => {
     if (!user) return;
@@ -134,7 +164,7 @@ export default function GeneralSettingsScreen() {
           </View>
           <Switch 
             value={notifs.announcements} 
-            onValueChange={(v) => setNotifs(prev => ({...prev, announcements: v}))}
+            onValueChange={(v) => updateNotifPref('announcements', v)}
             trackColor={{ false: C.unansweredNav, true: C.ink }}
             thumbColor="#FFF"
           />
@@ -147,7 +177,7 @@ export default function GeneralSettingsScreen() {
           </View>
           <Switch 
             value={notifs.dms} 
-            onValueChange={(v) => setNotifs(prev => ({...prev, dms: v}))}
+            onValueChange={(v) => updateNotifPref('dms', v)}
             trackColor={{ false: C.unansweredNav, true: C.ink }}
             thumbColor="#FFF"
           />
@@ -160,7 +190,7 @@ export default function GeneralSettingsScreen() {
           </View>
           <Switch 
             value={notifs.groups} 
-            onValueChange={(v) => setNotifs(prev => ({...prev, groups: v}))}
+            onValueChange={(v) => updateNotifPref('groups', v)}
             trackColor={{ false: C.unansweredNav, true: C.ink }}
             thumbColor="#FFF"
           />
@@ -188,7 +218,7 @@ export default function GeneralSettingsScreen() {
   );
 }
 
-const s = StyleSheet.create({
+const createStyles = (C: any) => StyleSheet.create({
   root: { flex: 1, backgroundColor: C.bg },
   header: {
     flexDirection: 'row',
@@ -230,12 +260,12 @@ const s = StyleSheet.create({
     borderRadius: 12,
     padding: 8,
     borderWidth: 1,
-    borderColor: '#E5E4DE',
+    borderColor: C.border,
     alignItems: 'center',
     marginBottom: 8,
   },
   themeCardActive: {
-    borderColor: '#000',
+    borderColor: C.ink,
     borderWidth: 1.5,
   },
   themeThumb: {
@@ -258,7 +288,7 @@ const s = StyleSheet.create({
 
   divider: {
     height: 1,
-    backgroundColor: '#E5E4DE',
+    backgroundColor: C.border,
     marginVertical: 40,
   },
 

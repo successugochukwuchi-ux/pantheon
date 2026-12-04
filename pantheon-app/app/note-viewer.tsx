@@ -15,6 +15,7 @@ import {
   Alert,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useRouter, useLocalSearchParams, usePathname } from 'expo-router';
 import { 
   doc, 
@@ -323,6 +324,15 @@ export default function NoteViewerScreen() {
       
       if (isDone && !isCompleted.current) {
         isCompleted.current = true;
+        try {
+          const storageKey = `colearn_completed_notes_${profile.uid}`;
+          const existingRaw = await AsyncStorage.getItem(storageKey);
+          const existingList = existingRaw ? JSON.parse(existingRaw) : [];
+          const nextList = Array.isArray(existingList) ? existingList : [];
+          if (!nextList.includes(noteId)) {
+            await AsyncStorage.setItem(storageKey, JSON.stringify([...nextList, noteId]));
+          }
+        } catch {}
       }
     } catch (e) {
       console.error("Error saving progress:", e);
@@ -349,6 +359,10 @@ export default function NoteViewerScreen() {
 
   useEffect(() => {
     let isMounted = true;
+    isCompleted.current = false;
+    lastTrackedId.current = null;
+    setScrollPct(0);
+    progressAnim.setValue(0);
 
     async function fetchNoteData() {
       if (!noteId) {
@@ -570,14 +584,17 @@ export default function NoteViewerScreen() {
       .replace(/\be\b/g, 'Math.E')
       .replace(/\^/g, '**');
 
-    // Basic sanity check to prevent arbitrary execution code
-    if (/[^0-9.+\-*/%()eMathPI_sincostanlog10sqrtpx,\s]/i.test(sanitized)) {
+    // Strip known math helpers and verify only numeric/operator tokens remain
+    const remainder = sanitized
+      .replace(/Math\.(?:log10|log|sqrt|exp|PI|E)/g, '')
+      .replace(/_(?:sin|cos|tan)/g, '');
+    if (/[^0-9.+\-*/%(),\s]/.test(remainder)) {
       throw new Error('Invalid expression');
     }
 
     try {
       const result = new Function('_sin', '_cos', '_tan', `return (${sanitized});`)(_sin, _cos, _tan);
-      if (typeof result !== 'number' || isNaN(result)) {
+      if (typeof result !== 'number' || !Number.isFinite(result)) {
         throw new Error('Result is not a number');
       }
       return result;
@@ -941,7 +958,12 @@ export default function NoteViewerScreen() {
     );
   }
 
-  const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4';
+  const isUnactivatedStudent =
+    (!profile || !profile.isActivated) &&
+    profile?.level !== '3' &&
+    profile?.level !== '4' &&
+    profile?.level !== '5' &&
+    profile?.permissionLevel !== '5';
 
   if (isUnactivatedStudent && noteIndex > 0) {
     return (

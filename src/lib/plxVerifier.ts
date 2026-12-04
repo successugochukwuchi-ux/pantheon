@@ -555,7 +555,7 @@ function validateMathExpression(
       displayMode,
       throwOnError: true,
       strict: 'ignore',
-      trust: true,
+      trust: false,
       output: 'html',
     });
   } catch (err: any) {
@@ -573,7 +573,7 @@ function validateMathExpression(
         displayMode,
         throwOnError: true,
         strict: 'ignore',
-        trust: true,
+        trust: false,
         output: 'html',
       });
       healedPasses = true;

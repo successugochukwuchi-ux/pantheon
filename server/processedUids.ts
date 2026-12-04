@@ -12,6 +12,7 @@ const FILE_PATH = possiblePaths.find(p => fs.existsSync(p)) || path.resolve(proc
 
 export class ProcessedUidsTracker {
   private uids: Set<number> = new Set();
+  private uidvalidity: number | null = null;
 
   constructor() {
     this.load();
@@ -23,12 +24,27 @@ export class ProcessedUidsTracker {
         const raw = fs.readFileSync(FILE_PATH, 'utf-8');
         const data = JSON.parse(raw);
         if (Array.isArray(data)) {
-          this.uids = new Set(data.map(Number));
+          this.uids = new Set(data.map(Number).filter((n) => Number.isFinite(n) && n > 0));
+        } else if (data && typeof data === 'object') {
+          this.uidvalidity = typeof data.uidvalidity === 'number' ? data.uidvalidity : null;
+          if (Array.isArray(data.uids)) {
+            this.uids = new Set(data.uids.map(Number).filter((n: number) => Number.isFinite(n) && n > 0));
+          }
         }
       }
     } catch (e) {
       console.warn('[UID Tracker] Initializing fresh set.');
     }
+  }
+
+  public setUidValidity(nextValidity: number | null) {
+    if (!nextValidity || !Number.isFinite(nextValidity)) return;
+    if (this.uidvalidity !== null && this.uidvalidity !== nextValidity) {
+      console.log(`[UID Tracker] Mailbox UIDVALIDITY changed (${this.uidvalidity} -> ${nextValidity}), resetting tracked UIDs.`);
+      this.uids.clear();
+    }
+    this.uidvalidity = nextValidity;
+    this.save();
   }
 
   public save() {
@@ -37,7 +53,17 @@ export class ProcessedUidsTracker {
       if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
       }
-      fs.writeFileSync(FILE_PATH, JSON.stringify(Array.from(this.uids)), 'utf-8');
+      // Keep recent 5000 UIDs to prevent unbounded file growth
+      const all = Array.from(this.uids);
+      const bounded = all.length > 5000 ? all.slice(-5000) : all;
+      if (bounded.length !== all.length) {
+        this.uids = new Set(bounded);
+      }
+      fs.writeFileSync(
+        FILE_PATH,
+        JSON.stringify({ uidvalidity: this.uidvalidity, uids: bounded }),
+        'utf-8'
+      );
     } catch (e) {
       console.warn('[UID Tracker] Could not save processed_uids.json:', e);
     }

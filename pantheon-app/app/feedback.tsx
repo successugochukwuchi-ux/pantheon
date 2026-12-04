@@ -44,27 +44,29 @@ export default function FeedbackScreen() {
       Alert.alert('Empty Message', 'Please tell us what is on your mind.');
       return;
     }
+    if (!profile) {
+      Alert.alert('Please Wait', 'Your profile is still loading. Please try again in a moment.');
+      return;
+    }
     setSubmitting(true);
     try {
-      if (profile) {
-        await addDoc(collection(db, 'feedback'), {
-          uid: profile.uid,
-          userId: profile.uid,
-          username: profile.username || 'Student',
-          email: profile.email || '',
-          studentId: profile.studentId || '',
-          department: profile.department || '',
-          academicLevel: profile.academicLevel || profile.level || '',
-          level: profile.level || '1',
-          type: type,
-          subject: subject.trim() || type,
-          message: message.trim(),
-          status: 'pending',
-          pushedToLevel5: false,
-          createdAt: new Date().toISOString(),
-          At: profile.At || 'futo',
-        });
-      }
+      await addDoc(collection(db, 'feedback'), {
+        uid: profile.uid,
+        userId: profile.uid,
+        username: profile.username || 'Student',
+        email: profile.email || '',
+        studentId: profile.studentId || '',
+        department: profile.department || '',
+        academicLevel: profile.academicLevel || profile.level || '',
+        level: profile.level || '1',
+        type: type,
+        subject: subject.trim() || type,
+        message: message.trim(),
+        status: 'pending',
+        pushedToLevel5: false,
+        createdAt: new Date().toISOString(),
+        At: profile.At || 'futo',
+      });
       setSubmitting(false);
       Alert.alert('Thank You', 'Your feedback has been received and routed to your university administrator team.', [
         { text: 'OK', onPress: () => router.back() }

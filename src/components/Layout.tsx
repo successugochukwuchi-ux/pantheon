@@ -63,11 +63,22 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     let announcements: Announcement[] = [];
 
     const updateUnread = (notifs: number, ann: Announcement[]) => {
-      const savedRead = localStorage.getItem(`read_announcements_${user.uid}`);
-      const readIds = savedRead ? JSON.parse(savedRead) : [];
-      
-      const savedCleared = localStorage.getItem(`cleared_announcements_${user.uid}`);
-      const clearedIds = savedCleared ? JSON.parse(savedCleared) : [];
+      let readIds: string[] = [];
+      let clearedIds: string[] = [];
+      try {
+        const savedRead = localStorage.getItem(`read_announcements_${user.uid}`);
+        readIds = savedRead ? JSON.parse(savedRead) : [];
+        if (!Array.isArray(readIds)) readIds = [];
+      } catch {
+        readIds = [];
+      }
+      try {
+        const savedCleared = localStorage.getItem(`cleared_announcements_${user.uid}`);
+        clearedIds = savedCleared ? JSON.parse(savedCleared) : [];
+        if (!Array.isArray(clearedIds)) clearedIds = [];
+      } catch {
+        clearedIds = [];
+      }
       
       const unreadAnn = ann.filter(item => {
         if (readIds.includes(item.id) || clearedIds.includes(item.id)) return false;
@@ -108,7 +119,8 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     );
     unsubAnn = onSnapshot(qAnn, (snapshot) => {
       const allAnn = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Announcement));
-      announcements = allAnn.filter(ann => !ann.At || (profile && ann.At === profile.At));
+      const userUni = (profile?.At || 'futo').toLowerCase().trim();
+      announcements = allAnn.filter(ann => !ann.At || (profile && ann.At.toLowerCase().trim() === userUni));
       updateUnread(specificUnread, announcements);
     }, (error) => {
        // Only log if authenticated as rules require auth

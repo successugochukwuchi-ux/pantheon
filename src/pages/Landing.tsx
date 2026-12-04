@@ -19,10 +19,7 @@ export default function Landing() {
     });
   }, [profile?.At]);
 
-  const openWhatsApp = () => {
-    const message = encodeURIComponent("Hello, I'm interested in the CoLearn Study App.");
-    window.open(`https://wa.me/${whatsappNumber}?text=${message}`, '_blank');
-  };
+  const whatsappUrl = `https://wa.me/${whatsappNumber}?text=${encodeURIComponent("Hello, I'm interested in the CoLearn Study App.")}`;
 
   return (
     <div className="flex flex-col min-h-screen">
@@ -108,10 +105,15 @@ export default function Landing() {
                 </Link>
               )}
 
-              <Button variant="outline" size="lg" className="rounded-full px-8 h-12 text-lg" onClick={openWhatsApp}>
+              <a
+                href={whatsappUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={cn(buttonVariants({ variant: 'outline', size: 'lg' }), "rounded-full px-8 h-12 text-lg")}
+              >
                 <MessageCircle className="mr-2 h-5 w-5 text-green-500" />
                 Contact Admin
-              </Button>
+              </a>
             </div>
           </div>
         </div>
@@ -184,9 +186,14 @@ export default function Landing() {
                   <span>Full access to Notes & CBT</span>
                 </li>
               </ul>
-              <Button size="lg" variant="secondary" className="rounded-full px-8" onClick={openWhatsApp}>
+              <a
+                href={whatsappUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={cn(buttonVariants({ size: 'lg', variant: 'secondary' }), "rounded-full px-8")}
+              >
                 Buy Activation Pin
-              </Button>
+              </a>
             </div>
             <div className="bg-white/10 p-12 md:w-1/3 flex flex-col items-center justify-center text-center border-l border-white/10">
               <div className="text-5xl md:text-6xl font-extrabold mb-2 tracking-tight">₦{(systemConfig?.standardPrice ?? 3000).toLocaleString()}</div>
@@ -219,7 +226,7 @@ export default function Landing() {
             )}
             <Link to="/privacy" className="text-sm hover:text-primary">Privacy</Link>
             <Link to="/terms" className="text-sm hover:text-primary">Terms</Link>
-            <button onClick={openWhatsApp} className="text-sm hover:text-primary">Support</button>
+            <a href={whatsappUrl} target="_blank" rel="noopener noreferrer" className="text-sm hover:text-primary">Support</a>
           </div>
         </div>
       </footer>

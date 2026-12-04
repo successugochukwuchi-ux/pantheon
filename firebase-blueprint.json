@@ -110,7 +110,8 @@
             "1+",
             "2",
             "3",
-            "4"
+            "4",
+            "5"
           ]
         },
         "isActivated": {
@@ -1454,6 +1455,18 @@
     "/system/webrtc": {
       "schema": "WebRtcTurnConfig",
       "description": "Overseer-managed ExpressTURN relay credentials for CoLearn Compete voice"
+    },
+    "/system/takano_pay": {
+      "schema": "object",
+      "description": "Overseer-managed Takano Pay bank & IMAP scanner settings"
+    },
+    "/payment_orders/{orderId}": {
+      "schema": "object",
+      "description": "Vendor PIN restock checkout orders with kobo-slot matching"
+    },
+    "/diagnostics/{docId}": {
+      "schema": "object",
+      "description": "Authenticated Firebase diagnostic probe documents"
     },
     "/mcp_tokens/{tokenId}": {
       "schema": "McpToken",

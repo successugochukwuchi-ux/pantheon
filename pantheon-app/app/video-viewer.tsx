@@ -19,6 +19,7 @@ import { MathText } from '../components/MathText';
 import { collection, query, onSnapshot, doc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
+import { deterministicShuffle } from '../lib/noteCache';
 
 const { width } = Dimensions.get('window');
 
@@ -58,7 +59,8 @@ const VideoQuizCard = React.memo(function VideoQuizCard({
   C,
 }: VideoQuizCardProps) {
   const options = useMemo(() => {
-    return [...(q.incorrectAnswers || []), q.correctAnswer].sort();
+    const rawOpts = [...(q.incorrectAnswers || []), q.correctAnswer].filter(Boolean);
+    return deterministicShuffle(rawOpts, q.id || q.text || 'video_q');
   }, [q]);
 
   return (
@@ -180,8 +182,9 @@ export default function VideoViewerScreen() {
 
   // Translate drive/youtube link to the secure embed formats
   const embedUrl = useMemo(() => {
-    const url = rawVideoUrl || note?.videoUrl || '';
-    if (!url) return '';
+    const raw = (rawVideoUrl || note?.videoUrl || '').trim();
+    if (!raw || !/^https?:\/\//i.test(raw)) return '';
+    const url = raw;
 
     // Handle Google Drive link formats
     if (url.includes('drive.google.com')) {
@@ -395,6 +398,7 @@ export default function VideoViewerScreen() {
                     allowsFullscreenVideo={true}
                     mediaPlaybackRequiresUserAction={false}
                     onShouldStartLoadWithRequest={(request) => {
+                      if (!/^https?:\/\//i.test(request.url)) return false;
                       if (
                         request.url.includes('/preview') || 
                         request.url.includes('/embed/') || 
@@ -446,6 +450,7 @@ export default function VideoViewerScreen() {
                 allowsFullscreenVideo={true}
                 mediaPlaybackRequiresUserAction={false}
                 onShouldStartLoadWithRequest={(request) => {
+                  if (!/^https?:\/\//i.test(request.url)) return false;
                   if (
                     request.url.includes('/preview') || 
                     request.url.includes('/embed/') || 
@@ -527,7 +532,7 @@ export default function VideoViewerScreen() {
               ) : (
                 <View style={[s.scoreCard, { backgroundColor: C.bgAlt, borderColor: C.border }]}>
                   <Text style={[s.scorePercentage, { color: C.ink }]}>
-                    {Math.round((calculateScore() / questions.length) * 100)}%
+                    {questions.length > 0 ? Math.round((calculateScore() / questions.length) * 100) : 0}%
                   </Text>
                   <Text style={[s.scoreSummary, { color: C.inkMid }]}>
                     You got {calculateScore()} of {questions.length} questions correct!

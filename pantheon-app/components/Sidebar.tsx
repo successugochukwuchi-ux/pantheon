@@ -1,4 +1,4 @@
-import React, { useRef, useEffect, useState } from 'react';
+import React, { useRef, useEffect, useState, useMemo } from 'react';
 import {
   View,
   Text,
@@ -10,11 +10,10 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
-import { Linking } from 'react-native';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { contactAdmin } from '../lib/support';
-import { C, F, width } from './Theme';
+import { F, width } from './Theme';
 import { 
   HomeIcon, 
   NotesIcon, 
@@ -55,6 +54,7 @@ export const Sidebar = React.memo(function Sidebar({ isOpen, onClose }: SidebarP
   const router = useRouter();
   const { profile, logout, isOffline } = useAuth();
   const { colors: C, themeName } = useTheme();
+  const s = useMemo(() => createStyles(C), [C]);
   const slideAnim = useRef(new Animated.Value(-width)).current;
   const opacityAnim = useRef(new Animated.Value(0)).current;
 
@@ -153,7 +153,7 @@ export const Sidebar = React.memo(function Sidebar({ isOpen, onClose }: SidebarP
           
           <View style={[s.sidebarFooter, { borderTopColor: C.border }]}>
             <TouchableOpacity 
-              style={[s.logoutBtn, { backgroundColor: themeName === 'midnight' || themeName === 'dark' ? 'rgba(192, 57, 43, 0.1)' : '#FDECEC' }]} 
+              style={[s.logoutBtn, { backgroundColor: ['midnight', 'dark', 'velvet', 'obsidian'].includes(themeName) ? 'rgba(192, 57, 43, 0.14)' : '#FDECEC' }]} 
               onPress={async () => {
                 onClose();
                 try {
@@ -175,8 +175,8 @@ export const Sidebar = React.memo(function Sidebar({ isOpen, onClose }: SidebarP
   );
 });
 
-const s = StyleSheet.create({
-  sidebarOverlay: { ...StyleSheet.absoluteFill, backgroundColor: 'rgba(0,0,0,0.4)' },
+const createStyles = (C: any) => StyleSheet.create({
+  sidebarOverlay: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.4)' },
   sidebar: { 
     position: 'absolute', 
     top: 0, 
@@ -200,11 +200,11 @@ const s = StyleSheet.create({
     borderBottomColor: C.border 
   },
   studentInfo: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-  avatarBox: { width: 48, height: 48, borderRadius: 16, backgroundColor: '#E0E0E0', justifyContent: 'center', alignItems: 'center', borderWidth: 1.5, borderColor: C.border },
+  avatarBox: { width: 48, height: 48, borderRadius: 16, backgroundColor: C.bgAlt, justifyContent: 'center', alignItems: 'center', borderWidth: 1.5, borderColor: C.border },
   avatarText: { fontFamily: F.bold, fontSize: 16, color: C.inkMid },
   studentName: { fontFamily: F.bold, fontSize: 16, color: C.ink },
   studentId: { fontFamily: F.medium, fontSize: 12, color: C.inkLight },
-  sidebarClose: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#F0F0F0', justifyContent: 'center', alignItems: 'center' },
+  sidebarClose: { width: 36, height: 36, borderRadius: 18, backgroundColor: C.bgAlt, justifyContent: 'center', alignItems: 'center' },
   
   sidebarScroll: { flex: 1, padding: 16 },
   sectionHeader: { paddingHorizontal: 12, marginBottom: 16, marginTop: 8 },

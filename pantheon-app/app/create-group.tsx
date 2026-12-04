@@ -79,9 +79,9 @@ export default function CreateGroupScreen() {
           <View style={{ flex: 1, minHeight: 24 }} />
 
           <TouchableOpacity
-            style={[s.continueBtn, { backgroundColor: C.ink }, !groupName && { opacity: 0.5 }]}
-            disabled={!groupName}
-            onPress={() => router.push({ pathname: '/add-members', params: { groupName } })}
+            style={[s.continueBtn, { backgroundColor: C.ink }, !groupName.trim() && { opacity: 0.5 }]}
+            disabled={!groupName.trim()}
+            onPress={() => router.push({ pathname: '/add-members', params: { groupName: groupName.trim() } })}
             activeOpacity={0.8}
           >
             <Text style={[s.continueBtnText, { color: C.bg }]}>Continue</Text>

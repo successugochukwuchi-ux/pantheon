@@ -1,20 +1,20 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import {
   View,
   Text,
   StyleSheet,
   ScrollView,
   TouchableOpacity,
-  Dimensions,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
-import { C, F } from '../components/Theme';
+import { F } from '../components/Theme';
+import { useTheme } from '../context/ThemeContext';
 
-function BackIcon() {
+function BackIcon({ color }: { color: string }) {
   return (
     <View style={{ width: 24, height: 24, justifyContent: 'center' }}>
-      <View style={{ width: 12, height: 12, borderLeftWidth: 2, borderBottomWidth: 2, borderColor: C.ink, transform: [{ rotate: '45deg' }, { translateX: 2 }] }} />
+      <View style={{ width: 12, height: 12, borderLeftWidth: 2, borderBottomWidth: 2, borderColor: color, transform: [{ rotate: '45deg' }, { translateX: 2 }] }} />
     </View>
   );
 }
@@ -32,12 +32,14 @@ function FileIcon() {
 
 export default function TermsScreen() {
   const router = useRouter();
+  const { colors: C } = useTheme();
+  const s = useMemo(() => createStyles(C), [C]);
 
   return (
     <SafeAreaView style={s.root} edges={['top']}>
       <View style={s.header}>
         <TouchableOpacity onPress={() => router.back()} style={s.backBtn}>
-          <BackIcon />
+          <BackIcon color={C.ink} />
         </TouchableOpacity>
         <Text style={s.headerTitle}>Terms of Service</Text>
         <View style={{ width: 44 }} />
@@ -57,44 +59,50 @@ export default function TermsScreen() {
             number="1" 
             title="Acceptance of Terms" 
             text="By accessing or using COLEARN, you agree to be bound by these Terms of Service. If you do not agree to all of these terms, do not use our platform."
+            s={s}
           />
 
           <Section 
             number="2" 
             title="Account Registration" 
             text="You must provide accurate and complete information when creating an account. You are responsible for maintaining the confidentiality of your account credentials and for all activities that occur under your account."
+            s={s}
           />
 
-          <Section number="3" title="User Conduct">
+          <Section number="3" title="User Conduct" s={s}>
             <Text style={s.sectionText}>You agree not to:</Text>
-            <Bullet point="Use the Service for any illegal purpose or in violation of any local, state, national, or international law." />
-            <Bullet point="Post or transmit any content that is infringing, libelous, defamatory, obscene, or otherwise objectionable." />
-            <Bullet point="Spam, harass, or threaten other users." />
-            <Bullet point="Attempt to gain unauthorized access to any portion of the Service." />
+            <Bullet point="Use the Service for any illegal purpose or in violation of any local, state, national, or international law." s={s} />
+            <Bullet point="Post or transmit any content that is infringing, libelous, defamatory, obscene, or otherwise objectionable." s={s} />
+            <Bullet point="Spam, harass, or threaten other users." s={s} />
+            <Bullet point="Attempt to gain unauthorized access to any portion of the Service." s={s} />
           </Section>
 
           <Section 
             number="4" 
             title="Academic Integrity" 
             text="COLEARN is a study aid. We do not encourage or facilitate academic dishonesty. Users should use the platform responsibly and in accordance with their institution's academic integrity policies."
+            s={s}
           />
 
           <Section 
             number="5" 
             title="Account Activation" 
             text="Some features of COLEARN require account activation via a valid activation code. These codes are provided by administrators and should not be shared or resold without authorization."
+            s={s}
           />
 
           <Section 
             number="6" 
             title="Termination" 
             text="We reserve the right to suspend or terminate your account at our sole discretion, without notice, for conduct that we believe violates these Terms of Service or is harmful to other users of the Service or us."
+            s={s}
           />
 
           <Section 
             number="7" 
             title="Changes to Terms" 
             text="We may revise these Terms of Service from time to time. The most current version will always be posted on this page. By continuing to use the Service after changes become effective, you agree to be bound by the revised terms."
+            s={s}
           />
         </View>
 
@@ -104,7 +112,7 @@ export default function TermsScreen() {
   );
 }
 
-function Section({ number, title, text, children }: { number: string; title: string; text?: string; children?: React.ReactNode }) {
+function Section({ number, title, text, children, s }: { number: string; title: string; text?: string; children?: React.ReactNode; s: any }) {
   return (
     <View style={s.section}>
       <Text style={s.sectionTitle}>{number}. {title}</Text>
@@ -114,7 +122,7 @@ function Section({ number, title, text, children }: { number: string; title: str
   );
 }
 
-function Bullet({ point }: { point: string }) {
+function Bullet({ point, s }: { point: string; s: any }) {
   return (
     <View style={s.bulletRow}>
       <View style={s.bulletDot} />
@@ -123,7 +131,7 @@ function Bullet({ point }: { point: string }) {
   );
 }
 
-const s = StyleSheet.create({
+const createStyles = (C: any) => StyleSheet.create({
   root: { flex: 1, backgroundColor: C.bg },
   header: {
     flexDirection: 'row',
@@ -141,7 +149,7 @@ const s = StyleSheet.create({
   hero: { alignItems: 'center', marginBottom: 32 },
   iconCircle: {
     width: 80, height: 80, borderRadius: 24,
-    backgroundColor: '#E8F6EF',
+    backgroundColor: C.activeBg || '#E8F6EF',
     justifyContent: 'center', alignItems: 'center',
     marginBottom: 16,
   },

@@ -1,8 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useMemo } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, Keyboard, Platform } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useTheme } from '../context/ThemeContext';
-import { C, F } from './Theme';
+import { F } from './Theme';
 import { HomeIcon, NotesIcon, SocialIcon, CbtIcon, SettingsIcon } from './Icons';
 import { stopSpeech } from '../lib/ttsService';
 
@@ -23,6 +23,7 @@ const TABS = [
 export const BottomNav = React.memo(function BottomNav({ active }: BottomNavProps) {
   const router = useRouter();
   const { colors: C } = useTheme();
+  const s = useMemo(() => createStyles(C), [C]);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
 
   useEffect(() => {
@@ -62,7 +63,7 @@ export const BottomNav = React.memo(function BottomNav({ active }: BottomNavProp
   );
 });
 
-const s = StyleSheet.create({
+const createStyles = (C: any) => StyleSheet.create({
   bottomNav: {
     position: 'absolute',
     bottom: 24,

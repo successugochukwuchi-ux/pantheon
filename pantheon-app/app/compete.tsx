@@ -105,6 +105,8 @@ export default function CompeteScreen() {
   gameStateRef.current = gameState;
   const currentMatchRef = useRef(currentMatch);
   currentMatchRef.current = currentMatch;
+  const concludedMatchIdRef = useRef<string | null>(null);
+  const botTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Prompt for microphone permission upon entering CoLearn Compete if not yet granted
   useEffect(() => {
@@ -125,9 +127,13 @@ export default function CompeteScreen() {
     };
   }, []);
 
-  // Cleanly cancel waiting match if user navigates away or screen unmounts to prevent ghost matching
+  // Cleanly cancel waiting match & timers if user navigates away or screen unmounts to prevent ghost matching
   useEffect(() => {
     return () => {
+      if (botTimerRef.current) {
+        clearTimeout(botTimerRef.current);
+        botTimerRef.current = null;
+      }
       if (gameStateRef.current === 'waiting' && currentMatchRef.current?.id && user?.uid === currentMatchRef.current.creatorId) {
         updateDoc(doc(db, 'compete_matches', currentMatchRef.current.id), {
           status: 'cancelled',
@@ -183,53 +189,61 @@ export default function CompeteScreen() {
   // Load Leaderboard and Courses
   useEffect(() => {
     if (!user) return;
-
+    let active = true;
     setLoadingCourses(true);
 
-    // Instant local offline courses check
-    try {
-      const localCourses = getDownloadedCoursesLocal();
-      if (localCourses && localCourses.length > 0) {
-        const mappedLocal = localCourses.map((c) => ({
-          id: c.id,
-          code: c.code || '',
-          title: c.title || '',
-          semester: c.semester || '1st',
-          level: c.level || '',
-        }));
-        const activeSem = (!systemConfig?.currentSemester || systemConfig.currentSemester === 'none') ? '1st' : systemConfig.currentSemester;
-        getFilteredCoursesForStudent(mappedLocal, profile, true, activeSem).then((filtered) => {
-          if (filtered && filtered.length > 0) {
-            setCourses(filtered);
-            setLoadingCourses(false);
-          }
-        });
-        return; // Use local SQLite courses (saves reads)
-      }
-    } catch (e) {
-      console.log('Local courses fetch fallback in compete:', e);
-    }
-
     const activeSem = (!systemConfig?.currentSemester || systemConfig.currentSemester === 'none') ? '1st' : systemConfig.currentSemester;
-    const coursesCol = collection(db, 'courses');
-    getDocs(coursesCol)
-      .then(async (snap) => {
+
+    (async () => {
+      // Instant local offline courses check
+      try {
+        const localCourses = getDownloadedCoursesLocal();
+        if (localCourses && localCourses.length > 0) {
+          const mappedLocal = localCourses.map((c) => ({
+            id: c.id,
+            code: c.code || '',
+            title: c.title || '',
+            semester: c.semester || '1st',
+            level: c.level || '',
+          }));
+          const filtered = await getFilteredCoursesForStudent(mappedLocal, profile, true, activeSem);
+          if (filtered && filtered.length > 0) {
+            if (active) {
+              setCourses(filtered);
+              setLoadingCourses(false);
+            }
+            return;
+          }
+        }
+      } catch (e) {
+        console.log('Local courses fetch fallback in compete:', e);
+      }
+
+      if (isOffline) {
+        if (active) setLoadingCourses(false);
+        return;
+      }
+
+      try {
+        const snap = await getDocs(collection(db, 'courses'));
         const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Course);
         let semFiltered = list;
-        if (systemConfig && systemConfig.currentSemester !== 'none') {
+        if (systemConfig?.currentSemester && systemConfig.currentSemester !== 'none') {
           semFiltered = list.filter((c) => c.semester === systemConfig.currentSemester);
         }
         const filtered = await getFilteredCoursesForStudent(semFiltered, profile, true, activeSem);
-        if (filtered && filtered.length > 0) {
-          setCourses(filtered);
+        if (active) {
+          setCourses(filtered || []);
+          setLoadingCourses(false);
         }
-        setLoadingCourses(false);
-      })
-      .catch((err) => {
+      } catch (err) {
         console.error('Error fetching courses:', err);
-        setLoadingCourses(false);
-      });
-  }, [user, systemConfig]);
+        if (active) setLoadingCourses(false);
+      }
+    })();
+
+    return () => { active = false; };
+  }, [user, profile, systemConfig, isOffline]);
 
   // Load Leaderboard inside Active Season (limited to top 50 to save reads)
   useEffect(() => {
@@ -391,12 +405,13 @@ export default function CompeteScreen() {
     let currentQ = 0;
 
     const postBotAnswer = async () => {
+      if (gameStateRef.current !== 'playing') return;
       const docRef = doc(db, 'compete_matches', matchId);
       const docSnap = await getDoc(docRef);
       if (!docSnap.exists()) return;
       const matchData = docSnap.data();
 
-      if (matchData.status === 'completed') return;
+      if (matchData.status === 'completed' || gameStateRef.current !== 'playing') return;
 
       const totalQuestions = matchData.questions?.length || 10;
       if (currentQ >= totalQuestions) return;
@@ -406,7 +421,7 @@ export default function CompeteScreen() {
 
       // 75% accuracy rate
       const answerCorrectly = Math.random() < 0.75;
-      const chosenAnswer = answerCorrectly ? currentQObj.correctAnswer : currentQObj.incorrectAnswers[0];
+      const chosenAnswer = answerCorrectly ? currentQObj.correctAnswer : (currentQObj.incorrectAnswers?.[0] || 'Option B');
 
       const botFieldKey = 'opponentAnswers';
       const botPointsKey = 'opponentPoints';
@@ -433,18 +448,18 @@ export default function CompeteScreen() {
       });
 
       currentQ++;
-      if (currentQ < totalQuestions) {
-        setTimeout(postBotAnswer, Math.floor(Math.random() * 6000) + 6000); // 6-12s response
+      if (currentQ < totalQuestions && gameStateRef.current === 'playing') {
+        botTimerRef.current = setTimeout(postBotAnswer, Math.floor(Math.random() * 6000) + 6000); // 6-12s response
       }
     };
 
     // First delay before bot answers
-    setTimeout(postBotAnswer, Math.floor(Math.random() * 5000) + 4000);
+    botTimerRef.current = setTimeout(postBotAnswer, Math.floor(Math.random() * 5000) + 4000);
   };
 
   // Searching match timeout hook ( triggers bot after 1 full minute (60s) if no human lobby ) AND periodic 2-second scan
   useEffect(() => {
-    if (gameState !== 'waiting' || lobbyType !== 'quick' || !currentMatch?.id) return;
+    if (gameState !== 'waiting' || lobbyType !== 'quick' || !currentMatch?.id || !selectedCourse?.id) return;
 
     setSearchCountdown(60);
     const interval = setInterval(async () => {
@@ -596,8 +611,8 @@ export default function CompeteScreen() {
           sheetsSnap.docs.forEach((docSnap) => {
             const data = docSnap.data();
             if (Array.isArray(data.questions) && data.questions.length > 0) {
-              embedded.push(...data.questions.map((q: any) => ({
-                id: q.id,
+              embedded.push(...data.questions.map((q: any, qIdx: number) => ({
+                id: q.id || `${docSnap.id}_q_${qIdx}`,
                 sheetId: docSnap.id,
                 courseId: selectedCourse.id,
                 text: q.text || q.q || '',
@@ -628,7 +643,8 @@ export default function CompeteScreen() {
         }
       }
 
-      const finalNumQuestions = mode === 'quick' ? selectedNumQuestions : customNumQuestions;
+      const safeCustomNum = Math.max(1, Math.min(customNumQuestions || 10, 100));
+      const finalNumQuestions = mode === 'quick' ? selectedNumQuestions : safeCustomNum;
 
       // Use default mock templates if course has no questions
       let baseQuestionsList = list.length > 0 ? list : [
@@ -1034,7 +1050,9 @@ export default function CompeteScreen() {
   };
 
   const concludeMatch = async (matchObj: any) => {
-    if (!matchObj) return;
+    if (!matchObj || !matchObj.id) return;
+    if (matchObj.status === 'completed' || concludedMatchIdRef.current === matchObj.id) return;
+    concludedMatchIdRef.current = matchObj.id;
     try {
       const isCreator = user?.uid === matchObj.creatorId;
       const creatorPoints = matchObj.creatorPoints || 0;
@@ -1076,6 +1094,7 @@ export default function CompeteScreen() {
               username: winnerUsername || 'Classmate',
               photoURL: winnerPhoto || '',
               favoriteCourse: matchObj.courseCode || 'GENERAL',
+              At: matchObj.At || profile?.At || 'futo',
               stars: 1,
               updatedAt: serverTimestamp(),
             });
@@ -1098,6 +1117,7 @@ export default function CompeteScreen() {
 
       setGameState('results');
     } catch (err) {
+      concludedMatchIdRef.current = null;
       console.error('Match conclusion error:', err);
     }
   };
@@ -1133,7 +1153,7 @@ export default function CompeteScreen() {
                 const remainingAnswersKey = isCreator ? (currentMatch.opponentAnswers || {}) : (currentMatch.creatorAnswers || {});
                 const totalQuestions = currentMatch.questions?.length || 10;
                 const correctCount = Object.values(remainingAnswersKey).filter((ans: any) => ans.isCorrect).length;
-                const is25PercentCorrect = correctCount / totalQuestions >= 0.25;
+                const is25PercentCorrect = totalQuestions > 0 ? correctCount / totalQuestions >= 0.25 : false;
 
                 // Adjust stars if matches lasted more than 5 mins and winner performed rationally
                 if (timeSpent > 300 && is25PercentCorrect) {
@@ -1163,6 +1183,7 @@ export default function CompeteScreen() {
                       username: remainingUsername || 'Anonymous User',
                       photoURL: remainingPhoto || '',
                       favoriteCourse: currentMatch.courseCode || 'GENERAL',
+                      At: currentMatch.At || profile?.At || 'futo',
                       stars: 1,
                       updatedAt: serverTimestamp(),
                     });
@@ -1206,6 +1227,11 @@ export default function CompeteScreen() {
 
   const handleExitMatch = async () => {
     const exitingMatchId = currentMatch?.id;
+    concludedMatchIdRef.current = null;
+    if (botTimerRef.current) {
+      clearTimeout(botTimerRef.current);
+      botTimerRef.current = null;
+    }
     if (gameState === 'waiting' && exitingMatchId) {
       await cancelWaitingMatch();
     }
@@ -1254,7 +1280,12 @@ export default function CompeteScreen() {
     return `${mins}:${remaining < 10 ? '0' : ''}${remaining}`;
   };
 
-  const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4';
+  const isUnactivatedStudent =
+    (!profile || !profile.isActivated) &&
+    profile?.level !== '3' &&
+    profile?.level !== '4' &&
+    profile?.level !== '5' &&
+    profile?.permissionLevel !== '5';
 
   if (isUnactivatedStudent) {
     return (

@@ -11,6 +11,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/tabs'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../components/ui/select';
 import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '../components/ui/dialog';
 import { toast } from 'sonner';
 import { 
   Calendar, 
@@ -121,9 +122,10 @@ const createEmptyTimetable = (blockSize: '20min' | '30min' | '1hr' = '1hr') => {
 export default function StudyTimetable() {
   useTitle('Study Timetable');
   const { profile, user, systemConfig } = useAuth();
+  const activeSystemConfig = systemConfig;
 
-  // Roles check
-  const isAdmin = profile?.level === '3' || profile?.level === '4' || profile?.level === '5';
+  // Roles check (Admins: Level 4/5 only; Level 3 is Vendor)
+  const isAdmin = profile?.level === '4' || profile?.level === '5';
 
   // Spacing configurations
   const [blockSize, setBlockSize] = useState<'20min' | '30min' | '1hr'>('1hr');
@@ -153,6 +155,12 @@ export default function StudyTimetable() {
   const [loading, setLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
   const [hasRecommended, setHasRecommended] = useState(false);
+  const [confirmModal, setConfirmModal] = useState<{
+    title: string;
+    description: string;
+    confirmLabel?: string;
+    onConfirm: () => void;
+  } | null>(null);
 
   // Student details
   const studentLevel = profile?.academicLevel || (profile?.level ? `${profile.level}00` : '100');
@@ -173,7 +181,9 @@ export default function StudyTimetable() {
     setLoading(true);
     
     // 1. Fetch academic courses
-    const semesterArg = systemConfig?.currentSemester || '1st';
+    const semesterArg = activeSystemConfig?.currentSemester || '1st';
+    const userUni = (profile.At || 'futo').toLowerCase().trim();
+    const studentLevelNorm = studentLevel.endsWith('00') ? studentLevel : `${studentLevel}00`;
     const coursesQuery = query(
       collection(db, 'courses'),
       where('semester', '==', semesterArg === 'none' ? '1st' : semesterArg)
@@ -181,9 +191,14 @@ export default function StudyTimetable() {
 
     getDocs(coursesQuery).then((snapshot) => {
       const allFetched = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Course));
-      // Filter for student level & department + General courses
+      // Filter for active university, non-disabled status, student level & department + General courses
       const relevant = allFetched.filter(c => {
-        const isSameLevel = String(c.level) === studentLevel;
+        if ((c as any).disabled) return false;
+        const courseUni = (c.At || 'futo').toLowerCase().trim();
+        if (courseUni !== userUni) return false;
+        const rawLevel = String(c.level || '').trim();
+        const courseLevelFull = rawLevel && !rawLevel.endsWith('00') && rawLevel.length === 1 ? `${rawLevel}00` : rawLevel;
+        const isSameLevel = courseLevelFull === studentLevelNorm;
         const isGeneral = !c.department || c.department.trim() === '' || c.department.toLowerCase() === 'general';
         const isSameDept = c.department?.toLowerCase() === studentDept.toLowerCase();
         return isSameLevel && (isGeneral || isSameDept);
@@ -229,7 +244,7 @@ export default function StudyTimetable() {
 
     checkRecommendedAvailability();
 
-  }, [profile, user, systemConfig, studentLevel, studentDept]);
+  }, [profile, user, activeSystemConfig, studentLevel, studentDept]);
 
   // Load admin recommended timetable grid whenever target admin level or dept changes
   useEffect(() => {
@@ -388,14 +403,19 @@ export default function StudyTimetable() {
   };
 
   const handleClearAll = (isAdminGrid = false) => {
-    if (window.confirm("Are you sure you want to clear the entire timetable?")) {
-      if (isAdminGrid) {
-        setAdminTimetable(createEmptyTimetable(adminBlockSize));
-      } else {
-        setTimetable(createEmptyTimetable(blockSize));
-      }
-      toast.success("Timetable cleared");
-    }
+    setConfirmModal({
+      title: 'Clear Timetable',
+      description: 'Are you sure you want to clear the entire timetable?',
+      confirmLabel: 'Clear Timetable',
+      onConfirm: () => {
+        if (isAdminGrid) {
+          setAdminTimetable(createEmptyTimetable(adminBlockSize));
+        } else {
+          setTimetable(createEmptyTimetable(blockSize));
+        }
+        toast.success("Timetable cleared");
+      },
+    });
   };
 
   // Saved to cloud durably
@@ -429,13 +449,18 @@ export default function StudyTimetable() {
       if (recSnap.exists()) {
         const data = recSnap.data();
         if (data.grid) {
-          if (window.confirm("Applying the recommended timetable will overwrite your current draft. Do you wish to continue?")) {
-            if (data.blockSize) {
-              setBlockSize(data.blockSize);
-            }
-            setTimetable(data.grid);
-            toast.success(`Successfully loaded Recommended Timetable for ${studentDept} (${studentLevel} Level)`);
-          }
+          setConfirmModal({
+            title: 'Apply Recommended Timetable',
+            description: 'Applying the recommended timetable will overwrite your current draft. Do you wish to continue?',
+            confirmLabel: 'Overwrite & Apply',
+            onConfirm: () => {
+              if (data.blockSize) {
+                setBlockSize(data.blockSize);
+              }
+              setTimetable(data.grid);
+              toast.success(`Successfully loaded Recommended Timetable for ${studentDept} (${studentLevel} Level)`);
+            },
+          });
         } else {
           toast.error("The recommended template has an empty or corrupt layout.");
         }
@@ -1052,10 +1077,15 @@ export default function StudyTimetable() {
               <Select 
                 value={adminBlockSize} 
                 onValueChange={(val: '20min' | '30min' | '1hr') => {
-                  if (window.confirm("Changing the block spacing will instantly reset the design grid to adapt to the new layout slots. Proceed?")) {
-                    setAdminBlockSize(val);
-                    setAdminTimetable(createEmptyTimetable(val));
-                  }
+                  setConfirmModal({
+                    title: 'Change Block Spacing',
+                    description: 'Changing the block spacing will instantly reset the design grid to adapt to the new layout slots. Proceed?',
+                    confirmLabel: 'Reset & Switch',
+                    onConfirm: () => {
+                      setAdminBlockSize(val);
+                      setAdminTimetable(createEmptyTimetable(val));
+                    },
+                  });
                 }}
               >
                 <SelectTrigger className="bg-white border-amber-500/20 text-xs text-amber-950">
@@ -1212,6 +1242,28 @@ export default function StudyTimetable() {
           </div>
         </div>
       )}
+
+      <Dialog open={!!confirmModal} onOpenChange={(open) => !open && setConfirmModal(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{confirmModal?.title}</DialogTitle>
+            <DialogDescription>{confirmModal?.description}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setConfirmModal(null)}>Cancel</Button>
+            <Button
+              variant="destructive"
+              onClick={() => {
+                const action = confirmModal?.onConfirm;
+                setConfirmModal(null);
+                action?.();
+              }}
+            >
+              {confirmModal?.confirmLabel || 'Confirm'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

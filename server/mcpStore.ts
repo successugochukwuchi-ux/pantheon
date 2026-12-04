@@ -14,8 +14,7 @@ import {
   where,
   serverTimestamp,
 } from 'firebase/firestore';
-import { signInAnonymously } from 'firebase/auth';
-import { serverDb, serverAuth } from './firebaseServer.js';
+import { serverDb, ensureServerFirestoreAuth as ensureFirebaseServerAuth } from './firebaseServer.js';
 import type {
   Course,
   Discipline,
@@ -68,13 +67,7 @@ function getFirebaseWebConfig(): { apiKey?: string; projectId?: string } {
 }
 
 export async function ensureServerFirestoreAuth(): Promise<void> {
-  if (!serverAuth.currentUser) {
-    try {
-      await signInAnonymously(serverAuth);
-    } catch (err: any) {
-      console.warn('[MCPStore] Anonymous server auth warning:', err?.message || err);
-    }
-  }
+  await ensureFirebaseServerAuth();
 }
 
 export function normalizeCampus(val?: string | null): string {
@@ -170,6 +163,51 @@ export async function verifyFirebaseIdToken(
   }
 
   throw new Error('Firebase Web API key is unavailable for ID token verification.');
+}
+
+export interface AuthenticatedUserContext {
+  uid: string;
+  email: string;
+  username: string;
+  studentId: string;
+  level: string;
+  isVendor: boolean;
+  isAdmin: boolean;
+  isOverseer: boolean;
+  isVendorOrAdmin: boolean;
+  campus: string;
+}
+
+export async function resolveUserContextFromFirebaseIdToken(
+  idToken: string
+): Promise<AuthenticatedUserContext> {
+  const verified = await verifyFirebaseIdToken(idToken);
+  await ensureServerFirestoreAuth();
+  const userSnap = await getDoc(doc(serverDb, 'users', verified.uid));
+  if (!userSnap.exists()) {
+    throw new Error('User profile was not found.');
+  }
+  const profile = userSnap.data() as UserProfile;
+  if (profile.isBanned) {
+    throw new Error('Account has been suspended.');
+  }
+  const emailLower = (verified.email || profile.email || '').toLowerCase().trim();
+  const levelStr = String(profile.level || '1').trim();
+  const isOverseer = levelStr === '5' || emailLower === OVERSEER_EMAIL;
+  const isAdmin = levelStr === '4' || isOverseer;
+  const isVendor = levelStr === '3';
+  return {
+    uid: verified.uid,
+    email: verified.email || profile.email || '',
+    username: profile.username || profile.email || verified.uid,
+    studentId: String(profile.studentId || ''),
+    level: isOverseer ? '5' : levelStr,
+    isVendor,
+    isAdmin,
+    isOverseer,
+    isVendorOrAdmin: isVendor || isAdmin,
+    campus: normalizeCampus(profile.At),
+  };
 }
 
 export async function resolveAdminContextFromFirebaseIdToken(

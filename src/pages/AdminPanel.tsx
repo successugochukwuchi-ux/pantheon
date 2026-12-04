@@ -159,6 +159,42 @@ const safeCompareStrings = (aStr: any, bStr: any, descending = false): number =>
   return descending ? strB.localeCompare(strA) : strA.localeCompare(strB);
 };
 
+const generateSecure12DigitPin = (): string => {
+  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+    const arr = new Uint32Array(2);
+    const digits: number[] = [];
+    // First digit: 1-9
+    while (digits.length === 0) {
+      window.crypto.getRandomValues(arr);
+      const val = arr[0] % 10;
+      if (val >= 1) digits.push(val);
+    }
+    // Remaining 11 digits: 0-9 (rejection sample to avoid modulo bias: 250 < 256)
+    const byteArr = new Uint8Array(16);
+    while (digits.length < 12) {
+      window.crypto.getRandomValues(byteArr);
+      for (let i = 0; i < byteArr.length && digits.length < 12; i++) {
+        if (byteArr[i] < 250) {
+          digits.push(byteArr[i] % 10);
+        }
+      }
+    }
+    return digits.join('');
+  }
+  return Math.floor(100000000000 + Math.random() * 900000000000).toString();
+};
+
+const commitBatchInChunks = async (
+  operations: Array<(batch: ReturnType<typeof writeBatch>) => void>,
+  chunkSize = 400
+) => {
+  for (let i = 0; i < operations.length; i += chunkSize) {
+    const batch = writeBatch(db);
+    operations.slice(i, i + chunkSize).forEach((op) => op(batch));
+    await batch.commit();
+  }
+};
+
 const safeFormatDate = (val: any, fallback = 'N/A'): string => {
   if (!val) return fallback;
   if (typeof val === 'string') {
@@ -199,6 +235,13 @@ export default function AdminPanel() {
   const [loading, setLoading] = useState(false);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
   const triggerRefresh = () => setRefreshTrigger(prev => prev + 1);
+  const [pendingConfirmDialog, setPendingConfirmDialog] = useState<{
+    title: string;
+    description: string;
+    confirmLabel?: string;
+    destructive?: boolean;
+    onConfirm: () => Promise<void> | void;
+  } | null>(null);
 
   const isLevel5 = profile?.level === '5' || String(profile?.level) === '5' || profile?.email?.toLowerCase() === 'successugochukwuchi@gmail.com' || user?.email?.toLowerCase() === 'successugochukwuchi@gmail.com';
   const isLevel4 = profile?.level === '4' || String(profile?.level) === '4' || isLevel5;
@@ -466,7 +509,7 @@ export default function AdminPanel() {
   useEffect(() => {
     if (!profile) return;
 
-    if (profile.level === '4') {
+    if (isLevel4) {
       // Fetch system configs
       getDoc(doc(db, 'system', 'telegram')).then((snapshot) => {
         if (snapshot.exists()) {
@@ -750,19 +793,25 @@ export default function AdminPanel() {
     }
   };
 
-  const handleDeleteVideoQuestion = async (noteId: string, qId: string) => {
-    if (!confirm('Delete this video question?')) return;
-    try {
-      await deleteDoc(doc(db, `notes/${noteId}/videoQuestions`, qId));
-      toast.success('Video question deleted');
-      triggerRefresh();
-    } catch (error: any) {
-      toast.error(error.message);
-    }
+  const handleDeleteVideoQuestion = (noteId: string, qId: string) => {
+    setPendingConfirmDialog({
+      title: 'Delete Video Question',
+      description: 'Are you sure you want to delete this video question?',
+      confirmLabel: 'Delete Question',
+      destructive: true,
+      onConfirm: async () => {
+        try {
+          await deleteDoc(doc(db, `notes/${noteId}/videoQuestions`, qId));
+          toast.success('Video question deleted');
+          triggerRefresh();
+        } catch (error: any) {
+          toast.error(error.message);
+        }
+      },
+    });
   };
 
-  const handleDeleteVideo = async (noteId: string, bypassConfirm = false) => {
-    if (!bypassConfirm && !confirm('Are you sure you want to delete the video from this note? This will remove it from the video library.')) return;
+  const executeDeleteVideo = async (noteId: string) => {
     setLoading(true);
     try {
       await updateDoc(doc(db, 'notes', noteId), { videoUrl: '' });
@@ -777,6 +826,20 @@ export default function AdminPanel() {
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleDeleteVideo = async (noteId: string, bypassConfirm = false) => {
+    if (bypassConfirm) {
+      await executeDeleteVideo(noteId);
+      return;
+    }
+    setPendingConfirmDialog({
+      title: 'Delete Video',
+      description: 'Are you sure you want to delete the video from this note? This will remove it from the video library.',
+      confirmLabel: 'Delete Video',
+      destructive: true,
+      onConfirm: () => executeDeleteVideo(noteId),
+    });
   };
 
   const handleElevate = async (level: UserLevel) => {
@@ -966,30 +1029,30 @@ export default function AdminPanel() {
     console.log(`Starting deletion for course: ${courseToDelete}`);
     
     try {
-      const batch = writeBatch(db);
+      const deleteOps: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
       
       // 1. Delete associated notes
       const notesQuery = query(collection(db, 'notes'), where('courseId', '==', courseToDelete));
       const notesSnap = await getDocs(notesQuery);
       console.log(`Found ${notesSnap.size} associated notes to delete`);
-      notesSnap.docs.forEach(d => batch.delete(d.ref));
+      notesSnap.docs.forEach(d => deleteOps.push((batch) => batch.delete(d.ref)));
       
       // 2. Delete associated question sheets
       const sheetsQuery = query(collection(db, 'questionSheets'), where('courseId', '==', courseToDelete));
       const sheetsSnap = await getDocs(sheetsQuery);
       console.log(`Found ${sheetsSnap.size} associated question sheets to delete`);
-      sheetsSnap.docs.forEach(d => batch.delete(d.ref));
+      sheetsSnap.docs.forEach(d => deleteOps.push((batch) => batch.delete(d.ref)));
       
       // 3. Delete associated questions (they have courseId too)
       const questionsQuery = query(collection(db, 'questions'), where('courseId', '==', courseToDelete));
       const questionsSnap = await getDocs(questionsQuery);
       console.log(`Found ${questionsSnap.size} associated questions to delete`);
-      questionsSnap.docs.forEach(d => batch.delete(d.ref));
+      questionsSnap.docs.forEach(d => deleteOps.push((batch) => batch.delete(d.ref)));
       
       // 4. Finally delete the course itself
-      batch.delete(doc(db, 'courses', courseToDelete));
+      deleteOps.push((batch) => batch.delete(doc(db, 'courses', courseToDelete)));
       
-      await batch.commit();
+      await commitBatchInChunks(deleteOps);
       console.log("Cascading deletion completed successfully");
 
       // Update system stats trackers
@@ -1191,9 +1254,7 @@ export default function AdminPanel() {
         const q = query(collection(db, 'questions'), where('sheetId', '==', sheetToDelete));
         const snap = await getDocs(q);
         if (snap.docs.length > 0) {
-          const batch = writeBatch(db);
-          snap.docs.forEach(d => batch.delete(d.ref));
-          await batch.commit();
+          await commitBatchInChunks(snap.docs.map(d => (batch) => batch.delete(d.ref)));
         }
       } catch (e) {}
 
@@ -1403,7 +1464,7 @@ export default function AdminPanel() {
       
       let currentOrder = sheetQuestions.length + 1;
       const newQuestionsList: Question[] = [];
-      const batch = writeBatch(db);
+      const legacyOps: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
       
       for (const q of importedQuestions) {
         const qId = `q_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
@@ -1423,7 +1484,7 @@ export default function AdminPanel() {
 
         // Also add to legacy batch as safety
         const docRef = doc(db, 'questions', qId);
-        batch.set(docRef, qObj);
+        legacyOps.push((batch) => batch.set(docRef, qObj));
       }
 
       const combinedQuestions = [...sheetQuestions, ...newQuestionsList];
@@ -1433,9 +1494,9 @@ export default function AdminPanel() {
         questions: combinedQuestions
       });
 
-      // Commit legacy batch safety
+      // Commit legacy batch safety in <= 400 chunks
       try {
-        await batch.commit();
+        await commitBatchInChunks(legacyOps);
       } catch (e) {}
 
       // Update state immediately
@@ -1569,17 +1630,16 @@ export default function AdminPanel() {
         return;
       }
       
-      const batch = writeBatch(db);
-      for (const q of importedQuestions) {
-        const docRef = doc(collection(db, `notes/${selectedVideoNote.id}/videoQuestions`));
-        batch.set(docRef, {
-          ...q,
-          noteId: selectedVideoNote.id,
-          createdAt: new Date().toISOString()
-        });
-      }
-      
-      await batch.commit();
+      await commitBatchInChunks(
+        importedQuestions.map((q) => (batch) => {
+          const docRef = doc(collection(db, `notes/${selectedVideoNote.id}/videoQuestions`));
+          batch.set(docRef, {
+            ...q,
+            noteId: selectedVideoNote.id,
+            createdAt: new Date().toISOString()
+          });
+        })
+      );
       toast.success(`Imported ${importedQuestions.length} video questions successfully`, { id: toastId });
     } catch (error: any) {
       toast.error(`Import failed: ${error.message}`, { id: toastId });
@@ -1668,7 +1728,7 @@ export default function AdminPanel() {
       toast.error('Cannot generate pins when no semester is active');
       return;
     }
-    const pin = Math.floor(100000000000 + Math.random() * 900000000000).toString();
+    const pin = generateSecure12DigitPin();
     const path = `activationCodes/${pin}`;
     const creatorId = profile?.studentId || 'N/A';
     const creatorAt = (profile?.At || 'futo').toLowerCase().trim();
@@ -1865,23 +1925,19 @@ export default function AdminPanel() {
     
     setLoading(true);
     try {
-      const batch = writeBatch(db);
-      // Firebase batch limit is 500. For safety, we only clear the first 450 if more exist.
-      const pinsToProcess = pinsToClear.slice(0, 450);
-      pinsToProcess.forEach(pin => {
-        batch.delete(doc(db, 'activationCodes', pin.id));
-      });
-      await batch.commit();
+      await commitBatchInChunks(
+        pinsToClear.map(pin => (batch) => batch.delete(doc(db, 'activationCodes', pin.id)))
+      );
 
       // Update system stats
-      await updateStatCount('totalUsedPins', -pinsToProcess.length);
+      await updateStatCount('totalUsedPins', -pinsToClear.length);
 
       // Send Telegram alert for cleared history pins
       const clearAlert = 
         `<b>🗑️ ALERT: ACTIVATION PINS DELETED (HISTORY CLEAR)</b>\n\n` +
         `<b>Source:</b> {source}\n` +
         `<b>Time of Deletion:</b> ${new Date().toLocaleString()}\n` +
-        `<b>Pins Deleted:</b> ${pinsToProcess.length}\n` +
+        `<b>Pins Deleted:</b> ${pinsToClear.length}\n` +
         `<b>Deleted By Student ID:</b> ${profile?.studentId || 'N/A'}`;
       await sendTelegramAlert(clearAlert);
 
@@ -1918,7 +1974,7 @@ export default function AdminPanel() {
       const creatorId = profile?.studentId || 'Admin';
       const creatorAt = (profile?.At || 'futo').toLowerCase().trim();
       for (let i = 0; i < bulkCount; i++) {
-        const pin = Math.floor(100000000000 + Math.random() * 900000000000).toString();
+        const pin = generateSecure12DigitPin();
         // Determine whether this pin is PLUS or Standard based on includePlus and plusCount
         const type = bulkIncludePlus && i < bulkPlusCount ? 'plus' : 'standard';
         
@@ -2015,17 +2071,16 @@ export default function AdminPanel() {
       const numPlus = pinsToTransfer.filter(p => p.type === 'plus').length;
       const numStandard = pinsToTransfer.filter(p => p.type === 'standard').length;
       
-      // Perform batch update to assign selected pins to this Level 3 Vendor
-      const batch = writeBatch(db);
-      selectedPinIds.forEach(id => {
-        batch.update(doc(db, 'activationCodes', id), {
-          assignedTo: vendorUid,
-          assignedToStudentId: transferStudentId.trim(),
-          owner: transferStudentId.trim()
-        });
-      });
-      
-      await batch.commit();
+      // Perform chunked batch update to assign selected pins to this Level 3 Vendor
+      await commitBatchInChunks(
+        selectedPinIds.map(id => (batch) => {
+          batch.update(doc(db, 'activationCodes', id), {
+            assignedTo: vendorUid,
+            assignedToStudentId: transferStudentId.trim(),
+            owner: transferStudentId.trim()
+          });
+        })
+      );
 
       // Send Telegram alert for transfer
       const senderAt = profile?.At || 'N/A';
@@ -2509,23 +2564,7 @@ export default function AdminPanel() {
     }
   };
 
-  const handleShiftLevels = async () => {
-    if (!user || !isLevel4) return;
-    
-    const isLevel4Only = profile?.level === '4' && !isLevel5;
-    
-    if (isLevel4Only && !profile?.At) {
-      toast.error("You are not associated with any university to shift levels.");
-      return;
-    }
-
-    const confirmMessage = isLevel4Only 
-      ? `Are you sure you want to switch all 100 level students to 200 level within your university (${profile?.At?.toUpperCase()})?`
-      : "Are you sure you want to switch all users with an academicLevel of 100 to 200 across the entire platform?";
-
-    const confirmAction = window.confirm(confirmMessage);
-    if (!confirmAction) return;
-
+  const executeShiftLevels = async (isLevel4Only: boolean) => {
     setShifting(true);
     try {
       let usersQuery;
@@ -2573,6 +2612,29 @@ export default function AdminPanel() {
     } finally {
       setShifting(false);
     }
+  };
+
+  const handleShiftLevels = () => {
+    if (!user || !isLevel4) return;
+    
+    const isLevel4Only = profile?.level === '4' && !isLevel5;
+    
+    if (isLevel4Only && !profile?.At) {
+      toast.error("You are not associated with any university to shift levels.");
+      return;
+    }
+
+    const confirmMessage = isLevel4Only 
+      ? `Are you sure you want to switch all 100 level students to 200 level within your university (${profile?.At?.toUpperCase()})?`
+      : "Are you sure you want to switch all users with an academicLevel of 100 to 200 across the entire platform?";
+
+    setPendingConfirmDialog({
+      title: 'Switch 100 Level Students to 200 Level',
+      description: confirmMessage,
+      confirmLabel: 'Proceed with Level Shift',
+      destructive: true,
+      onConfirm: () => executeShiftLevels(isLevel4Only),
+    });
   };
 
   const handleSaveTelegram = async (e: React.FormEvent) => {
@@ -2632,14 +2694,21 @@ export default function AdminPanel() {
     }
   };
 
-  const handleDeleteAnnouncement = async (id: string) => {
-    if (!confirm('Are you sure you want to delete this announcement?')) return;
-    try {
-      await deleteDoc(doc(db, 'announcements', id));
-      toast.success('Announcement deleted');
-    } catch (error: any) {
-      toast.error(error.message);
-    }
+  const handleDeleteAnnouncement = (id: string) => {
+    setPendingConfirmDialog({
+      title: 'Delete Announcement',
+      description: 'Are you sure you want to delete this announcement?',
+      confirmLabel: 'Delete Announcement',
+      destructive: true,
+      onConfirm: async () => {
+        try {
+          await deleteDoc(doc(db, 'announcements', id));
+          toast.success('Announcement deleted');
+        } catch (error: any) {
+          toast.error(error.message);
+        }
+      },
+    });
   };
 
   const handleVerification = async (request: VerificationRequest, status: 'approved' | 'rejected') => {
@@ -2863,8 +2932,8 @@ export default function AdminPanel() {
             : <AdminOverview courses={courses} notes={notes} questions={questions} unusedPins={unusedPins} usedPins={usedPins} stats={stats} questionSheets={questionSheets} />
         } />
         <Route path="/manual" element={<AdminManual />} />
-        <Route path="/discipline" element={<AdminDiscipline />} />
-        <Route path="/credentials" element={<AdminCredentials />} />
+        <Route path="/discipline" element={isLevel4 ? <AdminDiscipline /> : <Navigate to="/administrator" replace />} />
+        <Route path="/credentials" element={isLevel4 ? <AdminCredentials /> : <Navigate to="/administrator" replace />} />
         <Route path="/mcp" element={isLevel4 ? <AdminMcpPanel courses={courses} notes={notes} questionSheets={questionSheets} updateStatCount={updateStatCount} triggerAcademicUpdateStamp={triggerAcademicUpdateStamp} triggerRefresh={triggerRefresh} /> : <Navigate to="/administrator" replace />} />
         <Route path="/feedback" element={isLevel4 ? <AdminFeedback /> : <Navigate to="/administrator" replace />} />
         <Route path="/devices" element={isLevel4 ? <AdminDevices /> : <Navigate to="/administrator" replace />} />
@@ -2872,7 +2941,7 @@ export default function AdminPanel() {
         <Route path="/overseer" element={isLevel5 ? <OverseerControl /> : <Navigate to="/administrator" replace />} />
         <Route path="/mobile" element={isLevel5 ? <AdminMobileControl /> : <Navigate to="/administrator" replace />} />
         <Route path="/backup" element={isLevel5 ? <AdminBackup /> : <Navigate to="/administrator" replace />} />
-        <Route path="/videos" element={
+        <Route path="/videos" element={isLevel4 ? (
           <div className="space-y-6">
             <Card>
               <CardHeader>
@@ -3257,8 +3326,8 @@ export default function AdminPanel() {
               )}
             </div>
           </div>
-        } />
-        <Route path="/users" element={
+        ) : <Navigate to="/administrator" replace />} />
+        <Route path="/users" element={isLevel4 ? (
           <div className="space-y-6">
             <div className="grid gap-6 md:grid-cols-2">
               <Card>
@@ -3363,9 +3432,9 @@ export default function AdminPanel() {
               </CardContent>
             </Card>
           </div>
-        } />
+        ) : <Navigate to="/administrator" replace />} />
 
-        <Route path="/courses" element={
+        <Route path="/courses" element={isLevel4 ? (
           <div className="space-y-6">
             <Card>
               <CardHeader>
@@ -3600,9 +3669,9 @@ export default function AdminPanel() {
               </DialogContent>
             </Dialog>
           </div>
-        } />
+        ) : <Navigate to="/administrator" replace />} />
 
-        <Route path="/news" element={
+        <Route path="/news" element={isLevel4 ? (
           <div className="space-y-6">
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
               {/* Post News Form Card */}
@@ -3766,9 +3835,9 @@ export default function AdminPanel() {
               </DialogContent>
             </Dialog>
           </div>
-        } />
+        ) : <Navigate to="/administrator" replace />} />
 
-        <Route path="/notes" element={
+        <Route path="/notes" element={isLevel4 ? (
           <div className="space-y-6">
             <Card>
               <CardHeader>
@@ -4176,9 +4245,9 @@ export default function AdminPanel() {
 
 
           </div>
-        } />
+        ) : <Navigate to="/administrator" replace />} />
 
-        <Route path="/questions" element={
+        <Route path="/questions" element={isLevel4 ? (
           <div className="space-y-6">
             {!selectedSheet ? (
               <>
@@ -4571,7 +4640,7 @@ export default function AdminPanel() {
               </DialogContent>
             </Dialog>
           </div>
-        } />
+        ) : <Navigate to="/administrator" replace />} />
 
         <Route path="/pins" element={
           <div className="space-y-6">
@@ -5095,7 +5164,7 @@ export default function AdminPanel() {
           </div>
         } />
 
-        <Route path="/system" element={
+        <Route path="/system" element={isLevel4 ? (
           <div className="space-y-8">
             {/* Header Description */}
             <div className="flex flex-col gap-1 pb-2 border-b">
@@ -5696,9 +5765,9 @@ export default function AdminPanel() {
               </div>
             )}
           </div>
-        } />
+        ) : <Navigate to="/administrator" replace />} />
 
-        <Route path="/notifier" element={
+        <Route path="/notifier" element={isLevel4 ? (
           <div className="space-y-6">
             <Card className="border-primary/20 bg-primary/5">
               <CardHeader>
@@ -5864,9 +5933,31 @@ export default function AdminPanel() {
               </CardContent>
             </Card>
           </div>
-        } />
-        <Route path="/reports" element={<AdminReports />} />
+        ) : <Navigate to="/administrator" replace />} />
+        <Route path="/reports" element={isLevel4 ? <AdminReports /> : <Navigate to="/administrator" replace />} />
       </Routes>
+
+      <Dialog open={!!pendingConfirmDialog} onOpenChange={(open) => !open && setPendingConfirmDialog(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{pendingConfirmDialog?.title}</DialogTitle>
+            <DialogDescription>{pendingConfirmDialog?.description}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setPendingConfirmDialog(null)}>Cancel</Button>
+            <Button
+              variant={pendingConfirmDialog?.destructive ? 'destructive' : 'default'}
+              onClick={async () => {
+                const action = pendingConfirmDialog?.onConfirm;
+                setPendingConfirmDialog(null);
+                if (action) await action();
+              }}
+            >
+              {pendingConfirmDialog?.confirmLabel || 'Confirm'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

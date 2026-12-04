@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { collection, addDoc, query, where, getDocs } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
@@ -10,24 +11,24 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '.
 import { Badge } from '../components/ui/badge';
 import { toast } from 'sonner';
 import { Timer, HelpCircle, CheckCircle2, XCircle, ArrowRight, ArrowLeft, RotateCcw, Play, X, Lock } from 'lucide-react';
-import { Course, Question, CBTSession, QuestionSheet } from '../types';
+import { Course, Question, QuestionSheet } from '../types';
 import { motion, AnimatePresence } from 'motion/react';
 import ReactMarkdown from 'react-markdown';
 import remarkMath from 'remark-math';
-import rehypeKatex from 'rehype-katex';
-import rehypeRaw from 'rehype-raw';
 import remarkGfm from 'remark-gfm';
 import 'katex/dist/katex.min.css';
 import { useTitle } from '../hooks/useTitle';
 import { ScientificCalculator } from '../components/ScientificCalculator';
 import { AIAssistant } from '../components/AIAssistant';
-import { SafeMathRenderer, prepareMarkdownMath } from '../components/SafeMathRenderer';
-import { customPlxComponents } from '../components/MathMarkdown';
+import { prepareMarkdownMath } from '../components/SafeMathRenderer';
+import { customPlxComponents, SAFE_REHYPE_PLUGINS } from '../components/MathMarkdown';
+import { fisherYatesShuffle } from '../lib/utils';
 
 import { getFilteredCoursesForStudent } from '../lib/courseFilter';
 
 export default function CBTPractice() {
   useTitle('CBT Practice');
+  const navigate = useNavigate();
   const { user, profile, systemConfig } = useAuth();
   const [courses, setCourses] = useState<Course[]>([]);
   const [sheets, setSheets] = useState<QuestionSheet[]>([]);
@@ -102,7 +103,7 @@ export default function CBTPractice() {
     getDocs(q).then((snapshot) => {
       const allSheets = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as QuestionSheet));
       
-      const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4';
+      const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4' && profile?.level !== '5';
       if (isUnactivatedStudent) {
         // Sort oldest first (ascending)
         const sortedByYearAsc = [...allSheets].sort((a, b) => a.year.localeCompare(b.year));
@@ -135,7 +136,7 @@ export default function CBTPractice() {
       // 1. Primary: Collect questions from embedded questions array (0 extra reads!)
       const embeddedQuestions = sheets.flatMap(s => (s.questions || []));
       if (embeddedQuestions.length > 0) {
-        pool = embeddedQuestions.sort(() => Math.random() - 0.5).slice(0, numQuestions);
+        pool = fisherYatesShuffle(embeddedQuestions).slice(0, numQuestions);
       } else {
         // Fallback: Query legacy questions collection if unmigrated
         const allSheetsQuestions = await Promise.all(
@@ -145,7 +146,7 @@ export default function CBTPractice() {
             return snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as Question));
           })
         );
-        pool = allSheetsQuestions.flat().sort(() => Math.random() - 0.5).slice(0, numQuestions);
+        pool = fisherYatesShuffle(allSheetsQuestions.flat()).slice(0, numQuestions);
       }
 
       if (pool.length === 0) {
@@ -167,28 +168,20 @@ export default function CBTPractice() {
     }
   };
 
-  // Timer logic
+  // Timer tick logic without recreating interval every second
   useEffect(() => {
-    if (testStarted && isTimed && timeLeft > 0 && !testCompleted) {
-      const timer = setInterval(() => {
-        setTimeLeft(prev => {
-          if (prev <= 1) {
-            clearInterval(timer);
-            handleFinishTest();
-            return 0;
-          }
-          return prev - 1;
-        });
-      }, 1000);
-      return () => clearInterval(timer);
-    }
-  }, [testStarted, isTimed, timeLeft, testCompleted]);
+    if (!testStarted || !isTimed || testCompleted) return;
+    const timer = setInterval(() => {
+      setTimeLeft(prev => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [testStarted, isTimed, testCompleted]);
 
   // Randomize options for each question
   const randomizedQuestionsList = useMemo(() => {
     return questions.map(q => {
-      const allOptions = [q.correctAnswer, ...q.incorrectAnswers];
-      return { ...q, options: allOptions.sort(() => Math.random() - 0.5) };
+      const allOptions = [q.correctAnswer, ...(q.incorrectAnswers || [])];
+      return { ...q, options: fisherYatesShuffle(allOptions) };
     });
   }, [questions, testStarted]);
 
@@ -196,11 +189,15 @@ export default function CBTPractice() {
     setUserAnswers(prev => ({ ...prev, [questionId]: answer }));
   };
 
-  const handleFinishTest = async () => {
+  const userAnswersRef = useRef(userAnswers);
+  userAnswersRef.current = userAnswers;
+
+  const handleFinishTest = useCallback(async () => {
     setTestCompleted(true);
+    const currentAnswers = userAnswersRef.current;
     let score = 0;
     questions.forEach(q => {
-      if (userAnswers[q.id] === q.correctAnswer) score++;
+      if (currentAnswers[q.id] === q.correctAnswer) score++;
     });
 
     if (user) {
@@ -210,7 +207,7 @@ export default function CBTPractice() {
           courseId: selectedCourseId,
           score,
           totalQuestions: questions.length,
-          timeSpent: isTimed ? (duration * 60 - timeLeft) : 0,
+          timeSpent: isTimed ? Math.max(0, duration * 60 - timeLeft) : 0,
           isTimed,
           duration: isTimed ? duration : 0,
           completedAt: new Date().toISOString()
@@ -219,7 +216,13 @@ export default function CBTPractice() {
         console.error('Error saving session:', error);
       }
     }
-  };
+  }, [questions, user, selectedCourseId, isTimed, duration, timeLeft]);
+
+  useEffect(() => {
+    if (testStarted && isTimed && timeLeft === 0 && !testCompleted) {
+      handleFinishTest();
+    }
+  }, [testStarted, isTimed, timeLeft, testCompleted, handleFinishTest]);
 
   const formatTime = (seconds: number) => {
     const mins = Math.floor(seconds / 60);
@@ -227,7 +230,7 @@ export default function CBTPractice() {
     return `${mins}:${secs.toString().padStart(2, '0')}`;
   };
 
-  const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4';
+  const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4' && profile?.level !== '5';
 
   if (loading && !testStarted) {
     return <div className="flex items-center justify-center min-h-[400px]">Loading...</div>;
@@ -247,7 +250,7 @@ export default function CBTPractice() {
               <p className="font-bold">Free Preview Mode</p>
               <p className="text-muted-foreground text-xs mt-0.5">You can only run simulations on the oldest past question sheet. Activate your account to unlock all years and unlimited CBT configurations.</p>
             </div>
-            <Button size="sm" variant="outline" className="border-amber-500/30 text-amber-600 hover:bg-amber-500/20 shrink-0" onClick={() => window.location.href = '/activate'}>
+            <Button size="sm" variant="outline" className="border-amber-500/30 text-amber-600 hover:bg-amber-500/20 shrink-0" onClick={() => navigate('/activate')}>
               Unlock All
             </Button>
           </div>
@@ -306,7 +309,7 @@ export default function CBTPractice() {
 
   if (testCompleted) {
     const score = questions.reduce((acc, q) => acc + (userAnswers[q.id] === q.correctAnswer ? 1 : 0), 0);
-    const percentage = Math.round((score / questions.length) * 100);
+    const percentage = questions.length > 0 ? Math.round((score / questions.length) * 100) : 0;
 
     return (
       <div className="max-w-3xl mx-auto space-y-8">
@@ -334,7 +337,7 @@ export default function CBTPractice() {
                   <CardHeader className="pb-3">
                     <div className="flex items-start justify-between gap-4">
                       <div className="prose dark:prose-invert font-medium max-w-none">
-                        <ReactMarkdown remarkPlugins={[remarkMath, remarkGfm]} rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}>
+                        <ReactMarkdown remarkPlugins={[remarkMath, remarkGfm]} rehypePlugins={SAFE_REHYPE_PLUGINS}>
                           {prepareMarkdownMath(`${i + 1}. ${q.text || (q as any).question || ''}`)}
                         </ReactMarkdown>
                       </div>
@@ -352,7 +355,7 @@ export default function CBTPractice() {
                         <div className="prose dark:prose-invert max-w-none text-current">
                           <ReactMarkdown
                             remarkPlugins={[remarkMath, remarkGfm]}
-                            rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                            rehypePlugins={SAFE_REHYPE_PLUGINS}
                             components={customPlxComponents}
                           >
                             {prepareMarkdownMath(userAnswers[q.id] || 'Not answered')}
@@ -365,7 +368,7 @@ export default function CBTPractice() {
                           <div className="prose dark:prose-invert max-w-none text-current">
                             <ReactMarkdown
                               remarkPlugins={[remarkMath, remarkGfm]}
-                              rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                              rehypePlugins={SAFE_REHYPE_PLUGINS}
                               components={customPlxComponents}
                             >
                               {prepareMarkdownMath(q.correctAnswer)}
@@ -380,7 +383,7 @@ export default function CBTPractice() {
                           <strong className="not-italic text-foreground block mb-1">Explanation:</strong>
                           <ReactMarkdown
                             remarkPlugins={[remarkMath, remarkGfm]}
-                            rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                            rehypePlugins={SAFE_REHYPE_PLUGINS}
                             components={customPlxComponents}
                           >
                             {prepareMarkdownMath(q.explanation)}
@@ -393,12 +396,12 @@ export default function CBTPractice() {
               ))}
             </div>
           </CardContent>
-          <Footer className="flex gap-4 p-8 border-t">
+          <CardFooter className="flex gap-4 p-8 border-t">
             <Button variant="outline" className="flex-1" onClick={() => setTestStarted(false)}>
               <RotateCcw className="mr-2 h-4 w-4" /> Reset Simulation
             </Button>
             <Button className="flex-1" onClick={handleStartTest}>Retry</Button>
-          </Footer>
+          </CardFooter>
         </Card>
       </div>
     );
@@ -475,7 +478,7 @@ export default function CBTPractice() {
                 <div className="py-4">
                   <ReactMarkdown
                     remarkPlugins={[remarkMath, remarkGfm]}
-                    rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                    rehypePlugins={SAFE_REHYPE_PLUGINS}
                     components={customPlxComponents}
                   >
                     {prepareMarkdownMath(currentQuestion.text || (currentQuestion as any).question || '')}
@@ -499,12 +502,12 @@ export default function CBTPractice() {
                       ? 'bg-primary text-primary-foreground' 
                       : 'bg-muted text-muted-foreground group-hover:bg-primary/20 group-hover:text-primary'
                   }`}>
-                    {optionLabels[idx]}
+                    {optionLabels[idx] || String.fromCharCode(65 + idx)}
                   </span>
                   <span className="font-semibold text-lg flex-1">
                     <ReactMarkdown
                       remarkPlugins={[remarkMath, remarkGfm]}
-                      rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                      rehypePlugins={SAFE_REHYPE_PLUGINS}
                       components={customPlxComponents}
                     >
                       {prepareMarkdownMath(option)}
@@ -566,6 +569,3 @@ export default function CBTPractice() {
   );
 }
 
-function Footer({ children, className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
-  return <div className={className} {...props}>{children}</div>;
-}

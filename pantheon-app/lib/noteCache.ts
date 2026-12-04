@@ -58,6 +58,46 @@ export function sortNotesAlphabetically<T extends { title?: string; id?: string 
   });
 }
 
+export function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw || typeof raw !== 'string') return fallback;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed === undefined || parsed === null ? fallback : (parsed as T);
+  } catch {
+    return fallback;
+  }
+}
+
+export function fisherYatesShuffle<T>(arr: readonly T[]): T[] {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+export function deterministicShuffle<T>(arr: readonly T[], seed: string): T[] {
+  const copy = [...arr];
+  let h = 2166136261 >>> 0;
+  const s = String(seed || 'default');
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  const rand = () => {
+    h = (h + 0x6D2B79F5) | 0;
+    let t = Math.imul(h ^ (h >>> 15), 1 | h);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
 export function getCachedCoursesSync(cacheKey: string): CachedCourse[] | null {
   return courseListMemoryCache.get(cacheKey) || null;
 }

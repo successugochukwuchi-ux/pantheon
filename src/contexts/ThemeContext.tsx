@@ -18,13 +18,20 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   });
 
   const [customColors, setCustomColors] = useState<Record<string, string>>(() => {
-    const saved = localStorage.getItem('colearn-custom-colors');
-    return saved ? JSON.parse(saved) : {
+    const defaults = {
       primary: '#000000',
       background: '#ffffff',
       foreground: '#000000',
       accent: '#f1f5f9'
     };
+    try {
+      const saved = localStorage.getItem('colearn-custom-colors');
+      if (!saved) return defaults;
+      const parsed = JSON.parse(saved);
+      return parsed && typeof parsed === 'object' ? parsed : defaults;
+    } catch {
+      return defaults;
+    }
   });
 
   useEffect(() => {

@@ -39,19 +39,19 @@ export async function downloadAndCompressImage(url: string, timeoutMs = 8000): P
         timer = setTimeout(() => resolve(null), timeoutMs);
       });
 
-      const res = await Promise.race([downloadPromise, timeoutPromise]);
-      clearTimeout(timer);
-
-      if (res && (res as any).status === 200) {
-        const base64Data = await FileSystem.readAsStringAsync(tempPath, {
-          encoding: FileSystem.EncodingType.Base64,
-        });
-        // Clean up temporary file
-        FileSystem.deleteAsync(tempPath, { idempotent: true }).catch(() => {});
-
-        if (base64Data && base64Data.length > 50) {
-          return `data:image/jpeg;base64,${base64Data}`;
+      try {
+        const res = await Promise.race([downloadPromise, timeoutPromise]);
+        if (res && (res as any).status === 200) {
+          const base64Data = await FileSystem.readAsStringAsync(tempPath, {
+            encoding: FileSystem.EncodingType.Base64,
+          });
+          if (base64Data && base64Data.length > 50) {
+            return `data:image/jpeg;base64,${base64Data}`;
+          }
         }
+      } finally {
+        clearTimeout(timer);
+        FileSystem.deleteAsync(tempPath, { idempotent: true }).catch(() => {});
       }
     }
   } catch (fsErr) {

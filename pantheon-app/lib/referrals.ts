@@ -107,12 +107,12 @@ export async function checkAndUpgradeReferrerMobile(
     const referredSnap = await getDocs(
       query(
         collection(db, 'users'),
-        where('referredBy', '==', referredByUid),
-        where('isActivated', '==', true)
+        where('referredBy', '==', referredByUid)
       )
     );
 
-    const activatedCount = referredSnap.docs.filter((d) => d.id !== newlyActivatedUid).length + 1;
+    const activatedCount =
+      referredSnap.docs.filter((d) => d.data().isActivated === true && d.id !== newlyActivatedUid).length + 1;
     if (activatedCount >= threshold) {
       await updateDoc(referrerRef, { level: '2' });
       return true;

@@ -1,5 +1,6 @@
+import crypto from 'crypto';
 import { doc, getDoc, setDoc, updateDoc, collection, query, where, getDocs, writeBatch } from 'firebase/firestore';
-import { serverDb } from './firebaseServer.js';
+import { serverDb, ensureServerFirestoreAuth, getFirebaseProjectConfig } from './firebaseServer.js';
 
 export interface TakanoConfig {
   bankName: string;
@@ -62,15 +63,15 @@ export interface UnmatchedCredit {
 
 const DEFAULT_CONFIG: TakanoConfig = {
   bankName: process.env.DEFAULT_BANK_NAME || 'PalmPay',
-  accountNumber: process.env.DEFAULT_ACCOUNT_NUMBER || '8123456789',
+  accountNumber: process.env.DEFAULT_ACCOUNT_NUMBER || '',
   accountName: process.env.DEFAULT_ACCOUNT_NAME || 'Takano Activation Pins Ltd',
   imapHost: process.env.IMAP_HOST || 'imap.gmail.com',
   imapPort: Number(process.env.IMAP_PORT) || 993,
-  imapUser: process.env.IMAP_USER || 'successugochukwuchi@gmail.com',
-  imapPassword: (process.env.IMAP_PASSWORD || 'vgvvugojqnqpcfme').replace(/\s+/g, ''),
-  targetSender: process.env.TARGET_SENDER || 'successcugo@gmail.com',
+  imapUser: process.env.IMAP_USER || '',
+  imapPassword: (process.env.IMAP_PASSWORD || '').replace(/\s+/g, ''),
+  targetSender: process.env.TARGET_SENDER || '',
   llmBaseUrl: process.env.LLM_BASE_URL || 'https://api.xkiro.com/v1',
-  llmApiKey: process.env.LLM_API_KEY || 'sk-xt-8efce7fdc46238b3456fafcf36713ce45ff83a0a52df9581',
+  llmApiKey: process.env.LLM_API_KEY || '',
   llmModel: process.env.LLM_MODEL || 'qwen/qwen3.8-omni-flash:free',
   renderBackendUrl: 'https://colearn-backend-tzo9.onrender.com',
   scannerEnabled: true,
@@ -86,9 +87,10 @@ class TakanoStore {
   private recentUnmatchedCredits: UnmatchedCredit[] = [];
   private isConfigLoaded = false;
   private orderListeners: TakanoOrderListener[] = [];
+  public readonly readyPromise: Promise<void>;
 
   constructor() {
-    this.init();
+    this.readyPromise = this.init();
   }
 
   public onOrderEvent(listener: TakanoOrderListener): () => void {
@@ -125,39 +127,83 @@ class TakanoStore {
   }
 
   private async init() {
+    await ensureServerFirestoreAuth();
     await this.loadConfig();
     await this.loadActiveOrdersFromFirestore();
   }
 
   public async loadConfig(): Promise<TakanoConfig> {
     try {
+      await ensureServerFirestoreAuth();
       const snap = await getDoc(doc(serverDb, 'system', 'takano_pay'));
       if (snap.exists()) {
         const data = snap.data();
         this.config = {
           ...DEFAULT_CONFIG,
           ...data,
-          imapPassword: (data.imapPassword || DEFAULT_CONFIG.imapPassword).replace(/\s+/g, ''),
+          imapPassword: (data.imapPassword || DEFAULT_CONFIG.imapPassword || '').replace(/\s+/g, ''),
+          llmApiKey: String(data.llmApiKey || DEFAULT_CONFIG.llmApiKey || '').trim(),
         };
-      } else {
-        // Save initial default configuration to Firestore
-        await setDoc(doc(serverDb, 'system', 'takano_pay'), DEFAULT_CONFIG, { merge: true });
       }
       this.isConfigLoaded = true;
     } catch (e) {
-      console.warn('[TakanoStore] Using default config (could not read system/takano_pay):', e);
+      console.warn('[TakanoStore] Using runtime config (could not read system/takano_pay):', e);
     }
     return this.config;
   }
 
-  public async saveConfig(newConfig: Partial<TakanoConfig>): Promise<TakanoConfig> {
+  public async saveConfig(newConfig: Partial<TakanoConfig>, callerIdToken?: string): Promise<Record<string, any>> {
+    const incomingPass = typeof newConfig.imapPassword === 'string' ? newConfig.imapPassword.replace(/\s+/g, '') : '';
+    const incomingKey = typeof newConfig.llmApiKey === 'string' ? newConfig.llmApiKey.trim() : '';
+
+    const sanitizedUpdates: Partial<TakanoConfig> = { ...newConfig };
+    if (!incomingPass || incomingPass.includes('••••')) {
+      delete sanitizedUpdates.imapPassword;
+    } else {
+      sanitizedUpdates.imapPassword = incomingPass;
+    }
+    if (!incomingKey || incomingKey.includes('••••')) {
+      delete sanitizedUpdates.llmApiKey;
+    } else {
+      sanitizedUpdates.llmApiKey = incomingKey;
+    }
+
     this.config = {
       ...this.config,
-      ...newConfig,
-      imapPassword: (newConfig.imapPassword || this.config.imapPassword).replace(/\s+/g, ''),
+      ...sanitizedUpdates,
     };
+
     try {
-      await setDoc(doc(serverDb, 'system', 'takano_pay'), this.config, { merge: true });
+      if (callerIdToken) {
+        const { projectId, firestoreDatabaseId } = getFirebaseProjectConfig();
+        const encodedDb = encodeURIComponent(firestoreDatabaseId || '(default)');
+        const fieldEntries = Object.entries(this.config);
+        const maskParams = fieldEntries
+          .map(([k]) => `updateMask.fieldPaths=${encodeURIComponent(k)}`)
+          .join('&');
+        const fields: Record<string, any> = {};
+        for (const [k, v] of fieldEntries) {
+          if (typeof v === 'boolean') fields[k] = { booleanValue: v };
+          else if (typeof v === 'number' && Number.isFinite(v)) fields[k] = { integerValue: String(Math.round(v)) };
+          else fields[k] = { stringValue: String(v ?? '') };
+        }
+        const restUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodedDb}/documents/system/takano_pay?${maskParams}`;
+        const restRes = await fetch(restUrl, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${callerIdToken}`,
+          },
+          body: JSON.stringify({ fields }),
+        });
+        if (!restRes.ok) {
+          const errTxt = await restRes.text().catch(() => '');
+          throw new Error(`Firestore save failed (${restRes.status}): ${errTxt.slice(0, 150)}`);
+        }
+      } else {
+        await ensureServerFirestoreAuth();
+        await setDoc(doc(serverDb, 'system', 'takano_pay'), this.config, { merge: true });
+      }
       this.addAuditLog({
         source: 'OVERSEER_CONFIG',
         status: 'SUCCESS',
@@ -166,15 +212,34 @@ class TakanoStore {
     } catch (e) {
       console.error('[TakanoStore] Error saving system/takano_pay:', e);
     }
-    return this.config;
+    return this.getAdminSafeConfig();
   }
 
   public getConfig(): TakanoConfig {
     return this.config;
   }
 
+  public getAdminSafeConfig(): Record<string, any> {
+    return {
+      bankName: this.config.bankName,
+      accountNumber: this.config.accountNumber,
+      accountName: this.config.accountName,
+      imapHost: this.config.imapHost,
+      imapPort: this.config.imapPort,
+      imapUser: this.config.imapUser,
+      targetSender: this.config.targetSender,
+      llmBaseUrl: this.config.llmBaseUrl,
+      llmModel: this.config.llmModel,
+      renderBackendUrl: this.config.renderBackendUrl,
+      scannerEnabled: this.config.scannerEnabled,
+      hasImapPassword: Boolean(this.config.imapPassword),
+      hasLlmApiKey: Boolean(this.config.llmApiKey),
+    };
+  }
+
   public async loadActiveOrdersFromFirestore() {
     try {
+      await ensureServerFirestoreAuth();
       const now = Date.now();
       const q = query(collection(serverDb, 'payment_orders'), where('status', '==', 'PENDING'));
       const snap = await getDocs(q);
@@ -241,17 +306,18 @@ class TakanoStore {
     }
 
     if (available.length === 0) {
-      // Force recycle the oldest slot
-      return Math.floor(Math.random() * 599) + 1;
+      // Force recycle a slot using cryptographically random selection
+      return crypto.randomInt(1, 600);
     }
 
-    // Pick a random available slot to prevent predictable increments
-    const randomIndex = Math.floor(Math.random() * available.length);
+    // Pick a cryptographically random available slot to prevent predictable increments
+    const randomIndex = crypto.randomInt(0, available.length);
     return available[randomIndex];
   }
 
   public async getRetailPrices(): Promise<{ standard: number; plus: number }> {
     try {
+      await ensureServerFirestoreAuth();
       const snap = await getDoc(doc(serverDb, 'system', 'config'));
       if (snap.exists()) {
         const data = snap.data();
@@ -281,6 +347,8 @@ class TakanoStore {
       throw new Error('Must specify at least 1 PIN to restock.');
     }
 
+    await this.readyPromise;
+    await ensureServerFirestoreAuth();
     const { standard: stdRetail, plus: plusRetail } = await this.getRetailPrices();
 
     // RESTOCK PRICING RULES:
@@ -298,7 +366,7 @@ class TakanoStore {
     const now = Date.now();
     const createdAt = new Date(now).toISOString();
     const expiresAt = new Date(now + 15 * 60 * 1000).toISOString(); // 15 minutes lock
-    const orderId = `TKNO_${now}_${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
+    const orderId = `TKNO_${now}_${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
     const order: PaymentOrder = {
       id: orderId,
@@ -348,9 +416,11 @@ class TakanoStore {
   }
 
   public async getOrder(orderId: string): Promise<PaymentOrder | null> {
+    await this.readyPromise;
     let order = this.orders.get(orderId);
     if (!order) {
       try {
+        await ensureServerFirestoreAuth();
         const snap = await getDoc(doc(serverDb, 'payment_orders', orderId));
         if (snap.exists()) {
           order = snap.data() as PaymentOrder;
@@ -364,6 +434,8 @@ class TakanoStore {
   }
 
   public async cancelOrder(orderId: string): Promise<boolean> {
+    await this.readyPromise;
+    await ensureServerFirestoreAuth();
     const order = await this.getOrder(orderId);
     if (order && order.status === 'PENDING') {
       order.status = 'CANCELLED';
@@ -426,76 +498,92 @@ class TakanoStore {
     senderName: string,
     verificationMethod: string
   ): Promise<PaymentOrder> {
+    await ensureServerFirestoreAuth();
     const nowStr = new Date().toISOString();
-    const batch = writeBatch(serverDb);
     const generatedPins: { code: string; type: 'standard' | 'plus' }[] = [];
 
     const unitBasePrice = Number((order.baseAmount / (order.totalPins || 1)).toFixed(2));
     const unitExactPrice = Number((order.exactPayableAmount / (order.totalPins || 1)).toFixed(2));
     const targetUni = (order.university || 'futo').toLowerCase().trim();
 
-    // 1. Generate Standard PINs (12-digit format)
+    const pinWrites: Array<{ code: string; data: Record<string, any> }> = [];
+
+    // 1. Generate Standard PINs (12-digit CSPRNG format)
     for (let i = 0; i < order.numStandard; i++) {
-      const code = Math.floor(100000000000 + Math.random() * 900000000000).toString();
+      const code = crypto.randomInt(100000000000, 1000000000000).toString();
       generatedPins.push({ code, type: 'standard' });
-      batch.set(doc(serverDb, 'activationCodes', code), {
+      pinWrites.push({
         code,
-        type: 'standard',
-        isUsed: false,
-        assignedTo: order.vendorId,
-        assignedToStudentId: order.vendorStudentId || '',
-        assignedToName: order.vendorName || 'Vendor',
-        createdBy: order.vendorId,
-        createdAt: nowStr,
-        owner: order.vendorStudentId || order.vendorId,
-        At: targetUni,
-        isBulkRestocked: true,
-        isTakanoPay: true,
-        price: unitBasePrice,
-        unitPrice: unitExactPrice,
-        exactAmountPaid: order.exactPayableAmount,
-        paymentReference: order.id,
-        paymentProvider: 'takano_pay',
-        source: 'takano_pay',
-        orderId: order.id,
-        ratePercentage: order.ratePercentage,
-        payerName: senderName,
-        verificationMethod,
+        data: {
+          code,
+          type: 'standard',
+          isUsed: false,
+          assignedTo: order.vendorId,
+          assignedToStudentId: order.vendorStudentId || '',
+          assignedToName: order.vendorName || 'Vendor',
+          createdBy: order.vendorId,
+          createdAt: nowStr,
+          owner: order.vendorStudentId || order.vendorId,
+          At: targetUni,
+          isBulkRestocked: true,
+          isTakanoPay: true,
+          price: unitBasePrice,
+          unitPrice: unitExactPrice,
+          exactAmountPaid: order.exactPayableAmount,
+          paymentReference: order.id,
+          paymentProvider: 'takano_pay',
+          source: 'takano_pay',
+          orderId: order.id,
+          ratePercentage: order.ratePercentage,
+          payerName: senderName,
+          verificationMethod,
+        },
       });
     }
 
     // 2. Generate PLUS PINs
     for (let i = 0; i < order.numPlus; i++) {
-      const code = Math.floor(100000000000 + Math.random() * 900000000000).toString();
+      const code = crypto.randomInt(100000000000, 1000000000000).toString();
       generatedPins.push({ code, type: 'plus' });
-      batch.set(doc(serverDb, 'activationCodes', code), {
+      pinWrites.push({
         code,
-        type: 'plus',
-        isUsed: false,
-        assignedTo: order.vendorId,
-        assignedToStudentId: order.vendorStudentId || '',
-        assignedToName: order.vendorName || 'Vendor',
-        createdBy: order.vendorId,
-        createdAt: nowStr,
-        owner: order.vendorStudentId || order.vendorId,
-        At: targetUni,
-        isBulkRestocked: true,
-        isTakanoPay: true,
-        price: unitBasePrice,
-        unitPrice: unitExactPrice,
-        exactAmountPaid: order.exactPayableAmount,
-        paymentReference: order.id,
-        paymentProvider: 'takano_pay',
-        source: 'takano_pay',
-        orderId: order.id,
-        ratePercentage: order.ratePercentage,
-        payerName: senderName,
-        verificationMethod,
+        data: {
+          code,
+          type: 'plus',
+          isUsed: false,
+          assignedTo: order.vendorId,
+          assignedToStudentId: order.vendorStudentId || '',
+          assignedToName: order.vendorName || 'Vendor',
+          createdBy: order.vendorId,
+          createdAt: nowStr,
+          owner: order.vendorStudentId || order.vendorId,
+          At: targetUni,
+          isBulkRestocked: true,
+          isTakanoPay: true,
+          price: unitBasePrice,
+          unitPrice: unitExactPrice,
+          exactAmountPaid: order.exactPayableAmount,
+          paymentReference: order.id,
+          paymentProvider: 'takano_pay',
+          source: 'takano_pay',
+          orderId: order.id,
+          ratePercentage: order.ratePercentage,
+          payerName: senderName,
+          verificationMethod,
+        },
       });
     }
 
-    // Commit generated PINs to Firestore
-    await batch.commit();
+    // Commit generated PINs to Firestore in <=450-op chunks
+    const BATCH_LIMIT = 450;
+    for (let i = 0; i < pinWrites.length; i += BATCH_LIMIT) {
+      const batch = writeBatch(serverDb);
+      const chunk = pinWrites.slice(i, i + BATCH_LIMIT);
+      for (const item of chunk) {
+        batch.set(doc(serverDb, 'activationCodes', item.code), item.data);
+      }
+      await batch.commit();
+    }
 
     // 3. Mark Order as PAID & attach PINs
     order.status = 'PAID';

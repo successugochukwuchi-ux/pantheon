@@ -271,8 +271,8 @@ export default function LandingScreen() {
       const unsub = onSnapshot(doc(db, 'system', 'config'), (snap) => {
         if (snap.exists()) {
           const data = snap.data();
-          const std = typeof data.standardPrice === 'number' ? data.standardPrice : (parseInt(data.standardPrice) || 3000);
-          const pls = typeof data.plusPrice === 'number' ? data.plusPrice : (parseInt(data.plusPrice) || 5000);
+          const std = typeof data.standardPrice === 'number' ? data.standardPrice : (parseInt(String(data.standardPrice), 10) || 3000);
+          const pls = typeof data.plusPrice === 'number' ? data.plusPrice : (parseInt(String(data.plusPrice), 10) || 5000);
           setPrices({ standard: std, plus: pls });
         }
       }, (err) => {

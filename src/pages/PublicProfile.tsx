@@ -141,7 +141,7 @@ export default function PublicProfile() {
         }
 
         // Fetch Courses for session display - filter by semester if not admin
-        const isAdminUser = currentProfile?.level === '3' || currentProfile?.level === '4';
+        const isAdminUser = currentProfile?.level === '3' || currentProfile?.level === '4' || currentProfile?.level === '5';
         let courseQ = query(collection(db, 'courses'));
         if (!isAdminUser) {
           if (systemConfig?.currentSemester && systemConfig.currentSemester !== 'none') {
@@ -180,7 +180,7 @@ export default function PublicProfile() {
     };
 
     fetchData();
-  }, [userId]);
+  }, [userId, currentProfile, systemConfig]);
 
   if (loading) {
     return (
@@ -202,7 +202,7 @@ export default function PublicProfile() {
     </div>
   );
 
-  const isAdmin = profile.level === '3' || profile.level === '4';
+  const isAdmin = profile.level === '3' || profile.level === '4' || profile.level === '5';
 
   return (
     <div className="space-y-8">
@@ -216,7 +216,7 @@ export default function PublicProfile() {
           <CardContent className="relative pt-0 flex flex-col items-center text-center">
             <Avatar className="h-24 w-24 border-4 border-background -mt-12 mb-4">
               <AvatarImage src={profile.photoURL || `https://api.dicebear.com/7.x/avataaars/svg?seed=${profile.username}`} />
-              <AvatarFallback>{profile.username?.[0].toUpperCase()}</AvatarFallback>
+              <AvatarFallback>{(profile.username?.[0] || 'U').toUpperCase()}</AvatarFallback>
             </Avatar>
     <div className="space-y-1 mb-6">
       <h2 className="text-2xl font-bold">{profile.username}</h2>
@@ -441,7 +441,7 @@ export default function PublicProfile() {
                 {recentCBT.length > 0 ? (
                   recentCBT.map(session => {
                     const course = courses[session.courseId];
-                    const percentage = Math.round((session.score / session.totalQuestions) * 100);
+                    const percentage = session.totalQuestions > 0 ? Math.round((session.score / session.totalQuestions) * 100) : 0;
                     return (
                       <div key={session.id} className="flex items-center justify-between p-3 rounded-lg bg-muted/30 border">
                         <div className="space-y-0.5">

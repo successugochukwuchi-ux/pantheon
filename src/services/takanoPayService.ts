@@ -1,4 +1,5 @@
 import { getBackendCandidates } from '../lib/backendConfig';
+import { auth } from '../firebase';
 
 export interface TakanoConfigResponse {
   success: boolean;
@@ -80,6 +81,12 @@ export interface AuditLogEntry {
 async function requestWithFallback<T>(path: string, options?: RequestInit): Promise<T> {
   const candidates = getBackendCandidates(path);
   let lastError: any = null;
+  let idToken: string | undefined;
+  try {
+    if (auth.currentUser) {
+      idToken = await auth.currentUser.getIdToken();
+    }
+  } catch {}
 
   for (const url of candidates) {
     try {
@@ -87,6 +94,7 @@ async function requestWithFallback<T>(path: string, options?: RequestInit): Prom
         ...options,
         headers: {
           'Content-Type': 'application/json',
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
           ...(options?.headers || {}),
         },
       });

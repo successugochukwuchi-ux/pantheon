@@ -245,11 +245,12 @@ export default function NotesScreen() {
   // Refresh courses from local SQLite whenever notes screen gains focus
   useFocusEffect(
     useCallback(() => {
+      let active = true;
       try {
         const localCourses = getDownloadedCoursesLocal();
         if (localCourses && localCourses.length > 0) {
           getFilteredCoursesForStudent(localCourses, profile, true, semester).then(filtered => {
-            if (filtered && filtered.length > 0) {
+            if (active && filtered && filtered.length > 0) {
               const sorted = mapAndSort(filtered);
               setCourses(sorted);
               setCachedCourses(cacheKey, sorted);
@@ -257,6 +258,9 @@ export default function NotesScreen() {
           });
         }
       } catch (err) {}
+      return () => {
+        active = false;
+      };
     }, [profile?.department, profile?.academicLevel, semester, cacheKey])
   );
 

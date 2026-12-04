@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate, Link, useSearchParams } from 'react-router-dom';
 import { createUserWithEmailAndPassword, updateProfile } from 'firebase/auth';
-import { doc, setDoc, getDoc, updateDoc, increment, collection, getDocs, query, where } from 'firebase/firestore';
+import { doc, setDoc, getDoc, updateDoc, increment, collection, getDocs } from 'firebase/firestore';
 import { auth, db } from '../firebase';
+import { getBackendCandidates } from '../lib/backendConfig';
 import { formatAuthError } from '../lib/authFeedback';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
@@ -65,7 +66,7 @@ export default function Register() {
   const [uniDropdownOpen, setUniDropdownOpen] = useState(false);
   const [deptDropdownOpen, setDeptDropdownOpen] = useState(false);
 
-  const isPreActivated = searchParams.get('activated') === 'true';
+  const isPreActivated = false;
   const [referralCode, setReferralCode] = useState(() => searchParams.get('ref')?.trim() || '');
 
   useEffect(() => {
@@ -186,10 +187,10 @@ export default function Register() {
       if (validateStep2()) {
         if (accountType === 'vendor') {
           // Vendors skip the academic details page (Step 3) and jump straight to password (Step 4)
-          setDepartment('vendor');
-          setLevel('vendor');
           setStep(4);
         } else {
+          if (department === 'vendor') setDepartment('');
+          if (level === 'vendor') setLevel('100');
           setStep(3);
         }
       }
@@ -237,20 +238,29 @@ export default function Register() {
       const trimmedRef = accountType === 'student' ? referralCode.trim() : '';
       let resolvedReferrerUid: string | null = null;
       if (trimmedRef) {
-        try {
-          const directSnap = await getDoc(doc(db, 'users', trimmedRef));
-          if (directSnap.exists()) {
-            resolvedReferrerUid = directSnap.id;
-          } else {
-            const byStudentSnap = await getDocs(
-              query(collection(db, 'users'), where('studentId', '==', trimmedRef))
-            );
-            if (!byStudentSnap.empty) {
-              resolvedReferrerUid = byStudentSnap.docs[0].id;
+        let lookupCompleted = false;
+        const candidates = getBackendCandidates(`/api/referrals/resolve?code=${encodeURIComponent(trimmedRef)}`);
+        for (const candidateUrl of candidates) {
+          try {
+            const res = await fetch(candidateUrl, { method: 'GET' });
+            if (!res.ok) continue;
+            const ct = res.headers.get('content-type') || '';
+            if (!ct.includes('application/json')) continue;
+            const data = await res.json();
+            if (data && data.success) {
+              lookupCompleted = true;
+              resolvedReferrerUid = data.exists ? (data.referrerUid || null) : null;
+              break;
             }
+          } catch (refLookupErr) {
+            console.warn('Could not resolve referral code via endpoint:', candidateUrl, refLookupErr);
           }
-        } catch (refLookupErr) {
-          console.warn('Could not resolve referral code:', refLookupErr);
+        }
+
+        if (!lookupCompleted) {
+          toast.error('Could not verify referral code right now. Please try again or leave the field blank.');
+          setLoading(false);
+          return;
         }
 
         if (!resolvedReferrerUid) {

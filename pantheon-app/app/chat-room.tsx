@@ -339,10 +339,12 @@ export default function ChatRoomScreen() {
   useEffect(() => {
     if (!activeChatId) return;
 
+    let cancelled = false;
+    let liveLoaded = false;
     const cacheKey = `colearn_chat_msgs_${activeChatId}`;
     AsyncStorage.getItem(cacheKey)
       .then((raw) => {
-        if (!raw) return;
+        if (!raw || cancelled || liveLoaded) return;
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) setMessages(parsed);
       })
@@ -352,6 +354,8 @@ export default function ChatRoomScreen() {
     const q = query(messagesRef, orderBy('createdAt', 'asc'));
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
+      if (cancelled) return;
+      liveLoaded = true;
       const list: Message[] = snapshot.docs.map(d => {
         const data = d.data();
         return {
@@ -371,9 +375,14 @@ export default function ChatRoomScreen() {
       setTimeout(() => {
         flatListRef.current?.scrollToEnd({ animated: true });
       }, 60);
+    }, (err) => {
+      console.error('Messages listener error:', err);
     });
 
-    return () => unsubscribe();
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
   }, [activeChatId]);
 
   // Keep chat pinned to the latest message when keyboard opens or messages grow
@@ -681,7 +690,10 @@ export default function ChatRoomScreen() {
                 style={[s.menuItem, { borderBottomColor: C.border }]}
                 onPress={() => {
                   setMenuOpen(false);
-                  router.push('/add-members');
+                  router.push({
+                    pathname: '/add-members',
+                    params: { existingChatId: activeChatId || '', groupName: chatName },
+                  });
                 }}
               >
                 <Text style={[s.menuItemText, { color: C.ink }]}>+ Add Member</Text>

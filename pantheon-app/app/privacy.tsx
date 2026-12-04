@@ -1,20 +1,20 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import {
   View,
   Text,
   StyleSheet,
   ScrollView,
   TouchableOpacity,
-  Dimensions,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
-import { C, F } from '../components/Theme';
+import { F } from '../components/Theme';
+import { useTheme } from '../context/ThemeContext';
 
-function BackIcon() {
+function BackIcon({ color }: { color: string }) {
   return (
     <View style={{ width: 24, height: 24, justifyContent: 'center' }}>
-      <View style={{ width: 12, height: 12, borderLeftWidth: 2, borderBottomWidth: 2, borderColor: C.ink, transform: [{ rotate: '45deg' }, { translateX: 2 }] }} />
+      <View style={{ width: 12, height: 12, borderLeftWidth: 2, borderBottomWidth: 2, borderColor: color, transform: [{ rotate: '45deg' }, { translateX: 2 }] }} />
     </View>
   );
 }
@@ -30,12 +30,14 @@ function ShieldIcon() {
 
 export default function PrivacyScreen() {
   const router = useRouter();
+  const { colors: C } = useTheme();
+  const s = useMemo(() => createStyles(C), [C]);
 
   return (
     <SafeAreaView style={s.root} edges={['top']}>
       <View style={s.header}>
         <TouchableOpacity onPress={() => router.back()} style={s.backBtn}>
-          <BackIcon />
+          <BackIcon color={C.ink} />
         </TouchableOpacity>
         <Text style={s.headerTitle}>Privacy Policy</Text>
         <View style={{ width: 44 }} />
@@ -55,38 +57,42 @@ export default function PrivacyScreen() {
             number="1" 
             title="Introduction" 
             text="Welcome to COLEARN ('we,' 'our,' or 'us'). We are committed to protecting your privacy and ensuring that your personal information is handled in a safe and responsible manner. This Privacy Policy outlines how we collect, use, disclose, and safeguard your information when you use our platform."
+            s={s}
           />
 
-          <Section number="2" title="Information We Collect">
-            <SubSection title="Personal Information" text="When you register for an account, we collect information such as your name, email address, student ID, and level of study." />
-            <SubSection title="Usage Data" text="We collect information about your interactions with our platform, including courses viewed, CBT scores, and chat messages." />
-            <SubSection title="Authentication Data" text="We use Firebase Authentication to manage your login credentials securely." />
+          <Section number="2" title="Information We Collect" s={s}>
+            <SubSection title="Personal Information" text="When you register for an account, we collect information such as your name, email address, student ID, and level of study." s={s} />
+            <SubSection title="Usage Data" text="We collect information about your interactions with our platform, including courses viewed, CBT scores, and chat messages." s={s} />
+            <SubSection title="Authentication Data" text="We use Firebase Authentication to manage your login credentials securely." s={s} />
           </Section>
 
-          <Section number="3" title="How We Use Your Information">
-            <Bullet point="To provide and maintain our Service." />
-            <Bullet point="To notify you about changes to our Service." />
-            <Bullet point="To allow you to participate in interactive features (Chat, Discussions)." />
-            <Bullet point="To provide student support and track academic progress." />
-            <Bullet point="To gather analysis or valuable information so that we can improve the Service." />
+          <Section number="3" title="How We Use Your Information" s={s}>
+            <Bullet point="To provide and maintain our Service." s={s} />
+            <Bullet point="To notify you about changes to our Service." s={s} />
+            <Bullet point="To allow you to participate in interactive features (Chat, Discussions)." s={s} />
+            <Bullet point="To provide student support and track academic progress." s={s} />
+            <Bullet point="To gather analysis or valuable information so that we can improve the Service." s={s} />
           </Section>
 
           <Section 
             number="4" 
             title="Data Security" 
             text="The security of your data is important to us, but remember that no method of transmission over the Internet, or method of electronic storage is 100% secure. While we strive to use commercially acceptable means to protect your Personal Data, we cannot guarantee its absolute security."
+            s={s}
           />
 
           <Section 
             number="5" 
             title="Third-Party Services" 
             text="We use Firebase (a Google service) for database management and authentication. Your data is stored on secure European servers (europe-west3) managed by Google Cloud."
+            s={s}
           />
 
           <Section 
             number="6" 
             title="Contact Us" 
             text="If you have any questions about this Privacy Policy, please contact us at successcugo@gmail.com."
+            s={s}
           />
         </View>
 
@@ -96,7 +102,7 @@ export default function PrivacyScreen() {
   );
 }
 
-function Section({ number, title, text, children }: { number: string; title: string; text?: string; children?: React.ReactNode }) {
+function Section({ number, title, text, children, s }: { number: string; title: string; text?: string; children?: React.ReactNode; s: any }) {
   return (
     <View style={s.section}>
       <Text style={s.sectionTitle}>{number}. {title}</Text>
@@ -106,7 +112,7 @@ function Section({ number, title, text, children }: { number: string; title: str
   );
 }
 
-function SubSection({ title, text }: { title: string; text: string }) {
+function SubSection({ title, text, s }: { title: string; text: string; s: any }) {
   return (
     <View style={s.subSection}>
       <Text style={s.subSectionTitle}>{title}</Text>
@@ -115,7 +121,7 @@ function SubSection({ title, text }: { title: string; text: string }) {
   );
 }
 
-function Bullet({ point }: { point: string }) {
+function Bullet({ point, s }: { point: string; s: any }) {
   return (
     <View style={s.bulletRow}>
       <View style={s.bulletDot} />
@@ -124,7 +130,7 @@ function Bullet({ point }: { point: string }) {
   );
 }
 
-const s = StyleSheet.create({
+const createStyles = (C: any) => StyleSheet.create({
   root: { flex: 1, backgroundColor: C.bg },
   header: {
     flexDirection: 'row',
@@ -142,7 +148,7 @@ const s = StyleSheet.create({
   hero: { alignItems: 'center', marginBottom: 32 },
   iconCircle: {
     width: 80, height: 80, borderRadius: 24,
-    backgroundColor: '#E8F6EF',
+    backgroundColor: C.activeBg || '#E8F6EF',
     justifyContent: 'center', alignItems: 'center',
     marginBottom: 16,
   },

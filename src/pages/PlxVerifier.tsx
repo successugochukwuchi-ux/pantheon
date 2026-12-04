@@ -1,8 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkMath from 'remark-math';
-import rehypeKatex from 'rehype-katex';
-import rehypeRaw from 'rehype-raw';
 import remarkGfm from 'remark-gfm';
 import 'katex/dist/katex.min.css';
 import {
@@ -22,7 +20,7 @@ import { Button } from '../components/ui/button';
 import { Badge } from '../components/ui/badge';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/tabs';
 import { Textarea } from '../components/ui/textarea';
-import { customPlxComponents } from '../components/MathMarkdown';
+import { customPlxComponents, SAFE_REHYPE_PLUGINS } from '../components/MathMarkdown';
 import { SafeMathRenderer, prepareMarkdownMath } from '../components/SafeMathRenderer';
 import { verifyPlxDocument, PlxVerifyOptions } from '../lib/plxVerifier';
 import { useTitle } from '../hooks/useTitle';
@@ -345,7 +343,7 @@ export default function PlxVerifier() {
                         <h1 className="text-2xl font-bold border-b pb-2">
                           <ReactMarkdown
                             remarkPlugins={[remarkMath, remarkGfm]}
-                            rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                            rehypePlugins={SAFE_REHYPE_PLUGINS}
                             components={customPlxComponents}
                           >
                             {prepareMarkdownMath(block.content)}
@@ -357,7 +355,7 @@ export default function PlxVerifier() {
                         <h2 className="text-xl font-bold pt-2">
                           <ReactMarkdown
                             remarkPlugins={[remarkMath, remarkGfm]}
-                            rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                            rehypePlugins={SAFE_REHYPE_PLUGINS}
                             components={customPlxComponents}
                           >
                             {prepareMarkdownMath(block.content)}
@@ -369,7 +367,7 @@ export default function PlxVerifier() {
                         <div className="prose dark:prose-invert max-w-none text-sm">
                           <ReactMarkdown
                             remarkPlugins={[remarkMath, remarkGfm]}
-                            rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                            rehypePlugins={SAFE_REHYPE_PLUGINS}
                             components={customPlxComponents}
                           >
                             {prepareMarkdownMath(block.content)}
@@ -398,7 +396,7 @@ export default function PlxVerifier() {
                                       <th key={ci} className="p-2.5 font-bold border-r last:border-r-0">
                                         <ReactMarkdown
                                           remarkPlugins={[remarkMath, remarkGfm]}
-                                          rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                                          rehypePlugins={SAFE_REHYPE_PLUGINS}
                                           components={customPlxComponents}
                                         >
                                           {prepareMarkdownMath(cell)}
@@ -414,7 +412,7 @@ export default function PlxVerifier() {
                                         <td key={ci} className="p-2.5 border-r last:border-r-0">
                                           <ReactMarkdown
                                             remarkPlugins={[remarkMath, remarkGfm]}
-                                            rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                                            rehypePlugins={SAFE_REHYPE_PLUGINS}
                                             components={customPlxComponents}
                                           >
                                             {prepareMarkdownMath(cell)}
@@ -444,7 +442,7 @@ export default function PlxVerifier() {
                               <div className="text-sm font-medium">
                                 <ReactMarkdown
                                   remarkPlugins={[remarkMath, remarkGfm]}
-                                  rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                                  rehypePlugins={SAFE_REHYPE_PLUGINS}
                                   components={customPlxComponents}
                                 >
                                   {prepareMarkdownMath(q.question || '')}
@@ -455,7 +453,7 @@ export default function PlxVerifier() {
                                   <strong className="text-emerald-600 dark:text-emerald-400">Correct: </strong>
                                   <ReactMarkdown
                                     remarkPlugins={[remarkMath, remarkGfm]}
-                                    rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                                    rehypePlugins={SAFE_REHYPE_PLUGINS}
                                     components={customPlxComponents}
                                   >
                                     {prepareMarkdownMath(q.correct)}
@@ -468,7 +466,7 @@ export default function PlxVerifier() {
                                     <strong className="text-muted-foreground">Incorrect: </strong>
                                     <ReactMarkdown
                                       remarkPlugins={[remarkMath, remarkGfm]}
-                                      rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                                      rehypePlugins={SAFE_REHYPE_PLUGINS}
                                       components={customPlxComponents}
                                     >
                                       {prepareMarkdownMath(inc)}
@@ -480,7 +478,7 @@ export default function PlxVerifier() {
                                   <strong>Explanation: </strong>
                                   <ReactMarkdown
                                     remarkPlugins={[remarkMath, remarkGfm]}
-                                    rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                                    rehypePlugins={SAFE_REHYPE_PLUGINS}
                                     components={customPlxComponents}
                                   >
                                     {prepareMarkdownMath(q.explanation)}

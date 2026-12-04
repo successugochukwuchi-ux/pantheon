@@ -160,6 +160,21 @@ export function NoteRenderer({
   }, [content]);
 
   const htmlContent = useMemo(() => {
+    const escapeAttr = (str: string) =>
+      String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+
+    const sanitizeHtml = (rawHtml: string) =>
+      String(rawHtml || '')
+        .replace(/<\s*(script|iframe|object|embed|form)[^>]*>[\s\S]*?<\/\s*\1\s*>/gi, '')
+        .replace(/<\s*(script|iframe|object|embed)[^>]*\/?>/gi, '')
+        .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+        .replace(/(href|src)\s*=\s*(["'])\s*(?:javascript|vbscript):[^"']*\2/gi, '$1=$2#$2');
+
     const formatTags = (str: string) => {
       if (!str) return '';
       // 1. Protect inline and display math blocks so * or _ inside LaTeX math are never altered
@@ -192,10 +207,21 @@ export function NoteRenderer({
       // 5. Format inline code `code`
       s = s.replace(/`([^`\n]+)`/g, '<code>$1</code>');
 
-      // 6. Restore protected math blocks
+      // 6. Sanitize any raw HTML tags before restoring math blocks
+      s = sanitizeHtml(s);
+
+      // 7. Restore protected math blocks
       s = s.replace(/@@MATH_TOKEN_(\d+)@@/g, (_, idx) => mathPlaceholders[Number(idx)] || '');
 
       return s;
+    };
+
+    const sanitizeMediaUrl = (url: string) => {
+      const trimmed = String(url || '').trim();
+      if (/^(?:https?:\/\/|data:image\/(?:png|jpe?g|gif|webp|bmp);base64,|file:\/\/)/i.test(trimmed)) {
+        return escapeAttr(trimmed);
+      }
+      return '';
     };
 
     const renderedBlocks = blocks.map(block => {
@@ -206,9 +232,10 @@ export function NoteRenderer({
           return `<div class="block-h2 markdown-body">${formatTags(block.content)}</div>`;
         case 'text':
           return `<div class="block-text markdown-body">${formatTags(block.content)}</div>`;
-        case 'math':
-          const escapedMath = block.content.replace(/^\$\$?/, '').replace(/\$\$?$/, '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/'/g, "\\'");
-          return `<div class="block-math" onclick="window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'focus', blockType: 'math', content: '${escapedMath}' }))">$$${block.content.replace(/^\$\$?/, '').replace(/\$\$?$/, '')}$$</div>`;
+        case 'math': {
+          const cleanMath = String(block.content || '').replace(/^\$\$?/, '').replace(/\$\$?$/, '');
+          return `<div class="block-math" data-focus-type="math" data-focus-content="${escapeAttr(cleanMath)}">$$${cleanMath}$$</div>`;
+        }
         case 'table':
           try {
             const data = JSON.parse(block.content);
@@ -230,14 +257,15 @@ export function NoteRenderer({
           const items = block.content.split('\n').filter(Boolean);
           const listType = block.type === 'bullet-list' ? 'ul' : 'ol';
           return `<div class="block-list"><${listType}>${items.map(i => `<li class="markdown-body">${formatTags(i.replace(/^\s*(?:[\*\-\+](?!\*)|\d+\.)\s+/, ''))}</li>`).join('')}</${listType}></div>`;
-        case 'diagram':
-          const escapedDiagram = block.content.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/'/g, "\\'");
-          return `<div class="block-diagram" onclick="window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'focus', blockType: 'diagram', content: '${escapedDiagram}' }))">
-            <img src="${block.content}" style="transform: scaleX(${block.settings?.flipX ? -1 : 1}) scaleY(${block.settings?.flipY ? -1 : 1});" />
+        case 'diagram': {
+          const safeSrc = sanitizeMediaUrl(block.content);
+          return `<div class="block-diagram" data-focus-type="diagram" data-focus-content="${escapeAttr(block.content)}">
+            ${safeSrc ? `<img src="${safeSrc}" style="transform: scaleX(${block.settings?.flipX ? -1 : 1}) scaleY(${block.settings?.flipY ? -1 : 1});" />` : ''}
             ${block.settings?.caption ? `<p class="caption">${formatTags(block.settings.caption)}</p>` : ''}
           </div>`;
+        }
         case 'video':
-          return `<div class="block-video">🎥 Video: ${block.content}<br/><small>(Available on desktop)</small></div>`;
+          return `<div class="block-video">🎥 Video: ${escapeAttr(block.content)}<br/><small>(Available on desktop)</small></div>`;
         case 'question':
           try {
             const q = JSON.parse(block.content);
@@ -520,9 +548,9 @@ export function NoteRenderer({
           <div id="content">
             ${headerMeta ? `
               <div class="header-meta">
-                ${headerMeta.courseCode ? `<div class="course-pill">${headerMeta.courseCode}</div>` : ''}
+                ${headerMeta.courseCode ? `<div class="course-pill">${escapeAttr(headerMeta.courseCode)}</div>` : ''}
                 ${headerMeta.title ? `<h1 class="note-title">${formatTags(headerMeta.title)}</h1>` : ''}
-                ${headerMeta.date ? `<div class="note-date">${headerMeta.date}</div>` : ''}
+                ${headerMeta.date ? `<div class="note-date">${escapeAttr(headerMeta.date)}</div>` : ''}
               </div>
             ` : ''}
 
@@ -545,6 +573,16 @@ export function NoteRenderer({
           </div>
           
           <script>
+            document.addEventListener('click', function(e) {
+              var focusEl = e.target && e.target.closest ? e.target.closest('[data-focus-type]') : null;
+              if (focusEl && window.ReactNativeWebView) {
+                window.ReactNativeWebView.postMessage(JSON.stringify({
+                  type: 'focus',
+                  blockType: focusEl.getAttribute('data-focus-type'),
+                  content: focusEl.getAttribute('data-focus-content') || ''
+                }));
+              }
+            });
             // Completely disable context menus and callouts on tap-and-hold
             document.addEventListener('contextmenu', function(e) {
               e.preventDefault();
@@ -815,8 +853,11 @@ export function NoteRenderer({
                   // Code blocks / inline code
                   html = html.replace(/\x60([^\x60]+)\x60/g, '<code>$1</code>');
                   
-                  // Link replacement
-                  html = html.replace(/\\[([^\\]]+)\\]\\(([^)]+)\\)/g, '<a href="$2">$1</a>');
+                  // Link replacement (block unsafe protocols)
+                  html = html.replace(/\\[([^\\]]+)\\]\\(([^)]+)\\)/g, function(_, label, href) {
+                    var safeHref = /^(?:https?:\\/\\/|mailto:|#)/i.test(String(href || '').trim()) ? href.trim() : '#';
+                    return '<a href="' + safeHref.replace(/"/g, '&quot;') + '">' + label + '</a>';
+                  });
                   
                   // Lists
                   // Unordered

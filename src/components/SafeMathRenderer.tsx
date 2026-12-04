@@ -27,7 +27,7 @@ export const SafeMathRenderer: React.FC<SafeMathRendererProps> = ({ math, block 
           throwOnError: false,
           strict: false,
           errorColor: 'inherit',
-          trust: true,
+          trust: false,
           output: 'html',
         });
       } catch (err) {
@@ -494,6 +494,9 @@ export function processPLXTables(text: string): string {
 export function renderMathToKatexHtml(text: string): string {
   if (!text) return '';
 
+  const escapeFallback = (s: string) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
   // 1. Process PLX <MATH>...</MATH> blocks into display math KaTeX HTML
   let processed = text.replace(/<MATH>([\s\S]*?)<\/MATH>/gi, (_, mathContent) => {
     const rawMath = mathContent.trim();
@@ -509,7 +512,7 @@ export function renderMathToKatexHtml(text: string): string {
       });
       return `<div class="my-3 py-2 text-center overflow-x-auto bg-slate-50 dark:bg-slate-800/40 rounded-lg">${html}</div>`;
     } catch {
-      return `<div class="my-3 py-2 text-center overflow-x-auto text-red-500 font-mono text-xs">$$${rawMath}$$</div>`;
+      return `<div class="my-3 py-2 text-center overflow-x-auto text-red-500 font-mono text-xs">$$${escapeFallback(rawMath)}$$</div>`;
     }
   });
 
@@ -530,7 +533,7 @@ export function renderMathToKatexHtml(text: string): string {
         output: 'html',
       });
     } catch {
-      return `<span class="katex-error text-red-500 font-mono text-xs">$$${rawMath}$$</span>`;
+      return `<span class="katex-error text-red-500 font-mono text-xs">$$${escapeFallback(rawMath)}$$</span>`;
     }
   });
 
@@ -553,7 +556,7 @@ export function renderMathToKatexHtml(text: string): string {
         output: 'html',
       });
     } catch {
-      return `<span class="katex-error text-red-500 font-mono text-xs">$${rawMath}$</span>`;
+      return `<span class="katex-error text-red-500 font-mono text-xs">$${escapeFallback(rawMath)}$</span>`;
     }
   });
 

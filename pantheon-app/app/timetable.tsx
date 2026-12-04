@@ -602,7 +602,11 @@ export default function TimetableScreen() {
   const studentDept = profile?.department || 'Computer Science';
 
   const isUnactivatedStudent =
-    (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4';
+    (!profile || !profile.isActivated) &&
+    profile?.level !== '3' &&
+    profile?.level !== '4' &&
+    profile?.level !== '5' &&
+    profile?.permissionLevel !== '5';
 
   useEffect(() => {
     if (isUnactivatedStudent) {
@@ -613,6 +617,8 @@ export default function TimetableScreen() {
     if (!profile || !user) return;
 
     let cancelled = false;
+    let userLiveLoaded = false;
+    let recLiveLoaded = false;
     const cacheKey = `colearn_timetable_${user.uid}`;
     const recId = `${studentLevel}_${studentDept.replace(/\s+/g, '_')}`;
     const recCacheKey = `colearn_timetable_rec_${recId}`;
@@ -621,7 +627,7 @@ export default function TimetableScreen() {
     Promise.all([AsyncStorage.getItem(cacheKey), AsyncStorage.getItem(recCacheKey)])
       .then(([cachedStr, recStr]) => {
         if (cancelled) return;
-        if (cachedStr) {
+        if (cachedStr && !userLiveLoaded) {
           try {
             const data = JSON.parse(cachedStr);
             if (data.blockSize) setBlockSize(data.blockSize);
@@ -630,7 +636,7 @@ export default function TimetableScreen() {
             setLoading(false);
           } catch {}
         }
-        if (recStr) {
+        if (recStr && !recLiveLoaded) {
           try {
             const rData = JSON.parse(recStr);
             if (rData.blockSize) setRecommendedBlockSize(rData.blockSize);
@@ -643,31 +649,43 @@ export default function TimetableScreen() {
       })
       .catch(() => {});
 
-    // 1. Fetch available course options (SQLite first to save reads)
+    // 1. Fetch available course options (SQLite first, with Firestore fallback if empty for active semester)
+    const semesterArg = systemConfig?.currentSemester === '2nd' ? '2nd' : '1st';
+    const fetchCoursesFromFirestore = () => {
+      const coursesQuery = query(collection(db, 'courses'), where('semester', '==', semesterArg));
+      getDocs(coursesQuery)
+        .then(async (snapshot) => {
+          const allFetched = snapshot.docs.map((d) => ({ id: d.id, ...d.data() } as any));
+          const relevant = await getFilteredCoursesForStudent(allFetched, profile, true, semesterArg);
+          if (!cancelled) setCourses(relevant);
+        })
+        .catch((err) => {
+          console.error('Error loading timetable courses:', err);
+          handleFirestoreError(err, OperationType.LIST, 'courses');
+        });
+    };
+
     try {
-      const semesterArg = systemConfig?.currentSemester === '2nd' ? '2nd' : '1st';
       const localCourses = getDownloadedCoursesLocal();
       if (localCourses && localCourses.length > 0) {
-        getFilteredCoursesForStudent(localCourses, profile, true, semesterArg).then((relevant) => {
-          if (!cancelled && relevant && relevant.length > 0) {
-            setCourses(relevant);
-          }
-        });
-      } else {
-        const coursesQuery = query(collection(db, 'courses'), where('semester', '==', semesterArg));
-        getDocs(coursesQuery)
-          .then(async (snapshot) => {
-            const allFetched = snapshot.docs.map((d) => ({ id: d.id, ...d.data() } as any));
-            const relevant = await getFilteredCoursesForStudent(allFetched, profile, true, semesterArg);
-            if (!cancelled) setCourses(relevant);
+        getFilteredCoursesForStudent(localCourses, profile, true, semesterArg)
+          .then((relevant) => {
+            if (cancelled) return;
+            if (relevant && relevant.length > 0) {
+              setCourses(relevant);
+            } else {
+              fetchCoursesFromFirestore();
+            }
           })
-          .catch((err) => {
-            console.error('Error loading timetable courses:', err);
-            handleFirestoreError(err, OperationType.LIST, 'courses');
+          .catch(() => {
+            if (!cancelled) fetchCoursesFromFirestore();
           });
+      } else {
+        fetchCoursesFromFirestore();
       }
     } catch (e) {
       console.log('Error checking local courses in timetable:', e);
+      fetchCoursesFromFirestore();
     }
 
     // 2. Fetch User timetable & Recommended timetable in parallel
@@ -675,6 +693,7 @@ export default function TimetableScreen() {
       getDoc(doc(db, 'timetables', user.uid))
         .then((snapshot) => {
           if (!cancelled && snapshot.exists()) {
+            userLiveLoaded = true;
             const data = snapshot.data();
             if (data.blockSize) setBlockSize(data.blockSize);
             if (data.grid) setTimetable(data.grid);
@@ -696,6 +715,7 @@ export default function TimetableScreen() {
       getDoc(doc(db, 'recommended_timetables', recId))
         .then((snapshot) => {
           if (!cancelled && snapshot.exists()) {
+            recLiveLoaded = true;
             const rData = snapshot.data();
             if (rData.blockSize) setRecommendedBlockSize(rData.blockSize);
             if (rData.grid) {

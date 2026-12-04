@@ -1,32 +1,46 @@
 import React, { useState, useEffect } from 'react';
-import { collection, query, where, orderBy, getDocs, updateDoc, doc, writeBatch, deleteDoc } from 'firebase/firestore';
+import { collection, query, where, getDocs, updateDoc, doc, writeBatch, deleteDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
+import { Card, CardContent } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { Badge } from '../components/ui/badge';
 import { Bell, Newspaper, CheckCircle, BookOpen, AlertCircle, Trash2, Check, X } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { Notification, Announcement } from '../types';
-import { Link } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import { useTitle } from '../hooks/useTitle';
 import { toast } from 'sonner';
 
 export default function Notifications() {
   useTitle('Notifications');
+  const navigate = useNavigate();
   const { user, profile } = useAuth();
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
   const [readAnnouncements, setReadAnnouncements] = useState<string[]>([]);
   const [clearedAnnouncements, setClearedAnnouncements] = useState<string[]>([]);
-  const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    const savedRead = localStorage.getItem(`read_announcements_${user?.uid}`);
-    if (savedRead) setReadAnnouncements(JSON.parse(savedRead));
-    
-    const savedCleared = localStorage.getItem(`cleared_announcements_${user?.uid}`);
-    if (savedCleared) setClearedAnnouncements(JSON.parse(savedCleared));
+    try {
+      const savedRead = localStorage.getItem(`read_announcements_${user?.uid}`);
+      if (savedRead) {
+        const parsed = JSON.parse(savedRead);
+        setReadAnnouncements(Array.isArray(parsed) ? parsed : []);
+      }
+    } catch {
+      setReadAnnouncements([]);
+    }
+
+    try {
+      const savedCleared = localStorage.getItem(`cleared_announcements_${user?.uid}`);
+      if (savedCleared) {
+        const parsed = JSON.parse(savedCleared);
+        setClearedAnnouncements(Array.isArray(parsed) ? parsed : []);
+      }
+    } catch {
+      setClearedAnnouncements([]);
+    }
   }, [user]);
 
   useEffect(() => {
@@ -51,9 +65,10 @@ export default function Notifications() {
       const allAnn = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Announcement));
       
       // Filter based on user profile
+      const userUni = (profile?.At || 'futo').toLowerCase().trim();
       const filtered = allAnn.filter(ann => {
         // University restriction check: if announcement has At, it must match user's At
-        if (ann.At && (!profile || ann.At !== profile.At)) {
+        if (ann.At && (!profile || ann.At.toLowerCase().trim() !== userUni)) {
           return false;
         }
 
@@ -69,10 +84,8 @@ export default function Notifications() {
         return false;
       });
       setAnnouncements(filtered);
-      setLoading(false);
     }).catch((err) => {
       console.error("Error fetching announcements:", err);
-      setLoading(false);
     });
   }, [user, profile]);
 
@@ -103,6 +116,7 @@ export default function Notifications() {
     }
     try {
       await updateDoc(doc(db, 'notifications', id), { isRead: true });
+      setNotifications(prev => prev.map(n => (n.id === id ? { ...n, isRead: true } : n)));
     } catch (err) {
       console.error('Error marking notification as read:', err);
     }
@@ -111,50 +125,66 @@ export default function Notifications() {
   const markAllAsRead = async () => {
     if (!user) return;
     
-    // Notifications
-    const batch = writeBatch(db);
-    notifications.filter(n => !n.isRead).forEach(n => {
-      batch.update(doc(db, 'notifications', n.id), { isRead: true });
-    });
-    if (notifications.filter(n => !n.isRead).length > 0) {
-      await batch.commit();
-    }
+    try {
+      const unread = notifications.filter(n => !n.isRead);
+      for (let i = 0; i < unread.length; i += 400) {
+        const batch = writeBatch(db);
+        unread.slice(i, i + 400).forEach(n => {
+          batch.update(doc(db, 'notifications', n.id), { isRead: true });
+        });
+        await batch.commit();
+      }
+      if (unread.length > 0) {
+        setNotifications(prev => prev.map(n => ({ ...n, isRead: true })));
+      }
 
-    // Announcements
-    const unreadAnnIds = announcements.filter(a => !readAnnouncements.includes(a.id)).map(a => a.id);
-    if (unreadAnnIds.length > 0) {
-      const next = [...new Set([...readAnnouncements, ...unreadAnnIds])];
-      setReadAnnouncements(next);
-      localStorage.setItem(`read_announcements_${user?.uid}`, JSON.stringify(next));
+      // Announcements
+      const unreadAnnIds = announcements.filter(a => !readAnnouncements.includes(a.id)).map(a => a.id);
+      if (unreadAnnIds.length > 0) {
+        const next = [...new Set([...readAnnouncements, ...unreadAnnIds])];
+        setReadAnnouncements(next);
+        localStorage.setItem(`read_announcements_${user?.uid}`, JSON.stringify(next));
+      }
+    } catch (err) {
+      console.error('Error marking all notifications as read:', err);
+      toast.error('Failed to mark all read');
     }
   };
 
   const clearAllNotifications = async () => {
     if (!user) return;
     
-    // 1. Delete specific notifications
-    const batch = writeBatch(db);
-    notifications.forEach(n => {
-      batch.delete(doc(db, 'notifications', n.id));
-    });
-    if (notifications.length > 0) {
-      await batch.commit();
-    }
+    try {
+      // 1. Delete specific notifications in chunks <= 400
+      for (let i = 0; i < notifications.length; i += 400) {
+        const batch = writeBatch(db);
+        notifications.slice(i, i + 400).forEach(n => {
+          batch.delete(doc(db, 'notifications', n.id));
+        });
+        await batch.commit();
+      }
+      if (notifications.length > 0) {
+        setNotifications([]);
+      }
 
-    // 2. Hide current announcements
-    const currentAnnIds = announcements.map(a => a.id);
-    if (currentAnnIds.length > 0) {
-      const nextCleared = [...new Set([...clearedAnnouncements, ...currentAnnIds])];
-      setClearedAnnouncements(nextCleared);
-      localStorage.setItem(`cleared_announcements_${user.uid}`, JSON.stringify(nextCleared));
+      // 2. Hide current announcements
+      const currentAnnIds = announcements.map(a => a.id);
+      if (currentAnnIds.length > 0) {
+        const nextCleared = [...new Set([...clearedAnnouncements, ...currentAnnIds])];
+        setClearedAnnouncements(nextCleared);
+        localStorage.setItem(`cleared_announcements_${user.uid}`, JSON.stringify(nextCleared));
+      }
+      
+      toast.success('Notification history cleared');
+    } catch (err) {
+      console.error('Error clearing notifications:', err);
+      toast.error('Failed to clear notifications');
     }
-    
-    toast.success('Notification history cleared');
   };
 
   const deleteNotification = async (id: string, isAnnouncement: boolean) => {
     if (isAnnouncement) {
-      const nextCleared = [...clearedAnnouncements, id];
+      const nextCleared = [...new Set([...clearedAnnouncements, id])];
       setClearedAnnouncements(nextCleared);
       localStorage.setItem(`cleared_announcements_${user?.uid}`, JSON.stringify(nextCleared));
       toast.success('Announcement hidden');
@@ -162,9 +192,11 @@ export default function Notifications() {
     }
     try {
       await deleteDoc(doc(db, 'notifications', id));
+      setNotifications(prev => prev.filter(n => n.id !== id));
       toast.success('Notification deleted');
     } catch (err) {
       console.error('Error deleting notification:', err);
+      toast.error('Failed to delete notification');
     }
   };
 
@@ -223,8 +255,16 @@ export default function Notifications() {
                     <p className="text-sm text-muted-foreground">{notif.message}</p>
                     <div className="flex items-center justify-between mt-4">
                       {notif.link ? (
-                        <Button variant="link" size="sm" className="p-0 h-auto" onClick={() => markAsRead(notif.id, notif.isAnnouncement)}>
-                          <Link to={notif.link}>View Details</Link>
+                        <Button
+                          variant="link"
+                          size="sm"
+                          className="p-0 h-auto"
+                          onClick={async () => {
+                            await markAsRead(notif.id, notif.isAnnouncement);
+                            if (notif.link) navigate(notif.link);
+                          }}
+                        >
+                          View Details
                         </Button>
                       ) : <div />}
                       {!notif.isRead && (

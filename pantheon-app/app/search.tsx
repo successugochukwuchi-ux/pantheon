@@ -70,48 +70,52 @@ export default function SearchResultsScreen() {
   const [results, setResults] = useState<any[]>([]);
   const [searching, setSearching] = useState(false);
 
-  const cachedUsersRef = useRef<any[]>([]);
+  const cachedUsersRef = useRef<{ at: string; list: any[] }>({ at: '', list: [] });
+  const myAt = (profile?.At || '').toLowerCase();
 
   // Load some students in directory originally
   useEffect(() => {
+    let cancelled = false;
     async function loadInitialDirectory() {
-      if (cachedUsersRef.current.length > 0) {
-        setResults(cachedUsersRef.current);
+      if (cachedUsersRef.current.at === myAt && cachedUsersRef.current.list.length > 0) {
+        setResults(cachedUsersRef.current.list.filter(u => u.id !== profile?.uid));
         return;
       }
       setSearching(true);
       try {
-        const snapshot = await getDocs(query(collection(db, 'users'), limit(20)));
+        const snapshot = await getDocs(query(collection(db, 'users'), limit(50)));
         const list = snapshot.docs
-          .map(doc => ({ id: doc.id, ...doc.data() }))
-          .filter(u => u.id !== profile?.uid); // exclude self
-        cachedUsersRef.current = list;
-        setResults(list);
+          .map(doc => ({ id: doc.id, ...doc.data() } as any))
+          .filter(u => u.id !== profile?.uid && (!myAt || !u.At || String(u.At).toLowerCase() === myAt));
+        cachedUsersRef.current = { at: myAt, list };
+        if (!cancelled) setResults(list);
       } catch (err) {
         console.error("Error loading directory users:", err);
       } finally {
-        setSearching(false);
+        if (!cancelled) setSearching(false);
       }
     }
     loadInitialDirectory();
-  }, [profile]);
+    return () => { cancelled = true; };
+  }, [profile?.uid, myAt]);
 
   // Perform dynamic search on text input changes
   useEffect(() => {
     if (search.trim().length === 0) {
-      setResults(cachedUsersRef.current);
+      setResults(cachedUsersRef.current.list);
       return;
     }
+    let cancelled = false;
     const delayDebounceFn = setTimeout(async () => {
       try {
-        let list = cachedUsersRef.current;
-        if (list.length === 0) {
-          setSearching(true);
-          const snapshot = await getDocs(query(collection(db, 'users'), limit(20)));
+        let list = cachedUsersRef.current.list;
+        if (list.length === 0 || cachedUsersRef.current.at !== myAt) {
+          if (!cancelled) setSearching(true);
+          const snapshot = await getDocs(query(collection(db, 'users'), limit(50)));
           list = snapshot.docs
-            .map(doc => ({ id: doc.id, ...doc.data() }))
-            .filter(u => u.id !== profile?.uid);
-          cachedUsersRef.current = list;
+            .map(doc => ({ id: doc.id, ...doc.data() } as any))
+            .filter(u => u.id !== profile?.uid && (!myAt || !u.At || String(u.At).toLowerCase() === myAt));
+          cachedUsersRef.current = { at: myAt, list };
         }
 
         const lowerQuery = search.toLowerCase().trim();
@@ -122,16 +126,19 @@ export default function SearchResultsScreen() {
           return uName.includes(lowerQuery) || uDept.includes(lowerQuery) || uId.includes(lowerQuery);
         });
 
-        setResults(filtered);
+        if (!cancelled) setResults(filtered);
       } catch (err) {
         console.error("Fuzzy searching failed:", err);
       } finally {
-        setSearching(false);
+        if (!cancelled) setSearching(false);
       }
     }, 150);
 
-    return () => clearTimeout(delayDebounceFn);
-  }, [search, profile]);
+    return () => {
+      cancelled = true;
+      clearTimeout(delayDebounceFn);
+    };
+  }, [search, profile?.uid, myAt]);
 
   const handleViewProfile = useCallback((student: any) => {
     router.push({

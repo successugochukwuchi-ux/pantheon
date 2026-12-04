@@ -63,22 +63,32 @@ export default function StudentProfileView() {
 
   // 1. Fetch Student Profile and check Friendship + Friend Requests in real time
   useEffect(() => {
-    if (!targetUid || !currentUserProfile) return;
+    if (!targetUid) {
+      setLoading(false);
+      return;
+    }
+    if (!currentUserProfile) return;
 
+    let cancelled = false;
     // Load student profile details
     setLoading(true);
     const userRef = doc(db, 'users', targetUid);
     const unsubUser = onSnapshot(userRef, (docSnap) => {
+      if (cancelled) return;
       if (docSnap.exists()) {
         setStudent({ id: docSnap.id, ...docSnap.data() });
       } else {
         Alert.alert('Not Found', 'The requested student profile could not be retrieved.');
-        router.back();
+        if (router.canGoBack()) {
+          router.back();
+        } else {
+          router.replace('/search' as any);
+        }
       }
       setLoading(false);
     }, (error) => {
       console.error('Error fetching student profile:', error);
-      setLoading(false);
+      if (!cancelled) setLoading(false);
     });
 
     let currentFriendshipId: string | null = null;
@@ -86,6 +96,7 @@ export default function StudentProfileView() {
     let recvReq: { id: string; status: string } | null = null;
 
     const recomputeStatus = () => {
+      if (cancelled) return;
       if (currentFriendshipId) {
         setFriendStatus('friends');
         setFriendshipId(currentFriendshipId);
@@ -114,6 +125,8 @@ export default function StudentProfileView() {
       const friendship = snapshot.docs.find((d) => (d.data().uids || []).includes(targetUid));
       currentFriendshipId = friendship ? friendship.id : null;
       recomputeStatus();
+    }, (err) => {
+      console.warn('Error watching friendships:', err);
     });
 
     const qReqSent = query(
@@ -132,6 +145,8 @@ export default function StudentProfileView() {
         sentReq = null;
       }
       recomputeStatus();
+    }, (err) => {
+      console.warn('Error watching sent requests:', err);
     });
 
     const qReqRecv = query(
@@ -143,9 +158,12 @@ export default function StudentProfileView() {
       const pendingDoc = snapshot.docs.find((d) => d.data().status === 'pending');
       recvReq = pendingDoc ? { id: pendingDoc.id, status: 'pending' } : null;
       recomputeStatus();
+    }, (err) => {
+      console.warn('Error watching received requests:', err);
     });
 
     return () => {
+      cancelled = true;
       unsubUser();
       unsubFriends();
       unsubSent();

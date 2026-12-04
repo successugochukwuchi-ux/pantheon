@@ -18,6 +18,7 @@ import { QuestionRenderer } from '../components/QuestionRenderer';
 import { useTheme } from '../context/ThemeContext';
 import { BottomNav } from '../components/BottomNav';
 import { getLocalCourse } from '../lib/db';
+import { safeJsonParse } from '../lib/noteCache';
 import { doc, getDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
@@ -207,11 +208,14 @@ export default function CbtResultsScreen() {
     courseId: string; total: string; correct: string; elapsed: string; answers: string;
   }>();
 
-  const total = parseInt(params.total) || 50;
-  const correct = parseInt(params.correct) || 0;
-  const elapsed = parseInt(params.elapsed) || 0;
-  const wrong = total - correct;
-  const pct = Math.round((correct / total) * 100);
+  const rawTotal = parseInt(params.total || '0', 10);
+  const total = Number.isFinite(rawTotal) && rawTotal >= 0 ? rawTotal : 0;
+  const rawCorrect = parseInt(params.correct || '0', 10);
+  const correct = Number.isFinite(rawCorrect) && rawCorrect >= 0 ? (total > 0 ? Math.min(rawCorrect, total) : rawCorrect) : 0;
+  const rawElapsed = parseInt(params.elapsed || '0', 10);
+  const elapsed = Number.isFinite(rawElapsed) && rawElapsed >= 0 ? rawElapsed : 0;
+  const wrong = Math.max(0, total - correct);
+  const pct = total > 0 ? Math.round((correct / total) * 100) : 0;
 
   const { isOffline } = useAuth();
   const [courseCode, setCourseCode] = useState('');
@@ -251,12 +255,15 @@ export default function CbtResultsScreen() {
         ]);
         if (cancelled) return;
         if (questionsJSON) {
-          setReviewQuestions(JSON.parse(questionsJSON));
+          const parsedQuestions = safeJsonParse<any[]>(questionsJSON, []);
+          setReviewQuestions(Array.isArray(parsedQuestions) ? parsedQuestions : []);
         }
         if (answersJSON) {
-          setReviewAnswers(JSON.parse(answersJSON));
+          const parsedAnswers = safeJsonParse<Record<number, number>>(answersJSON, {});
+          setReviewAnswers(parsedAnswers && typeof parsedAnswers === 'object' && !Array.isArray(parsedAnswers) ? parsedAnswers : {});
         } else if (params.answers) {
-          setReviewAnswers(JSON.parse(params.answers));
+          const parsedParamAnswers = safeJsonParse<Record<number, number>>(params.answers, {});
+          setReviewAnswers(parsedParamAnswers && typeof parsedParamAnswers === 'object' && !Array.isArray(parsedParamAnswers) ? parsedParamAnswers : {});
         }
       } catch (err) {
         console.log('Error preparing exam review corrections data:', err);

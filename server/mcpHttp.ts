@@ -62,7 +62,10 @@ function resolveRequestOriginRestriction(req: Request, res: Response): boolean {
     '::1',
     '[::1]',
     'colearn.com.ng',
+    'www.colearn.com.ng',
     'colearn.ng',
+    'www.colearn.ng',
+    'colearn-backend-tzo9.onrender.com',
   ]);
 
   const registerAllowedEntry = (entry: string) => {
@@ -98,18 +101,12 @@ function resolveRequestOriginRestriction(req: Request, res: Response): boolean {
     parsedOriginHostname = new URL(origin).hostname.toLowerCase();
   } catch {}
 
+  const isAiStudioPreview = /^ais-(?:dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i.test(parsedOriginHostname);
   const isTrustedHostedFrontend =
     allowedHostnames.has(parsedOriginHostname) ||
     parsedOriginHostname.endsWith('.colearn.com.ng') ||
     parsedOriginHostname.endsWith('.colearn.ng') ||
-    parsedOriginHostname.endsWith('.onrender.com') ||
-    parsedOriginHostname.endsWith('.run.app') ||
-    parsedOriginHostname.endsWith('.wasmer.app') ||
-    parsedOriginHostname.endsWith('.wasmer.net') ||
-    parsedOriginHostname.endsWith('.netlify.app') ||
-    parsedOriginHostname.endsWith('.vercel.app') ||
-    parsedOriginHostname.endsWith('.pages.dev') ||
-    parsedOriginHostname.endsWith('.github.io');
+    isAiStudioPreview;
 
   if (allowedOrigins.has(origin) || isTrustedHostedFrontend) {
     res.setHeader('Access-Control-Allow-Origin', origin);

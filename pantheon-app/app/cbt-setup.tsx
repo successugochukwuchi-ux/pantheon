@@ -106,7 +106,12 @@ export default function CbtSetupScreen() {
   const fadeY = useRef(new Animated.Value(24)).current;
   const opacity = useRef(new Animated.Value(0)).current;
 
-  const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4';
+  const isUnactivatedStudent =
+    (!profile || !profile.isActivated) &&
+    profile?.level !== '3' &&
+    profile?.level !== '4' &&
+    profile?.level !== '5' &&
+    profile?.permissionLevel !== '5';
 
   useEffect(() => {
     if (isUnactivatedStudent) return;
@@ -221,9 +226,9 @@ export default function CbtSetupScreen() {
       Alert.alert('No Selection', 'Please select a course to begin practicing.');
       return;
     }
-    const parsedNum = parseInt(numQuestions, 10);
-    if (!numQuestions || isNaN(parsedNum) || parsedNum <= 0) {
-      Alert.alert('Invalid Input', 'Please enter a valid number of questions to load.');
+    const parsedNum = parseInt(numQuestions.trim(), 10);
+    if (!numQuestions || isNaN(parsedNum) || parsedNum <= 0 || parsedNum > 200) {
+      Alert.alert('Invalid Input', 'Please enter a valid number of questions between 1 and 200.');
       return;
     }
 

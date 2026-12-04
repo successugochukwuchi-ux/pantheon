@@ -8,9 +8,10 @@ import { Button } from '../components/ui/button';
 import { History, Award, Clock, BookOpen, ChevronRight } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { CBTSession, Course } from '../types';
-import { Link } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 
 export default function CBTResults() {
+  const navigate = useNavigate();
   const { user, profile, systemConfig } = useAuth();
   const [sessions, setSessions] = useState<CBTSession[]>([]);
   const [courses, setCourses] = useState<Record<string, Course>>({});
@@ -36,7 +37,8 @@ export default function CBTResults() {
       setLoading(false);
     });
 
-    const showAllSemesters = profile.level === '4';
+    const isLevel5 = profile?.level === '5' || String(profile?.level) === '5' || profile?.email?.toLowerCase() === 'successugochukwuchi@gmail.com';
+    const showAllSemesters = profile.level === '4' || isLevel5;
 
     // Fetch courses for labels - filter by semester if not admin
     let coursesQ = query(collection(db, 'courses'));
@@ -66,7 +68,7 @@ export default function CBTResults() {
   }, [user, profile, systemConfig]);
 
   const getScoreColor = (score: number, total: number) => {
-    const percentage = (score / total) * 100;
+    const percentage = total > 0 ? (score / total) * 100 : 0;
     if (percentage >= 70) return 'text-green-500';
     if (percentage >= 50) return 'text-orange-500';
     return 'text-red-500';
@@ -97,7 +99,7 @@ export default function CBTResults() {
           <CardContent>
             <div className="text-2xl font-bold">
               {sessions.length > 0 
-                ? Math.round(sessions.reduce((acc, s) => acc + (s.score / s.totalQuestions), 0) / sessions.length * 100)
+                ? Math.round(sessions.reduce((acc, s) => acc + (s.totalQuestions > 0 ? s.score / s.totalQuestions : 0), 0) / sessions.length * 100)
                 : 0}%
             </div>
           </CardContent>
@@ -150,10 +152,8 @@ export default function CBTResults() {
                       </div>
                     </div>
 
-                    <Button variant="ghost" size="icon">
-                      <Link to={`/cbt?courseId=${session.courseId}`}>
-                        <ChevronRight className="h-5 w-5" />
-                      </Link>
+                    <Button variant="ghost" size="icon" onClick={() => navigate(`/cbt?courseId=${session.courseId}`)}>
+                      <ChevronRight className="h-5 w-5" />
                     </Button>
                   </div>
                 </Card>
@@ -164,8 +164,8 @@ export default function CBTResults() {
               <CardContent className="py-12 text-center text-muted-foreground">
                 <BookOpen className="h-12 w-12 mx-auto mb-4 opacity-20" />
                 <p>You haven't completed any CBT sessions yet.</p>
-                <Button variant="link" className="mt-2">
-                  <Link to="/cbt">Start practicing now</Link>
+                <Button variant="link" className="mt-2" onClick={() => navigate('/cbt')}>
+                  Start practicing now
                 </Button>
               </CardContent>
             </Card>

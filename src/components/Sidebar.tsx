@@ -59,7 +59,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ onClose, isCollapsed = false, 
                          profile?.department?.toLowerCase() === 'vendor';
 
   const isAtLeastLevel2 = profile?.level === '2' || profile?.level === '3' || profile?.level === '4' || profile?.level === '5';
-  const isAdmin = profile?.level === '3' || profile?.level === '4' || profile?.level === '5';
+  const isAdmin = profile?.level === '4' || profile?.level === '5';
   const isAdminPath = location.pathname.startsWith('/administrator');
 
   interface SidebarNavItem {

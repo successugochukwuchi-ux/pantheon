@@ -1,10 +1,9 @@
-
-const katex = require('katex');
-const { autoCorrectLatexSyntax, autoCorrectMathExpression } = require('./src/lib/latexAutoCorrect.ts');
+import katex from 'katex';
+import { autoCorrectLatexSyntax, autoCorrectMathExpression } from './src/lib/latexAutoCorrect.ts';
 
 function renderMathToKatexHtml(text) {
   let processed = autoCorrectLatexSyntax(text);
-  processed = processed.replace(/(?<!\)\([^\$\n]+?)(?<!\)\$/g, (fullMatch, mathContent) => {
+  processed = processed.replace(/(?<!\\)\$([^$\n]+?)(?<!\\)\$/g, (fullMatch, mathContent) => {
     const rawMath = mathContent.trim();
     if (!rawMath) return fullMatch;
     const cleaned = autoCorrectMathExpression(rawMath);
@@ -22,3 +21,4 @@ console.log('INPUT:', str);
 const res = renderMathToKatexHtml(str);
 console.log('CONTAINS KATEX:', res.includes('katex'));
 console.log('SAMPLE OUTPUT:', res.slice(0, 100));
+

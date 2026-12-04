@@ -65,7 +65,7 @@ const DiscussionBubble = React.memo(function DiscussionBubble({
   C: any;
   s: any;
 }) {
-  const isAdmin = msg.userLevel === '3' || msg.userLevel === '4';
+  const isAdmin = ['3', '4', '5'].includes(String(msg.userLevel || ''));
   const timeText = useMemo(() => {
     try {
       return new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });

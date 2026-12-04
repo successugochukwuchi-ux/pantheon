@@ -23,13 +23,16 @@ export class EmailWorker {
 
   private createClient(): ImapFlow {
     const config = takanoStore.getConfig();
+    if (!config.imapUser || !config.imapPassword) {
+      throw new Error('IMAP credentials are not configured.');
+    }
     return new ImapFlow({
       host: config.imapHost || 'imap.gmail.com',
       port: config.imapPort || 993,
       secure: true,
       auth: {
-        user: config.imapUser || 'successugochukwuchi@gmail.com',
-        pass: (config.imapPassword || 'vgvvugojqnqpcfme').replace(/\s+/g, ''),
+        user: config.imapUser,
+        pass: config.imapPassword.replace(/\s+/g, ''),
       },
       logger: false,
       // Optimize socket timeouts for rapid polling
@@ -95,6 +98,7 @@ export class EmailWorker {
   public async start() {
     if (this.isRunning) return;
     this.isRunning = true;
+    await takanoStore.readyPromise.catch(() => {});
 
     // Check if there are active vendor purchases already pending from earlier
     const active = takanoStore.getActivePendingOrders();
@@ -244,6 +248,14 @@ export class EmailWorker {
       };
     }
 
+    if (!config.imapUser || !config.imapPassword) {
+      return {
+        newEmailsProcessed: 0,
+        errors: ['IMAP credentials are not configured'],
+        status: 'DISABLED',
+      };
+    }
+
     const activeOrders = takanoStore.getActivePendingOrders();
     const hasActiveOrders = activeOrders.length > 0;
 
@@ -269,23 +281,27 @@ export class EmailWorker {
 
       const lock = await client.getMailboxLock('INBOX');
       try {
+        if (client.mailbox && typeof client.mailbox.uidValidity === 'number') {
+          uidTracker.setUidValidity(client.mailbox.uidValidity);
+        }
         await client.noop(); // Synchronize latest inbox state
 
-        const targetSender = (config.targetSender || 'successcugo@gmail.com').toLowerCase().trim();
+        const targetSender = (config.targetSender || '').toLowerCase().trim();
 
         // DATE-RESTRICTED SEARCH (LAST 1 DAY ONLY):
         // Prevents Gmail IMAP from searching years of email history, returning UIDs in milliseconds
         const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
         let searchUids: number[] = [];
 
-        try {
-          searchUids = await client.search({ from: targetSender, since: oneDayAgo }, { uid: true });
-        } catch (searchErr) {
-          // Fallback search: recent unseen messages from last 1 day
-          searchUids = await client.search({ unseen: true, since: oneDayAgo }, { uid: true });
+        if (targetSender) {
+          try {
+            searchUids = await client.search({ from: targetSender, since: oneDayAgo }, { uid: true });
+          } catch {
+            searchUids = await client.search({ unseen: true, since: oneDayAgo }, { uid: true });
+          }
         }
 
-        // If specific sender search returned nothing, fallback to checking unseen from last 1 day
+        // If specific sender search returned nothing or isn't set, fallback to checking unseen from last 1 day
         if (searchUids.length === 0) {
           try {
             searchUids = await client.search({ unseen: true, since: oneDayAgo }, { uid: true });
@@ -374,14 +390,17 @@ export class EmailWorker {
                 continue;
               }
 
-              // 3. AMOUNT PRE-MATCH GATE: Fast text check for active order exact amount or kobo slot
+              // 3. AMOUNT PRE-MATCH GATE: Fast numeric-boundary check for active order exact amount or kobo slot
               if (!containsTestKeyword && currentPendingOrders.length > 0 && !options?.force) {
                 const normalizedText = (subject + ' ' + rawBody).replace(/,/g, '');
+                const matchesNumberToken = (token: string) => {
+                  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                  return new RegExp(`(?:^|[^\\d.])${escaped}(?:$|[^\\d])`).test(normalizedText);
+                };
                 const matchesAnyOrderAmount = currentPendingOrders.some((order) => {
                   const exactStr = order.exactPayableAmount.toFixed(2);
                   const baseStr = String(order.baseAmount);
-                  const slotStr = order.koboSlot.toFixed(2);
-                  return normalizedText.includes(exactStr) || normalizedText.includes(baseStr) || normalizedText.includes(slotStr);
+                  return matchesNumberToken(exactStr) || matchesNumberToken(baseStr);
                 });
 
                 if (!matchesAnyOrderAmount) {

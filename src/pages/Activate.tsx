@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { doc, getDoc, updateDoc, setDoc, serverTimestamp, writeBatch, collection, query, where, getDocs, increment, addDoc } from 'firebase/firestore';
+import { doc, getDoc, updateDoc, setDoc, collection, query, where, getDocs, increment, addDoc, runTransaction } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { Button } from '../components/ui/button';
@@ -44,49 +44,56 @@ export default function Activate() {
     
     setLoading(true);
     try {
-      // 1. Check if quota still exists (double check)
       const promoRef = doc(db, 'system', 'promo');
-      const promoSnap = await getDoc(promoRef);
-      const currentPromo = promoSnap.data();
+      const userRef = doc(db, 'users', user.uid);
 
-      if (!currentPromo?.isActive || currentPromo.count >= currentPromo.quota) {
+      const txResult = await runTransaction(db, async (transaction) => {
+        const promoSnap = await transaction.get(promoRef);
+        const userSnap = await transaction.get(userRef);
+        const currentPromo = promoSnap.data();
+        const currentCount = Number(currentPromo?.count || 0);
+        const currentQuota = Number(currentPromo?.quota || 0);
+
+        if (!currentPromo?.isActive || currentCount >= currentQuota) {
+          return { ended: true, quota: currentQuota };
+        }
+
+        const nextCount = currentCount + 1;
+        const isPromoEnded = nextCount >= currentQuota;
+
+        transaction.update(promoRef, {
+          count: nextCount,
+          isActive: !isPromoEnded
+        });
+
+        const existingLevel = String(userSnap.data()?.level || profile?.level || '1');
+        const promoUserPayload: any = {
+          isActivated: true,
+          activatedViaPromo: true
+        };
+        if (existingLevel === '3') {
+          promoUserPayload.level = '3';
+          promoUserPayload.remainingsemesters = 1;
+          promoUserPayload.remainingSemesters = 1;
+        }
+
+        transaction.update(userRef, promoUserPayload);
+        return { ended: false, isPromoEnded, quota: currentQuota };
+      });
+
+      if (txResult.ended) {
         toast.error("Free activation has ended. Please enter an activation pin.");
         setLoading(false);
         return;
       }
 
-      // 2. Atomic update via batch
-      const batch = writeBatch(db);
-      const isPromoEnded = (currentPromo.count || 0) + 1 >= currentPromo.quota;
-      
-      batch.update(promoRef, {
-        count: (currentPromo.count || 0) + 1,
-        // Auto-disable if quota reached
-        isActive: !isPromoEnded
-      });
-
-      const isVendorAccount = profile?.level === '3';
-      const promoUserPayload: any = {
-        isActivated: true,
-        activatedViaPromo: true
-      };
-      if (isVendorAccount) {
-        promoUserPayload.level = '3';
-        promoUserPayload.remainingsemesters = 1;
-        promoUserPayload.remainingSemesters = 1;
-      }
-
-      batch.update(doc(db, 'users', user.uid), promoUserPayload);
-
-      await batch.commit();
-
-      if (isPromoEnded) {
+      if (txResult.isPromoEnded) {
         sendTelegramAlert(
           `<b>🎉 ALERT: PROMO MODE COMPLETED</b>\n\n` +
           `<b>Source:</b> {source}\n` +
           `<b>Completed Because:</b> Quota fully completed!\n` +
-          `<b>Original Quota:</b> ${currentPromo.quota}\n` +
-          `<b>Total Activations:</b> ${currentPromo.quota}\n` +
+          `<b>Original Quota:</b> ${txResult.quota}\n` +
+          `<b>Total Activations:</b> ${txResult.quota}\n` +
           `<b>Time Completed:</b> ${new Date().toLocaleString()}`
         );
       }
@@ -110,110 +117,125 @@ export default function Activate() {
 
   const handleActivate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (pin.length !== 12) {
+    const trimmedPin = pin.trim();
+    if (!/^\d{12}$/.test(trimmedPin)) {
       toast.error('Activation pin must be 12 digits');
       return;
     }
 
     setLoading(true);
     try {
-      const pinPath = `activationCodes/${pin}`;
-      let pinSnap;
+      const pinPath = `activationCodes/${trimmedPin}`;
+      const pinRef = doc(db, 'activationCodes', trimmedPin);
+      const userRef = doc(db, 'users', user!.uid);
+
+      let txOutcome: {
+        error?: string;
+        pinData?: any;
+        commissionCredited?: { vendorId: string; vendorStudentId: string; amount: number };
+      } = {};
+
       try {
-        const pinRef = doc(db, 'activationCodes', pin);
-        pinSnap = await getDoc(pinRef);
-      } catch (error) {
-        handleFirestoreError(error, OperationType.GET, pinPath);
-        return;
-      }
+        txOutcome = await runTransaction(db, async (transaction) => {
+          const pinSnap = await transaction.get(pinRef);
+          if (!pinSnap.exists()) {
+            return { error: 'Invalid activation pin' };
+          }
+          const pinData = pinSnap.data();
+          if (pinData.isUsed) {
+            return { error: 'This pin has already been used' };
+          }
 
-      if (!pinSnap.exists()) {
-        toast.error('Invalid activation pin');
-        return;
-      }
+          const userSnap = await transaction.get(userRef);
+          let vendorSnap: any = null;
+          const shouldCreditVendor = Boolean(pinData.isOnDemand && pinData.assignedTo && !pinData.commissionEarned);
+          const vendorRef = shouldCreditVendor ? doc(db, 'users', pinData.assignedTo) : null;
+          if (vendorRef) {
+            vendorSnap = await transaction.get(vendorRef);
+          }
 
-      const pinData = pinSnap.data();
-      if (pinData.isUsed) {
-        toast.error('This pin has already been used');
-        return;
-      }
+          const nowIso = new Date().toISOString();
+          const pinUpdatePayload: any = {
+            isUsed: true,
+            usedBy: user?.uid,
+            usedByStudentId: profile?.studentId || '',
+            usedAt: nowIso
+          };
 
-      // Mark pin as used
-      try {
-        const pinRef = doc(db, 'activationCodes', pin);
-
-        const pinUpdatePayload: any = {
-          isUsed: true,
-          usedBy: user?.uid,
-          usedByStudentId: profile?.studentId || '',
-          usedAt: new Date().toISOString()
-        };
-
-        // If this was an On-Demand PIN, credit the vendor's wallet balance
-        if (pinData.isOnDemand && pinData.assignedTo && !pinData.commissionEarned) {
-          const commAmount = pinData.commissionAmount || Math.round((pinData.price || 1000) * 0.15);
-          pinUpdatePayload.commissionEarned = true;
-          pinUpdatePayload.commissionCreditedAt = new Date().toISOString();
-
-          try {
-            const vendorRef = doc(db, 'users', pinData.assignedTo);
-            await updateDoc(vendorRef, {
+          let commissionCredited: { vendorId: string; vendorStudentId: string; amount: number } | undefined;
+          if (shouldCreditVendor && vendorRef && vendorSnap && vendorSnap.exists()) {
+            const commAmount = pinData.commissionAmount || Math.round((pinData.price || 1000) * 0.15);
+            pinUpdatePayload.commissionEarned = true;
+            pinUpdatePayload.commissionCreditedAt = nowIso;
+            transaction.update(vendorRef, {
               walletBalance: increment(commAmount),
               totalEarned: increment(commAmount)
             });
-
-            await addDoc(collection(db, 'wallet_transactions'), {
+            commissionCredited = {
               vendorId: pinData.assignedTo,
               vendorStudentId: pinData.assignedToStudentId || '',
-              type: 'commission',
-              amount: commAmount,
-              pinCode: pin,
-              activatedByStudentId: profile?.studentId || '',
-              description: `On-Demand Commission for activated PIN #${pin}`,
-              createdAt: new Date().toISOString()
-            });
-          } catch (commErr) {
-            console.error("Failed to credit vendor commission on activation:", commErr);
+              amount: commAmount
+            };
           }
-        }
 
-        await updateDoc(pinRef, pinUpdatePayload);
+          const existingLevel = String(userSnap.data()?.level || profile?.level || '1');
+          const isVendorAccount = existingLevel === '3';
+          const isAdminAccount = existingLevel === '4' || existingLevel === '5';
+          const isPlusPin = pinData.type === 'plus';
 
-        // Update stats unused/used pin counts
-        try {
-          await setDoc(doc(db, 'system', 'stats'), {
-            totalUnusedPins: increment(-1),
-            totalUsedPins: increment(1)
-          }, { merge: true });
-        } catch (statsErr) {
-          console.error("Failed to update stats on activation:", statsErr);
-        }
+          const updateData: any = {
+            isActivated: true,
+            level: isAdminAccount ? existingLevel : (isVendorAccount ? '3' : (isPlusPin ? '2' : '1'))
+          };
+
+          if (isVendorAccount) {
+            const semestersToAdd = isPlusPin ? 2 : 1;
+            updateData.remainingsemesters = semestersToAdd;
+            updateData.remainingSemesters = semestersToAdd;
+          }
+
+          transaction.update(pinRef, pinUpdatePayload);
+          transaction.update(userRef, updateData);
+
+          return { pinData, commissionCredited };
+        });
       } catch (error) {
         handleFirestoreError(error, OperationType.UPDATE, pinPath);
         return;
       }
 
-      // Activate user
-      const userPath = `users/${user!.uid}`;
-      try {
-        const isVendorAccount = profile?.level === '3';
-        const isPlusPin = pinData.type === 'plus';
-
-        const updateData: any = {
-          isActivated: true,
-          level: isVendorAccount ? '3' : (isPlusPin ? '2' : '1')
-        };
-
-        if (isVendorAccount) {
-          const semestersToAdd = isPlusPin ? 2 : 1;
-          updateData.remainingsemesters = semestersToAdd;
-          updateData.remainingSemesters = semestersToAdd;
-        }
-
-        await updateDoc(doc(db, 'users', user!.uid), updateData);
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, userPath);
+      if (txOutcome.error) {
+        toast.error(txOutcome.error);
         return;
+      }
+
+      const pinData = txOutcome.pinData;
+
+      if (txOutcome.commissionCredited) {
+        try {
+          await addDoc(collection(db, 'wallet_transactions'), {
+            vendorId: txOutcome.commissionCredited.vendorId,
+            vendorStudentId: txOutcome.commissionCredited.vendorStudentId,
+            type: 'commission',
+            amount: txOutcome.commissionCredited.amount,
+            pinCode: trimmedPin,
+            activatedByStudentId: profile?.studentId || '',
+            description: `On-Demand Commission for activated PIN #${trimmedPin}`,
+            createdAt: new Date().toISOString()
+          });
+        } catch (commErr) {
+          console.error("Failed to log vendor commission on activation:", commErr);
+        }
+      }
+
+      // Update stats unused/used pin counts
+      try {
+        await setDoc(doc(db, 'system', 'stats'), {
+          totalUnusedPins: increment(-1),
+          totalUsedPins: increment(1)
+        }, { merge: true });
+      } catch (statsErr) {
+        console.error("Failed to update stats on activation:", statsErr);
       }
 
       // Automatically check and upgrade referrer once they reach the Overseer-configured activated referral threshold

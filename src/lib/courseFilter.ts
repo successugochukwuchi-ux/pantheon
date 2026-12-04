@@ -100,7 +100,10 @@ export async function getFilteredCoursesForStudent(
 
       // C. The user's department is a part of the same discipline as the course
       const hasSharedDiscipline = courseDisciplines.some(d =>
-        (d.departments || []).some(dept => dept.toLowerCase().trim() === userDept)
+        (d.departments || []).some((dept: any) => {
+          const deptName = typeof dept === 'string' ? dept : dept?.name || '';
+          return deptName.toLowerCase().trim() === userDept;
+        })
       );
 
       if (!hasSharedDiscipline) {
@@ -109,7 +112,7 @@ export async function getFilteredCoursesForStudent(
 
       // D. The user is of the same level as the course i.e user's academiclevel matches the course's level
       const courseLevelNorm = normalizeLvl(course.level);
-      if (userLevelNorm !== courseLevelNorm) {
+      if (applyLevelFilter && userLevelNorm !== courseLevelNorm) {
         return false;
       }
 

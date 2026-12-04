@@ -22,7 +22,7 @@ interface AIAssistantProps {
 
 export function AIAssistant({ noteContent, noteTitle }: AIAssistantProps) {
   const { profile } = useAuth();
-  const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4';
+  const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4' && profile?.level !== '5';
 
   const [isOpen, setIsOpen] = useState(false);
   const [isMinimized, setIsMinimized] = useState(false);

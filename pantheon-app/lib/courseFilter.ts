@@ -14,18 +14,6 @@ async function getDisciplinesCached(): Promise<any[]> {
     return memoryDisciplines;
   }
 
-  // Try AsyncStorage first so we never block on slow network or consume quota
-  if (!memoryDisciplines) {
-    try {
-      const cached = await AsyncStorage.getItem('colearn_disciplines_cache');
-      if (cached) {
-        memoryDisciplines = JSON.parse(cached);
-        memoryDisciplinesTime = now;
-        return memoryDisciplines;
-      }
-    } catch {}
-  }
-
   const fetchFresh = async () => {
     try {
       const disciplineSnap = await Promise.race([
@@ -41,6 +29,22 @@ async function getDisciplinesCached(): Promise<any[]> {
       return memoryDisciplines || [];
     }
   };
+
+  // Try AsyncStorage first so we never block on slow network or consume quota
+  if (!memoryDisciplines) {
+    try {
+      const cached = await AsyncStorage.getItem('colearn_disciplines_cache');
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed)) {
+          memoryDisciplines = parsed;
+          memoryDisciplinesTime = now;
+          fetchFresh();
+          return memoryDisciplines;
+        }
+      }
+    } catch {}
+  }
 
   if (memoryDisciplines && memoryDisciplines.length > 0) {
     // Refresh in background without blocking UI

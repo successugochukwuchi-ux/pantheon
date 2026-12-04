@@ -167,9 +167,20 @@ export async function analyzeEmailWithLLM(
 
   // STEP 2: SECONDARY LLM BACKUP
   // Only invoked if Fast Regex was unable to parse an exact amount or was ambiguous on non-standard format
+  if (!config.llmApiKey) {
+    takanoStore.addAuditLog({
+      source: 'IMAP_WORKER',
+      status: 'INFO',
+      from: fromAddress,
+      subject,
+      message: 'Skipping secondary LLM fallback because no LLM API key is configured.',
+    });
+    return fastResult;
+  }
+
   const openaiClient = new OpenAI({
     baseURL: config.llmBaseUrl || 'https://api.xkiro.com/v1',
-    apiKey: config.llmApiKey || 'sk-xt-8efce7fdc46238b3456fafcf36713ce45ff83a0a52df9581',
+    apiKey: config.llmApiKey,
   });
 
   try {
@@ -336,14 +347,14 @@ export function fallbackRegexExtraction(
     }
   }
 
-  // Pass B: Cross-reference active pending order exact payable amounts or slots in text
+  // Pass B: Cross-reference active pending order exact payable amounts in text (exact numeric boundaries)
   if (!amount) {
     const activeOrders = takanoStore.getActivePendingOrders();
     const cleanCombined = combined.replace(/,/g, '');
     for (const order of activeOrders) {
       const exactStr = order.exactPayableAmount.toFixed(2);
-      const slotStr = order.koboSlot.toFixed(2);
-      if (cleanCombined.includes(exactStr) || cleanCombined.includes(slotStr)) {
+      const escapedExact = exactStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (new RegExp(`(?:^|[^\\d.])${escapedExact}(?:$|[^\\d])`).test(cleanCombined)) {
         amount = order.exactPayableAmount;
         break;
       }

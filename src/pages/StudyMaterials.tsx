@@ -10,8 +10,6 @@ import { Search, BookOpen, ChevronRight, ArrowLeft, AlertCircle, History, HelpCi
 import { Course, Note } from '../types';
 import ReactMarkdown from 'react-markdown';
 import remarkMath from 'remark-math';
-import rehypeKatex from 'rehype-katex';
-import rehypeRaw from 'rehype-raw';
 import remarkGfm from 'remark-gfm';
 import 'katex/dist/katex.min.css';
 import { Alert, AlertDescription, AlertTitle } from '../components/ui/alert';
@@ -19,7 +17,8 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../components/
 import { NoteBlock } from '../components/NoteBuilder';
 import { SafeMathRenderer, prepareMarkdownMath } from '../components/SafeMathRenderer';
 import { parsePlxStringToBlocks } from '../lib/plxParser';
-import { customPlxComponents } from '../components/MathMarkdown';
+import { customPlxComponents, SAFE_REHYPE_PLUGINS } from '../components/MathMarkdown';
+import { deterministicShuffle } from '../lib/utils';
 import VideoPlayer from '../components/VideoPlayer';
 import { NoteProgressTracker } from '../components/NoteProgressTracker';
 import { ScientificCalculator } from '../components/ScientificCalculator';
@@ -138,7 +137,7 @@ export default function StudyMaterials() {
     }).catch((error) => {
       console.error("Courses fetch error in StudyMaterials:", error);
     });
-  }, [systemConfig, isHoliday, showAllSemesters]);
+  }, [systemConfig, isHoliday, showAllSemesters, profile]);
 
   useEffect(() => {
     if (!selectedCourse) {
@@ -224,7 +223,7 @@ export default function StudyMaterials() {
                   <h1 className="text-3xl font-bold mb-4">
                     <ReactMarkdown
                       remarkPlugins={[remarkMath, remarkGfm]}
-                      rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                      rehypePlugins={SAFE_REHYPE_PLUGINS}
                       components={customPlxComponents}
                     >
                       {prepareMarkdownMath(block.content)}
@@ -235,7 +234,7 @@ export default function StudyMaterials() {
                   <h2 className="text-2xl font-bold mb-3">
                     <ReactMarkdown
                       remarkPlugins={[remarkMath, remarkGfm]}
-                      rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                      rehypePlugins={SAFE_REHYPE_PLUGINS}
                       components={customPlxComponents}
                     >
                       {prepareMarkdownMath(block.content)}
@@ -246,7 +245,7 @@ export default function StudyMaterials() {
                   <div className="prose dark:prose-invert max-w-none">
                     <ReactMarkdown
                       remarkPlugins={[remarkMath, remarkGfm]}
-                      rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                      rehypePlugins={SAFE_REHYPE_PLUGINS}
                       components={customPlxComponents}
                     >
                       {prepareMarkdownMath(block.content)}
@@ -273,7 +272,7 @@ export default function StudyMaterials() {
                                   <th key={colIndex} className="p-3.5 font-bold text-primary border-r border-border/60 last:border-r-0">
                                     <ReactMarkdown
                                       remarkPlugins={[remarkMath, remarkGfm]}
-                                      rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                                      rehypePlugins={SAFE_REHYPE_PLUGINS}
                                       components={customPlxComponents}
                                     >
                                       {prepareMarkdownMath(cell)}
@@ -299,7 +298,7 @@ export default function StudyMaterials() {
                                   <td key={colIndex} className="p-3.5 text-foreground/90 border-r border-border/40 last:border-r-0 min-w-[120px]">
                                     <ReactMarkdown
                                       remarkPlugins={[remarkMath, remarkGfm]}
-                                      rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                                      rehypePlugins={SAFE_REHYPE_PLUGINS}
                                       components={customPlxComponents}
                                     >
                                       {prepareMarkdownMath(cell)}
@@ -320,7 +319,7 @@ export default function StudyMaterials() {
                   <div className="prose dark:prose-invert max-w-none my-6">
                     <ReactMarkdown
                       remarkPlugins={[remarkMath, remarkGfm]}
-                      rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                      rehypePlugins={SAFE_REHYPE_PLUGINS}
                       components={customPlxComponents}
                     >
                       {prepareMarkdownMath(block.content)}
@@ -367,7 +366,7 @@ export default function StudyMaterials() {
                           <CardTitle className="text-lg mt-2">
                             <ReactMarkdown
                               remarkPlugins={[remarkMath, remarkGfm]}
-                              rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                              rehypePlugins={SAFE_REHYPE_PLUGINS}
                               components={customPlxComponents}
                             >
                               {prepareMarkdownMath(data.question)}
@@ -376,16 +375,20 @@ export default function StudyMaterials() {
                         </CardHeader>
                         <CardContent className="pt-6">
                           <div className="grid gap-3">
-                            {[
-                              { text: data.correct || '', isCorrect: true },
-                              ...(data.incorrect || []).map((a: string) => ({ text: a, isCorrect: false }))
-                            ].sort(() => Math.random() - 0.5).map((opt, i) => (
+                            {deterministicShuffle(
+                              [
+                                { text: data.correct || '', isCorrect: true },
+                                ...(data.incorrect || []).map((a: string) => ({ text: a, isCorrect: false }))
+                              ],
+                              (o) => o.text,
+                              block.id || data.question || ''
+                            ).map((opt, i) => (
                               <div key={i} className="group relative">
                                 <div className="w-full flex items-center justify-between p-4 rounded-xl border border-border bg-background hover:bg-muted transition-all cursor-help">
                                   <span className="flex-1 text-sm">
                                     <ReactMarkdown
                                       remarkPlugins={[remarkMath, remarkGfm]}
-                                      rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                                      rehypePlugins={SAFE_REHYPE_PLUGINS}
                                       components={customPlxComponents}
                                     >
                                       {prepareMarkdownMath(opt.text)}
@@ -410,7 +413,7 @@ export default function StudyMaterials() {
                               <div className="text-sm text-muted-foreground italic">
                                 <ReactMarkdown
                                   remarkPlugins={[remarkMath, remarkGfm]}
-                                  rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                                  rehypePlugins={SAFE_REHYPE_PLUGINS}
                                   components={customPlxComponents}
                                 >
                                   {prepareMarkdownMath(data.explanation)}

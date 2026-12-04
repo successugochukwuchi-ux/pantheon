@@ -743,25 +743,23 @@ async function synthesizeSmallChunkWithRetry(
   }
 
   const promise = (async (): Promise<Buffer> => {
-    // 1. Try Google TTS first for instant (<300ms) reliable response without timeouts
+    // 1. Try Edge TTS pooled socket first so requested neural voice & rate take effect
     try {
-      const googleBuf = await synthesizeViaGoogleTTS(cleanSub);
-      if (googleBuf && googleBuf.length > 32) {
-        storeInCache(cacheKey, googleBuf);
-        return googleBuf;
-      }
-    } catch {}
-
-    // 2. Try Edge TTS pooled socket as secondary
-    try {
-      const buf = await synthesizeTurnOnPooledSocket(cleanSub, voice, rate, 1200);
+      const buf = await synthesizeTurnOnPooledSocket(cleanSub, voice, rate, 2200);
       if (buf && buf.length > 64) {
         storeInCache(cacheKey, buf);
         return buf;
       }
     } catch {}
 
-    // 3. Absolute fallback: Google TTS
+    // 2. Fallback to Communicate library stream / Google TTS
+    const fallbackBuf = await synthesizeViaCommunicateFallback(cleanSub, voice, rate, 2500);
+    if (fallbackBuf && fallbackBuf.length > 32) {
+      storeInCache(cacheKey, fallbackBuf);
+      return fallbackBuf;
+    }
+
+    // 3. Final fallback: direct Google TTS
     const finalBuf = await synthesizeViaGoogleTTS(cleanSub);
     storeInCache(cacheKey, finalBuf);
     return finalBuf;

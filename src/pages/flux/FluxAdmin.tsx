@@ -29,6 +29,7 @@ import {
 import { toast } from 'sonner';
 import { motion, AnimatePresence } from 'motion/react';
 import { Badge } from '../../components/ui/badge';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '../../components/ui/dialog';
 import { NoteBuilder } from '../../components/NoteBuilder';
 import { cn } from '../../lib/utils';
 
@@ -94,6 +95,7 @@ const FluxAdmin: React.FC = () => {
   const [selectedModuleId, setSelectedModuleId] = useState<string | null>(null);
   const [selectedMilestoneId, setSelectedMilestoneId] = useState<string | null>(null);
   const [selectedExamModuleId, setSelectedExamModuleId] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<{ type: 'module' | 'track'; id: string } | null>(null);
 
   useEffect(() => {
     if (user) {
@@ -161,7 +163,10 @@ const FluxAdmin: React.FC = () => {
   };
 
   const removeModule = (mId: string) => {
-    if (!window.confirm('Delete this module and all its milestones?')) return;
+    setPendingDelete({ type: 'module', id: mId });
+  };
+
+  const confirmRemoveModule = (mId: string) => {
     setEditModules(editModules.filter(m => m.id !== mId));
     if (selectedModuleId === mId || selectedExamModuleId === mId) {
       setSelectedModuleId(null);
@@ -239,7 +244,7 @@ const FluxAdmin: React.FC = () => {
   };
 
   const handleSaveTrack = async () => {
-    if (!profile || (profile.level !== '3' && profile.level !== '4')) {
+    if (!profile || (profile.level !== '3' && profile.level !== '4' && profile.level !== '5')) {
       toast.error('Insufficient permissions');
       return;
     }
@@ -304,9 +309,11 @@ const FluxAdmin: React.FC = () => {
     }
   };
 
-  const handleDeleteTrack = async (id: string) => {
-    if (!window.confirm('Are you sure you want to delete this track? This cannot be undone.')) return;
+  const handleDeleteTrack = (id: string) => {
+    setPendingDelete({ type: 'track', id });
+  };
 
+  const confirmDeleteTrack = async (id: string) => {
     try {
       await deleteDoc(doc(db, 'flux_tracks', id));
       toast.success('Track deleted from ecosystem');
@@ -926,6 +933,39 @@ const FluxAdmin: React.FC = () => {
           </motion.div>
         )}
       </AnimatePresence>
+
+      <Dialog open={!!pendingDelete} onOpenChange={(open) => !open && setPendingDelete(null)}>
+        <DialogContent className="sm:max-w-[400px]">
+          <DialogHeader>
+            <DialogTitle>
+              {pendingDelete?.type === 'module' ? 'Delete Module' : 'Delete Flux Track'}
+            </DialogTitle>
+            <DialogDescription>
+              {pendingDelete?.type === 'module'
+                ? 'Delete this module and all its milestones?'
+                : 'Are you sure you want to delete this track? This cannot be undone.'}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setPendingDelete(null)}>Cancel</Button>
+            <Button
+              variant="destructive"
+              onClick={async () => {
+                if (!pendingDelete) return;
+                const target = pendingDelete;
+                setPendingDelete(null);
+                if (target.type === 'module') {
+                  confirmRemoveModule(target.id);
+                } else {
+                  await confirmDeleteTrack(target.id);
+                }
+              }}
+            >
+              Delete
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };

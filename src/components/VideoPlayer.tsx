@@ -370,7 +370,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({ url, title }) => {
         id="video-controls"
         className={cn(
           "absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/95 via-black/60 to-transparent p-4 transition-opacity duration-300 flex flex-col gap-3",
-          showControls || !playing ? "opacity-100 cursor-default" : "opacity-0 pointer-events-none pointer-events-none"
+          showControls || !playing ? "opacity-100 cursor-default" : "opacity-0 pointer-events-none"
         )}
         onContextMenu={handleContextMenu}
       >
@@ -385,7 +385,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({ url, title }) => {
               onValueChange={(value) => setPlayed(value[0])}
               onPointerUp={() => {
                 setSeeking(false);
-                playerRef.current?.seekTo(played);
+                playerRef.current?.seekTo(played, 'fraction');
               }}
               className="cursor-pointer py-1"
             />
@@ -413,7 +413,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({ url, title }) => {
                 variant="ghost"
                 size="icon"
                 className="text-white hover:bg-white/10 h-7 w-7 rounded-full"
-                onClick={() => playerRef.current?.seekTo(Math.max(0, (played * duration) - 10))}
+                onClick={() => {
+                  if (duration > 0) {
+                    playerRef.current?.seekTo(Math.max(0, (played * duration) - 10), 'seconds');
+                  }
+                }}
                 title="Rewind 10s"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
@@ -423,7 +427,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({ url, title }) => {
                 variant="ghost"
                 size="icon"
                 className="text-white hover:bg-white/10 h-7 w-7 rounded-full"
-                onClick={() => playerRef.current?.seekTo(Math.min(duration, (played * duration) + 10))}
+                onClick={() => {
+                  if (duration > 0) {
+                    playerRef.current?.seekTo(Math.min(duration, (played * duration) + 10), 'seconds');
+                  }
+                }}
                 title="Forward 10s"
               >
                 <RotateCw className="h-3.5 w-3.5" />

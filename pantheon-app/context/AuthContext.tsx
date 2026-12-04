@@ -142,16 +142,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (cachedProfile) {
           setProfile(JSON.parse(cachedProfile));
         }
+      } catch (err) {
+        console.log('Failed to load cached profile:', err);
+      }
+      try {
         const cachedConfig = await AsyncStorage.getItem('colearn_system_config');
         if (cachedConfig) {
           setSystemConfig(JSON.parse(cachedConfig));
         }
+      } catch (err) {
+        console.log('Failed to load cached system config:', err);
+      }
+      try {
         const cachedPromo = await AsyncStorage.getItem('colearn_promo_config');
         if (cachedPromo) {
           setPromoConfig(JSON.parse(cachedPromo));
         }
       } catch (err) {
-        console.log('Failed to load cached auth details:', err);
+        console.log('Failed to load cached promo config:', err);
       }
 
       // Fetch system config and save locally
@@ -300,10 +308,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           return;
         }
 
-        const isLevel5 = userData.level === '5' || String(userData.level) === '5' || user.email === 'successugochukwuchi@gmail.com';
+        const isLevel5 = userData.level === '5' || String(userData.level) === '5' || (user.email || '').toLowerCase().trim() === 'successugochukwuchi@gmail.com';
         const isExemptFromDeviceLimit = isLevel5 || isLevel3Vendor;
-        let devices = userData.devices || [];
+        let devices = Array.isArray(userData.devices) ? userData.devices : [];
         const currentDevices = devices.filter((d: any) => d.semester === currentSemester);
+        const otherSemesterDevices = devices.filter((d: any) => d.semester !== currentSemester);
         const deviceWord = studentDeviceLimit === 1 ? 'device' : 'devices';
 
         let deviceId = await getUserDeviceUUID(user.uid);
@@ -324,6 +333,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                   semester: currentSemester,
                   deviceLimit: studentDeviceLimit,
                 });
+                await AsyncStorage.removeItem('colearn_profile').catch(() => {});
                 setProfile(null);
                 signOut(auth).catch(() => {});
                 Alert.alert(
@@ -357,11 +367,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                   addedAt: new Date().toISOString()
                 };
                 currentDevices.push(newDevice);
-                await updateDoc(doc(db, 'users', user.uid), { devices: currentDevices }).catch(() => {});
+                await updateDoc(doc(db, 'users', user.uid), { devices: [...otherSemesterDevices, ...currentDevices] }).catch(() => {});
               }
             } else if (matched.name !== deviceName) {
               matched.name = deviceName;
-              await updateDoc(doc(db, 'users', user.uid), { devices: currentDevices }).catch(() => {});
+              await updateDoc(doc(db, 'users', user.uid), { devices: [...otherSemesterDevices, ...currentDevices] }).catch(() => {});
             }
           } else {
             // First time on this device for this user account
@@ -375,6 +385,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 semester: currentSemester,
                 deviceLimit: studentDeviceLimit,
               });
+              await AsyncStorage.removeItem('colearn_profile').catch(() => {});
               setProfile(null);
               signOut(auth).catch(() => {});
               Alert.alert(
@@ -408,7 +419,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 addedAt: new Date().toISOString()
               };
               currentDevices.push(newDevice);
-              await updateDoc(doc(db, 'users', user.uid), { devices: currentDevices }).catch(() => {});
+              await updateDoc(doc(db, 'users', user.uid), { devices: [...otherSemesterDevices, ...currentDevices] }).catch(() => {});
             }
           }
         }
@@ -434,7 +445,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               return;
             }
 
-            const isUserLevel5 = data.level === '5' || String(data.level) === '5' || user.email === 'successugochukwuchi@gmail.com';
+            const isUserLevel5 = data.level === '5' || String(data.level) === '5' || (user.email || '').toLowerCase().trim() === 'successugochukwuchi@gmail.com';
             const liveDevices = (data.devices || []).filter((d: any) => d.semester === currentSemester);
             
             // Disconnect ONLY if activeDeviceId was explicitly removed from liveDevices (exempt L5 & Vendors)
@@ -503,11 +514,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                     const refSnap = await getDocs(
                       query(
                         collection(db, 'users'),
-                        where('referredBy', '==', user.uid),
-                        where('isActivated', '==', true)
+                        where('referredBy', '==', user.uid)
                       )
                     );
-                    if (refSnap.size >= threshold) {
+                    const activatedRefCount = refSnap.docs.filter((d) => d.data().isActivated === true).length;
+                    if (activatedRefCount >= threshold) {
                       await updateDoc(doc(db, 'users', user.uid), { level: '2' });
                     }
                   }
@@ -747,7 +758,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             knownAnnouncementIds.add(change.doc.id);
             
             // Check university filter
-            if (data.At && profile.At && data.At !== profile.At) {
+            if (data.At && profile.At && String(data.At).toLowerCase().trim() !== String(profile.At).toLowerCase().trim()) {
               return;
             }
             
@@ -794,7 +805,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           if (change.type === 'added' && !knownNewsIds.has(change.doc.id)) {
             const data = change.doc.data();
             knownNewsIds.add(change.doc.id);
-            if (data.At && profile.At && data.At !== profile.At) {
+            if (data.At && profile.At && String(data.At).toLowerCase().trim() !== String(profile.At).toLowerCase().trim()) {
               return;
             }
             showLocalNotify(

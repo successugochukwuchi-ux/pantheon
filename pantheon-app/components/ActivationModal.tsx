@@ -60,8 +60,9 @@ export function ActivationModal() {
   const [closedByUser, setClosedByUser] = useState(false);
   const [usePinMode, setUsePinMode] = useState(false);
 
+  const isLevel5 = profile?.level === '5' || profile?.permissionLevel === '5' || profile?.email?.toLowerCase() === 'successugochukwuchi@gmail.com';
   // Determine if we should show the modal
-  const showModal = !!user && !!profile && !profile.isActivated && !closedByUser;
+  const showModal = !!user && !!profile && !profile.isActivated && !isLevel5 && !closedByUser;
 
   const currentShowPromo = !!promoConfig?.isActive && !usePinMode;
 
@@ -168,14 +169,15 @@ export function ActivationModal() {
             totalEarned: increment(commAmount)
           });
 
+          const cleanCode = code.trim();
           await addDoc(collection(db, 'wallet_transactions'), {
             vendorId: codeData.assignedTo,
             vendorStudentId: codeData.assignedToStudentId || '',
             type: 'commission',
             amount: commAmount,
-            pinCode: code,
+            pinCode: cleanCode,
             activatedByStudentId: profile?.studentId || '',
-            description: `On-Demand Commission for activated PIN #${code}`,
+            description: `On-Demand Commission for activated PIN #${cleanCode}`,
             createdAt: usedAtStr
           });
         } catch (commErr) {
@@ -230,7 +232,7 @@ export function ActivationModal() {
           if (creatorSnap.exists()) {
             const creatorData = creatorSnap.data();
             creatorStudentId = creatorData?.studentId || 'N/A';
-            if (creatorData?.level === '4') {
+            if (creatorData?.level === '4' || creatorData?.level === '5') {
               isCreatorLevel4 = true;
             }
           }

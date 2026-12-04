@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { 
   Trophy, 
   Zap, 
@@ -66,9 +67,10 @@ import { useCompeteVoice } from '../hooks/useCompeteVoice';
 import { CompeteVoiceControls } from '../components/CompeteVoiceControls';
 
 export default function Compete() {
+  const navigate = useNavigate();
   const { user, profile, systemConfig } = useAuth();
   
-  const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4';
+  const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4' && profile?.level !== '5';
   if (isUnactivatedStudent) {
     return (
       <div className="flex flex-col items-center justify-center min-h-[400px] text-center p-6 space-y-4 max-w-2xl mx-auto">
@@ -81,7 +83,7 @@ export default function Compete() {
           Activate your account to start competing with classmates.
         </p>
         <div className="pt-2">
-          <Button size="lg" onClick={() => window.location.href = '/activate'}>
+          <Button size="lg" onClick={() => navigate('/activate')}>
             Go to Activation Page
           </Button>
         </div>

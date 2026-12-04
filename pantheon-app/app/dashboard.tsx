@@ -207,7 +207,9 @@ const UpdateCard = React.memo(function UpdateCard({ item, s, C }: { item: any; s
     if (!item.createdAt) return 'Recent';
     try {
       const d = item.createdAt.seconds ? new Date(item.createdAt.seconds * 1000) : new Date(item.createdAt);
-      const diff = new Date().getTime() - d.getTime();
+      const ts = d.getTime();
+      if (!Number.isFinite(ts)) return 'Recent';
+      const diff = Date.now() - ts;
       const hours = Math.floor(diff / (1000 * 60 * 60));
       if (hours < 1) return 'Just now';
       if (hours < 24) return `${hours} hours ago`;
@@ -251,17 +253,25 @@ const UpdatesSection = React.memo(function UpdatesSection({ s, C }: { s: any; C:
 
   useEffect(() => {
     let cancelled = false;
+    let liveLoaded = false;
     AsyncStorage.getItem(`colearn_news_${uniKey}`)
       .then(raw => {
-        if (!cancelled && raw) {
-          setNews(JSON.parse(raw));
-          setLoading(false);
+        if (!cancelled && !liveLoaded && raw) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+              setNews(parsed);
+              setLoading(false);
+            }
+          } catch {}
         }
       })
       .catch(() => {});
 
     const q = query(collection(db, 'news'), orderBy('createdAt', 'desc'), limit(5));
     const unsubscribe = onSnapshot(q, (snapshot) => {
+      if (cancelled) return;
+      liveLoaded = true;
       let newsData = snapshot.docs.map(docSnap => ({
         id: docSnap.id,
         ...docSnap.data()
@@ -270,8 +280,10 @@ const UpdatesSection = React.memo(function UpdatesSection({ s, C }: { s: any; C:
       newsData = newsData.filter((item: any) => !item.At || item.At.toLowerCase() === uniKey);
 
       newsData.sort((a: any, b: any) => {
-        const timeA = a.createdAt ? (a.createdAt.seconds ? a.createdAt.seconds * 1000 : new Date(a.createdAt).getTime()) : 0;
-        const timeB = b.createdAt ? (b.createdAt.seconds ? b.createdAt.seconds * 1000 : new Date(b.createdAt).getTime()) : 0;
+        const rawA = a.createdAt ? (a.createdAt.seconds ? a.createdAt.seconds * 1000 : new Date(a.createdAt).getTime()) : 0;
+        const rawB = b.createdAt ? (b.createdAt.seconds ? b.createdAt.seconds * 1000 : new Date(b.createdAt).getTime()) : 0;
+        const timeA = Number.isFinite(rawA) ? rawA : 0;
+        const timeB = Number.isFinite(rawB) ? rawB : 0;
         return timeB - timeA;
       });
       const top5 = newsData.slice(0, 5);
@@ -280,7 +292,7 @@ const UpdatesSection = React.memo(function UpdatesSection({ s, C }: { s: any; C:
       AsyncStorage.setItem(`colearn_news_${uniKey}`, JSON.stringify(top5)).catch(() => {});
     }, (error) => {
       console.error("Error fetching news updates:", error);
-      setLoading(false);
+      if (!cancelled) setLoading(false);
     });
 
     return () => {

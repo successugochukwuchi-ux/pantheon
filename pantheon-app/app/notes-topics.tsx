@@ -222,7 +222,12 @@ const TopicRow = React.memo(function TopicRow({
 export default function NotesTopicsScreen() {
   const router = useRouter();
   const { profile } = useAuth();
-  const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4';
+  const isUnactivatedStudent =
+    (!profile || !profile.isActivated) &&
+    profile?.level !== '3' &&
+    profile?.level !== '4' &&
+    profile?.level !== '5' &&
+    profile?.permissionLevel !== '5';
   const { colors: C } = useTheme();
   const s = useMemo(() => createStyles(C), [C]);
 
@@ -303,8 +308,7 @@ export default function NotesTopicsScreen() {
           const notesQ = query(collection(db, 'notes'), where('courseId', '==', courseId));
           const progQ = query(
             collection(db, 'progress'),
-            where('uid', '==', profile.uid),
-            where('type', '==', 'note')
+            where('uid', '==', profile.uid)
           );
 
           const [courseDoc, notesSnap, progSnap] = await Promise.all([
@@ -329,7 +333,9 @@ export default function NotesTopicsScreen() {
           })) as Note[];
 
           const completedIds = progSnap
-            ? progSnap.docs.filter(d => d.data().completed === true).map(d => d.data().targetId)
+            ? progSnap.docs
+                .filter(d => d.data().type === 'note' && d.data().completed === true)
+                .map(d => d.data().targetId)
             : [];
 
           const notesWithProgress = sortNotesAlphabetically(
@@ -360,7 +366,10 @@ export default function NotesTopicsScreen() {
         try {
           const cachedProgressRaw = await AsyncStorage.getItem(`colearn_completed_notes_${profile.uid}`);
           if (cachedProgressRaw) {
-            completedIds = JSON.parse(cachedProgressRaw);
+            const parsed = JSON.parse(cachedProgressRaw);
+            if (Array.isArray(parsed)) {
+              completedIds = parsed;
+            }
           }
         } catch {}
 
@@ -395,27 +404,45 @@ export default function NotesTopicsScreen() {
     };
   }, [courseId, profile?.uid]);
 
-  // Refresh immediately from SQLite whenever the screen gains focus (e.g. after Academic Update)
+  // Refresh immediately from SQLite whenever the screen gains focus while preserving completion state
   useFocusEffect(
     useCallback(() => {
-      if (!courseId) return;
-      if (isCourseDownloadedLocal(courseId)) {
+      if (!courseId || !profile?.uid) return;
+      let active = true;
+      (async () => {
+        if (!isCourseDownloadedLocal(courseId)) return;
+        let completedSet = new Set<string>();
+        try {
+          const cachedProgressRaw = await AsyncStorage.getItem(`colearn_completed_notes_${profile.uid}`);
+          if (cachedProgressRaw) {
+            const parsed = JSON.parse(cachedProgressRaw);
+            if (Array.isArray(parsed)) {
+              completedSet = new Set(parsed);
+            }
+          }
+        } catch {}
+        if (!active) return;
+
         const localNotesData = getLocalNotes(courseId);
-        const mapped = localNotesData.map(n => ({
-          id: n.id,
-          courseId,
-          title: n.title,
-          content: (n as any).content || '',
-          duration: n.duration || '10 mins',
-          tag: n.tag || 'CORE',
-          order: n.order || 0,
-          completed: false,
-        }));
-        const sorted = sortNotesAlphabetically(mapped);
-        setTopics(sorted);
-        setCachedCourseNotes(courseId, sorted);
-      }
-    }, [courseId])
+        setTopics(prev => {
+          const prevCompleted = new Set(prev.filter(n => n.completed).map(n => n.id));
+          const mapped = localNotesData.map(n => ({
+            id: n.id,
+            courseId,
+            title: n.title,
+            content: (n as any).content || '',
+            duration: n.duration || '10 mins',
+            tag: n.tag || 'CORE',
+            order: n.order || 0,
+            completed: completedSet.has(n.id) || prevCompleted.has(n.id),
+          }));
+          const sorted = sortNotesAlphabetically(mapped);
+          setCachedCourseNotes(courseId, sorted);
+          return sorted;
+        });
+      })();
+      return () => { active = false; };
+    }, [courseId, profile?.uid])
   );
 
   useEffect(() => {

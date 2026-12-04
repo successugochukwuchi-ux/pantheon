@@ -176,7 +176,11 @@ export default function App() {
                     <Route path="/privacy" element={<PrivacyPolicy />} />
                     <Route path="/terms" element={<TermsOfService />} />
                     <Route path="/banned" element={<Banned />} />
-                    <Route path="/diag" element={<Diagnostic />} />
+                    <Route path="/diag" element={
+                      <ProtectedRoute minLevel="4">
+                        <Diagnostic />
+                      </ProtectedRoute>
+                    } />
                     <Route path="/plx-verifier" element={<PlxVerifier />} />
                     <Route path="/onboarding" element={
                       <ProtectedRoute requireActivation={false} requireOnboarding={false}>
@@ -246,7 +250,7 @@ export default function App() {
                     } />
 
                     <Route path="/administrator/flux" element={
-                      <ProtectedRoute minLevel="3">
+                      <ProtectedRoute minLevel="4">
                         <Layout>
                           <FluxGuard>
                             <FluxAdmin />

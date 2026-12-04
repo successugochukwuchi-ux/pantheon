@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { collection, query, where, getDocs } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
@@ -11,19 +12,19 @@ import { Course, Question, QuestionSheet } from '../types';
 import { motion, AnimatePresence } from 'motion/react';
 import ReactMarkdown from 'react-markdown';
 import remarkMath from 'remark-math';
-import rehypeKatex from 'rehype-katex';
-import rehypeRaw from 'rehype-raw';
 import remarkGfm from 'remark-gfm';
 import 'katex/dist/katex.min.css';
 import { useTitle } from '../hooks/useTitle';
 import { AIAssistant } from '../components/AIAssistant';
-import { SafeMathRenderer, prepareMarkdownMath } from '../components/SafeMathRenderer';
-import { customPlxComponents } from '../components/MathMarkdown';
+import { prepareMarkdownMath } from '../components/SafeMathRenderer';
+import { customPlxComponents, SAFE_REHYPE_PLUGINS } from '../components/MathMarkdown';
+import { fisherYatesShuffle } from '../lib/utils';
 
 import { getFilteredCoursesForStudent } from '../lib/courseFilter';
 
 export default function PastQuestions() {
   useTitle('Past Questions');
+  const navigate = useNavigate();
   const { profile, systemConfig } = useAuth();
   const [courses, setCourses] = useState<Course[]>([]);
   const [sheets, setSheets] = useState<QuestionSheet[]>([]);
@@ -93,7 +94,7 @@ export default function PastQuestions() {
     getDocs(q).then((snapshot) => {
       const loadedSheets = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as QuestionSheet));
       
-      const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4';
+      const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4' && profile?.level !== '5';
       if (isUnactivatedStudent) {
         // Sort oldest first (ascending)
         const sortedByYearAsc = [...loadedSheets].sort((a, b) => a.year.localeCompare(b.year));
@@ -158,7 +159,7 @@ export default function PastQuestions() {
     const incorrect = Array.isArray(currentQuestion.incorrectAnswers) ? currentQuestion.incorrectAnswers : [];
     const correct = currentQuestion.correctAnswer || '';
     const options = correct ? [correct, ...incorrect] : [...incorrect];
-    return options.sort(() => Math.random() - 0.5);
+    return fisherYatesShuffle(options);
   }, [currentQuestion?.id]);
 
   const handleAnswer = (answer: string) => {
@@ -167,7 +168,7 @@ export default function PastQuestions() {
     setShowFeedback(prev => ({ ...prev, [currentQuestion.id]: true }));
   };
 
-  const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4';
+  const isUnactivatedStudent = (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4' && profile?.level !== '5';
 
   if (loading && !examStarted) {
     return <div className="flex items-center justify-center min-h-[400px]">Loading...</div>;
@@ -216,7 +217,7 @@ export default function PastQuestions() {
                   <p className="font-bold">Free Preview Mode</p>
                   <p className="text-muted-foreground text-xs mt-0.5">You are only seeing the oldest past question sheet. Activate your account to unlock all years and take part in CBT practice.</p>
                 </div>
-                <Button size="sm" variant="outline" className="border-amber-500/30 text-amber-600 hover:bg-amber-500/20 shrink-0" onClick={() => window.location.href = '/activate'}>
+                <Button size="sm" variant="outline" className="border-amber-500/30 text-amber-600 hover:bg-amber-500/20 shrink-0" onClick={() => navigate('/activate')}>
                   Unlock All
                 </Button>
               </div>
@@ -307,7 +308,7 @@ export default function PastQuestions() {
                 <div className="py-4">
                   <ReactMarkdown
                     remarkPlugins={[remarkMath, remarkGfm]}
-                    rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                    rehypePlugins={SAFE_REHYPE_PLUGINS}
                     components={customPlxComponents}
                   >
                     {prepareMarkdownMath(currentQuestion.text || (currentQuestion as any).question || '')}
@@ -343,7 +344,7 @@ export default function PastQuestions() {
                         <span className="font-medium">
                           <ReactMarkdown
                             remarkPlugins={[remarkMath, remarkGfm]}
-                            rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                            rehypePlugins={SAFE_REHYPE_PLUGINS}
                             components={customPlxComponents}
                           >
                             {prepareMarkdownMath(option)}
@@ -367,7 +368,7 @@ export default function PastQuestions() {
                   <div className="text-muted-foreground prose dark:prose-invert max-w-none text-sm font-medium">
                     <ReactMarkdown
                       remarkPlugins={[remarkMath, remarkGfm]}
-                      rehypePlugins={[rehypeRaw, [rehypeKatex, { throwOnError: false, strict: false, errorColor: 'inherit' }]]}
+                      rehypePlugins={SAFE_REHYPE_PLUGINS}
                       components={customPlxComponents}
                     >
                       {prepareMarkdownMath(currentQuestion.explanation || "No explanation provided for this question.")}

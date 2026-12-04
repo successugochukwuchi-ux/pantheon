@@ -624,6 +624,17 @@ export function getLocalNotes(courseId: string): any[] {
   }
 }
 
+function safeParseOptions(raw: any): any[] {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 // Retrieve local questions for a course
 export function getLocalQuestions(courseId: string): any[] {
   const db = getDatabase();
@@ -634,7 +645,7 @@ export function getLocalQuestions(courseId: string): any[] {
       id: q.id,
       courseId: q.courseId,
       q: q.q,
-      opts: JSON.parse(q.options || '[]'),
+      opts: safeParseOptions(q.options),
       answer: q.answer,
       sheetId: q.sheetId,
       explanation: q.explanation || ''
@@ -654,7 +665,7 @@ export function getLocalQuestionsBySheet(sheetId: string): any[] {
       id: q.id,
       courseId: q.courseId,
       q: q.q,
-      opts: JSON.parse(q.options || '[]'),
+      opts: safeParseOptions(q.options),
       answer: q.answer,
       sheetId: q.sheetId,
       explanation: q.explanation || ''

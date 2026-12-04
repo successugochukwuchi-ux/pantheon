@@ -157,7 +157,7 @@ export default function LoginScreen() {
     if (validate()) {
       setLoading(true);
       try {
-        const userCredential = await signInWithEmailAndPassword(auth, email, password);
+        const userCredential = await signInWithEmailAndPassword(auth, email.trim(), password);
         
         // Deny level 3 / vendor accounts on the mobile app
         try {
@@ -182,7 +182,7 @@ export default function LoginScreen() {
           console.warn('Failed checking user role on mobile login:', checkErr);
         }
 
-        router.push('/dashboard');
+        router.replace('/dashboard');
       } catch (error: any) {
         console.error('Login error:', error);
         let msg = 'An unexpected error occurred.';

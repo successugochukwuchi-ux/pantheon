@@ -35,7 +35,7 @@ import {
   parseFirestoreQuestion,
 } from '../lib/db';
 import { getFilteredCoursesForStudent } from '../lib/courseFilter';
-import { sortCoursesAlphabetically } from '../lib/noteCache';
+import { sortCoursesAlphabetically, deterministicShuffle } from '../lib/noteCache';
 import {
   ChatMessage,
   AIConfig,
@@ -271,15 +271,25 @@ export default function PastQuestionsScreen() {
   // Refresh courses from SQLite whenever past questions screen gains focus
   useFocusEffect(
     useCallback(() => {
+      const isSameSemester = (courseSem: string, activeSem: string) => {
+        const normCourse = (courseSem || '').toLowerCase().trim();
+        const normActive = (activeSem || '1st').toLowerCase().trim();
+        if (normCourse === normActive) return true;
+        if (normActive === '1st' && (normCourse === 'first' || normCourse === '1st')) return true;
+        if (normActive === '2nd' && (normCourse === 'second' || normCourse === '2nd')) return true;
+        return false;
+      };
       const localAll = getDownloadedCoursesLocal();
       if (localAll && localAll.length > 0) {
-        getFilteredCoursesForStudent(localAll, profile, true).then(filtered => {
+        const localSemester = localAll.filter(lc => isSameSemester(lc.semester || '', activeSemester));
+        const pool = localSemester.length > 0 ? localSemester : localAll;
+        getFilteredCoursesForStudent(pool, profile, true, activeSemester).then(filtered => {
           if (filtered && filtered.length > 0) {
             setCourses(sortCoursesAlphabetically(filtered.map(c => ({ ...c, isDownloaded: true }))));
           }
         });
       }
-    }, [profileDept, profileLevel, activeSemester])
+    }, [profile, activeSemester])
   );
 
   // 2. Load Sheets whenever a course is selected (SQLite first)
@@ -305,11 +315,12 @@ export default function PastQuestionsScreen() {
         if (!isOfflineMode && db) {
           const qSheets = query(
             collection(db, 'questionSheets'),
-            where('courseId', '==', selectedCourseId),
-            where('isAvailable', '==', true)
+            where('courseId', '==', selectedCourseId)
           );
           const snap = await getDocs(qSheets);
-          let fbSheets = snap.docs.map(d => ({ id: d.id, ...d.data() } as QuestionSheet));
+          let fbSheets = snap.docs
+            .map(d => ({ id: d.id, ...d.data() } as QuestionSheet & { isAvailable?: boolean }))
+            .filter(s => s.isAvailable === true);
           fbSheets.sort((a, b) => (b.year || '').localeCompare(a.year || ''));
           setSheets(fbSheets);
           // Cache sheets and embedded questions in SQLite so future visits do 0 reads
@@ -317,7 +328,14 @@ export default function PastQuestionsScreen() {
             try { 
               saveQuestionSheetLocal(s);
               if (Array.isArray(s.questions) && s.questions.length > 0) {
-                saveQuestionsBatchLocal(s.questions.map(q => ({ ...q, sheetId: s.id, courseId: s.courseId })));
+                saveQuestionsBatchLocal(
+                  s.questions.map((q, qIdx) => ({
+                    ...q,
+                    id: q.id || `${s.id}_q_${qIdx}`,
+                    sheetId: s.id,
+                    courseId: s.courseId,
+                  }))
+                );
               }
             } catch (e) {}
           }
@@ -341,9 +359,8 @@ export default function PastQuestionsScreen() {
     try {
       // Primary: load questions directly from SQLite (0 Firestore reads)
       const offlineQs = getLocalQuestions(sheet.courseId).filter(q => q.sheetId === sheet.id);
-      const finalQs = offlineQs.length > 0 ? offlineQs : getLocalQuestions(sheet.courseId);
-      if (finalQs.length > 0) {
-        setQuestions(finalQs);
+      if (offlineQs.length > 0) {
+        setQuestions(offlineQs);
         setSelectedSheet(sheet);
         setExamStarted(true);
         setCurrentIndex(0);
@@ -355,9 +372,15 @@ export default function PastQuestionsScreen() {
 
       // Secondary: If the sheet object has embedded questions, cache and load them directly!
       if (Array.isArray(sheet.questions) && sheet.questions.length > 0) {
-        const parsed = sheet.questions.map(q => parseFirestoreQuestion(q.id, { ...q, courseId: sheet.courseId, sheetId: sheet.id }));
+        const normalizedEmbedded = sheet.questions.map((q, qIdx) => ({
+          ...q,
+          id: q.id || `${sheet.id}_q_${qIdx}`,
+          courseId: sheet.courseId,
+          sheetId: sheet.id,
+        }));
+        const parsed = normalizedEmbedded.map(q => parseFirestoreQuestion(q.id, q));
         try {
-          saveQuestionsBatchLocal(sheet.questions.map(q => ({ ...q, sheetId: sheet.id, courseId: sheet.courseId })));
+          saveQuestionsBatchLocal(normalizedEmbedded);
         } catch (e) {}
         setQuestions(parsed);
         setSelectedSheet(sheet);
@@ -377,8 +400,8 @@ export default function PastQuestionsScreen() {
           const data = d.data();
           let optsArray: string[] = [];
           let correctIdx = 0;
-          if (data.correctAnswer && data.incorrectAnswers) {
-            optsArray = [data.correctAnswer, ...data.incorrectAnswers].sort();
+          if (data.correctAnswer && Array.isArray(data.incorrectAnswers)) {
+            optsArray = deterministicShuffle([data.correctAnswer, ...data.incorrectAnswers], d.id);
             correctIdx = optsArray.indexOf(data.correctAnswer);
           } else {
             optsArray = data.opts || data.options || [];
@@ -449,7 +472,7 @@ export default function PastQuestionsScreen() {
       {
         text: 'Exit Review',
         onPress: () => {
-          setHermesOpen(false);
+          handleCloseHermes().catch(() => {});
           setExamStarted(false);
         },
       },
@@ -696,7 +719,11 @@ export default function PastQuestionsScreen() {
   };
 
   const isUnactivatedStudent =
-    (!profile || !profile.isActivated) && profile?.level !== '3' && profile?.level !== '4';
+    (!profile || !profile.isActivated) &&
+    profile?.level !== '3' &&
+    profile?.level !== '4' &&
+    profile?.level !== '5' &&
+    profile?.permissionLevel !== '5';
 
   if (isUnactivatedStudent) {
     return (

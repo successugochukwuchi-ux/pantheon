@@ -17,7 +17,8 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import { KeyboardSafeContainer } from '../components/KeyboardSafeWrapper';
 import { auth, db } from '../lib/firebase';
 import { createUserWithEmailAndPassword } from 'firebase/auth';
-import { doc, setDoc, getDoc, updateDoc, increment, collection, getDocs, query, where } from 'firebase/firestore';
+import { doc, setDoc, updateDoc, increment, collection, getDocs } from 'firebase/firestore';
+import { getBackendUrls } from '../lib/backendConfig';
 
 const C = {
   bg: '#F0EFF5',
@@ -349,10 +350,13 @@ export default function RegisterScreen() {
 
   const validate = (): boolean => {
     const e: FormErrors = {};
-    if (!form.username.trim()) e.username = 'Username is required';
-    else if (form.username.length < 3) e.username = 'Username must be at least 3 characters';
-    if (!form.email.trim()) e.email = 'Email is required';
-    else if (!/\S+@\S+\.\S+/.test(form.email)) e.email = 'Enter a valid email address';
+    const trimmedUser = form.username.trim();
+    const trimmedEmail = form.email.trim();
+    if (!trimmedUser) e.username = 'Username is required';
+    else if (trimmedUser.length < 3) e.username = 'Username must be at least 3 characters';
+    else if (trimmedUser.length > 30) e.username = 'Username must be at most 30 characters';
+    if (!trimmedEmail) e.email = 'Email is required';
+    else if (!/\S+@\S+\.\S+/.test(trimmedEmail)) e.email = 'Enter a valid email address';
     if (!form.university) e.university = 'Please select your university';
     if (accountType === 'student') {
       if (!form.department) e.department = 'Please select your department';
@@ -379,24 +383,38 @@ export default function RegisterScreen() {
     if (validate()) {
       setLoading(true);
       try {
-        // Resolve optional referral code (supports either user UID or 11-digit Student ID)
+        // Resolve optional referral code via backend (unauthenticated users cannot query users collection)
         const trimmedRef = form.referralCode.trim();
         let resolvedReferrerUid: string | null = null;
         if (trimmedRef) {
-          try {
-            const directSnap = await getDoc(doc(db, 'users', trimmedRef));
-            if (directSnap.exists()) {
-              resolvedReferrerUid = directSnap.id;
-            } else {
-              const byStudentSnap = await getDocs(
-                query(collection(db, 'users'), where('studentId', '==', trimmedRef))
+          let lookupCompleted = false;
+          for (const baseUrl of getBackendUrls()) {
+            try {
+              const res = await fetch(
+                `${baseUrl}/api/referrals/resolve?code=${encodeURIComponent(trimmedRef)}`,
+                { method: 'GET' }
               );
-              if (!byStudentSnap.empty) {
-                resolvedReferrerUid = byStudentSnap.docs[0].id;
+              if (!res.ok) continue;
+              const ct = res.headers.get('content-type') || '';
+              if (!ct.includes('application/json')) continue;
+              const data = await res.json();
+              if (data && data.success) {
+                lookupCompleted = true;
+                resolvedReferrerUid = data.exists ? (data.referrerUid || null) : null;
+                break;
               }
+            } catch (lookupErr) {
+              console.warn('Referral lookup warning:', lookupErr);
             }
-          } catch (lookupErr) {
-            console.warn('Referral lookup warning:', lookupErr);
+          }
+
+          if (!lookupCompleted) {
+            setErrors((prev) => ({
+              ...prev,
+              referralCode: 'Could not verify referral code right now. Try again or clear it.',
+            }));
+            setLoading(false);
+            return;
           }
 
           if (!resolvedReferrerUid) {
@@ -409,23 +427,26 @@ export default function RegisterScreen() {
           }
         }
 
-        const { user } = await createUserWithEmailAndPassword(auth, form.email, form.password);
+        const cleanEmail = form.email.trim();
+        const cleanUsername = form.username.trim();
+        const { user } = await createUserWithEmailAndPassword(auth, cleanEmail, form.password);
         
         const studentId = Math.floor(10000000000 + Math.random() * 90000000000).toString();
         const photoURL = `https://api.dicebear.com/7.x/avataaars/svg?seed=${user.uid}`;
         const isVendor = accountType === 'vendor';
         const academicLevel = isVendor ? 'vendor' : form.level.replace('LVL', '');
         const universityId = selectedUni?.id || 'futo';
-        const isBootstrapAdmin = form.email === 'successugochukwuchi@gmail.com';
+        const isBootstrapAdmin = cleanEmail.toLowerCase() === 'successugochukwuchi@gmail.com';
         const finalReferrerUid = resolvedReferrerUid && resolvedReferrerUid !== user.uid ? resolvedReferrerUid : null;
 
         await setDoc(doc(db, 'users', user.uid), {
           uid: user.uid,
           studentId: studentId,
-          email: form.email,
-          username: form.username,
+          email: user.email || cleanEmail,
+          username: cleanUsername,
+          username_lower: cleanUsername.toLowerCase(),
           department: isVendor ? 'vendor' : form.department,
-          mobileNumber: form.phone,
+          mobileNumber: form.phone.trim(),
           academicLevel: academicLevel,
           level: isBootstrapAdmin ? '4' : (isVendor ? '3' : '1'),
           isActivated: isVendor || isBootstrapAdmin, // Vendors do not need activation
@@ -458,7 +479,7 @@ export default function RegisterScreen() {
           console.warn("Failed to increment totalUsers on mobile:", statsErr);
         }
 
-        router.push(isVendor ? '/dashboard' : '/dashboard');
+        router.replace('/dashboard');
       } catch (error: any) {
         console.error('Registration error:', error);
         let msg = 'An unexpected error occurred.';

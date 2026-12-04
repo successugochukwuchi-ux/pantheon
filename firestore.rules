@@ -31,8 +31,11 @@ service cloud.firestore {
       return resource.data;
     }
 
-    // High-priority admin check (Level 3, 4, or 5)
-    // High-priority admin check (Level 3, 4, or 5)
+    function isServerAnonymous() {
+      return isSignedIn() && request.auth.token.firebase.sign_in_provider == 'anonymous';
+    }
+
+    // High-priority admin check (Level 4 or 5 only; Level 3 is Vendor, NOT Admin)
     function isAdmin() {
       return isSignedIn() && (
         (request.auth.token != null && (
@@ -41,8 +44,8 @@ service cloud.firestore {
           request.auth.token.get('role', '') in ['admin', 'superadmin', 'overseer']
         )) || 
         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && (
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('level', '1') in ["3", "4", "5"] ||
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('level', 1) in [3, 4, 5] ||
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('level', '1') in ["4", "5"] ||
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('level', 1) in [4, 5] ||
           get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '') in ['admin', 'superadmin', 'overseer'] ||
           get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isAdmin', false) == true ||
           get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('email', '') == "successugochukwuchi@gmail.com"
@@ -201,16 +204,45 @@ service cloud.firestore {
     }
 
     match /users/{userId} {
-      allow read, list: if true;
-      allow create: if isOwner(userId) && isValidUser(incoming()) && 
-                      (incoming().isActivated == (incoming().email == "successugochukwuchi@gmail.com") ||
-                       (incoming().get('level', '1') == "3" && incoming().isActivated == true) ||
-                       (incoming().get('department', '') == "vendor" && incoming().isActivated == true) ||
-                       (incoming().get('academicLevel', '') == "vendor" && incoming().isActivated == true));
-      allow update: if isAdmin() || isOwner(userId) || (
-                      isSignedIn() &&
-                      incoming().diff(existing()).affectedKeys().hasOnly(['walletBalance', 'totalEarned'])
-                    );
+      allow read, list: if isSignedIn();
+      allow create: if isOwner(userId) && isValidUser(incoming()) &&
+                      incoming().get('isBanned', false) != true &&
+                      incoming().get('walletBalance', 0) == 0 &&
+                      incoming().get('totalEarned', 0) == 0 &&
+                      (
+                        (incoming().email == "successugochukwuchi@gmail.com" && incoming().level in ["4", "5"]) ||
+                        (incoming().level == "3" &&
+                         incoming().isActivated == true &&
+                         incoming().get('department', '') == "vendor" &&
+                         incoming().get('academicLevel', '') == "vendor") ||
+                        (incoming().level == "1" && incoming().isActivated == false)
+                      );
+      allow update: if isAdmin() ||
+                      (
+                        isOwner(userId) &&
+                        !incoming().diff(existing()).affectedKeys().hasAny(['isBanned', 'banReason', 'walletBalance', 'totalEarned', 'isAdmin', 'role']) &&
+                        (
+                          incoming().level == existing().get('level', '1') ||
+                          (incoming().level in ["1", "2"] && existing().get('level', '1') in ["1", "2"])
+                        )
+                      ) ||
+                      (
+                        isSignedIn() &&
+                        incoming().diff(existing()).affectedKeys().hasOnly(['walletBalance', 'totalEarned']) &&
+                        incoming().get('walletBalance', 0) >= existing().get('walletBalance', 0) &&
+                        incoming().get('totalEarned', 0) >= existing().get('totalEarned', 0)
+                      ) ||
+                      (
+                        isSignedIn() &&
+                        incoming().diff(existing()).affectedKeys().hasOnly(['referralCount']) &&
+                        incoming().referralCount == existing().get('referralCount', 0) + 1
+                      ) ||
+                      (
+                        isSignedIn() &&
+                        incoming().diff(existing()).affectedKeys().hasOnly(['level']) &&
+                        existing().get('level', '1') == "1" &&
+                        incoming().level == "2"
+                      );
     }
 
     match /vendor_profiles/{userId} {
@@ -221,17 +253,12 @@ service cloud.firestore {
 
     match /courses/{courseId} {
       allow read, list: if true;
-      allow create: if isAdmin() || (isValidCourse(incoming()) && incoming().At is string);
-      allow update: if isAdmin() || (isValidCourse(incoming()) && incoming().At is string);
-      allow delete: if isAdmin();
+      allow create, update, delete: if isAdmin();
     }
 
     match /notes/{noteId} {
       allow read, list: if true;
-      allow create: if (isAdmin() && isValidNote(incoming())) ||
-                       (isValidNote(incoming()) && incoming().authorId is string && incoming().At is string);
-      allow update: if (isAdmin() && isValidNote(incoming())) ||
-                       (isValidNote(incoming()) && incoming().authorId is string);
+      allow create, update: if isAdmin() && isValidNote(incoming());
       allow delete: if isAdmin();
       
       match /videoQuestions/{questionId} {
@@ -242,22 +269,17 @@ service cloud.firestore {
 
     match /questionSheets/{sheetId} {
       allow read, list: if true;
-      allow create, update: if isAdmin() || isValidQuestionSheet(incoming()) || (incoming().courseId is string && incoming().year is string);
-      allow delete: if isAdmin();
+      allow create, update, delete: if isAdmin();
     }
 
     match /question_sheets/{sheetId} {
       allow read, list: if true;
-      allow create, update: if isAdmin() || isValidQuestionSheet(incoming()) || (incoming().courseId is string && incoming().year is string);
-      allow delete: if isAdmin();
+      allow create, update, delete: if isAdmin();
     }
 
     match /questions/{questionId} {
       allow read, list: if true;
-      allow create: if (isAdmin() && isValidQuestion(incoming())) ||
-                       (isValidQuestion(incoming()) && incoming().authorId is string && incoming().sheetId is string);
-      allow update: if (isAdmin() && isValidQuestion(incoming())) ||
-                       (isValidQuestion(incoming()) && incoming().authorId is string);
+      allow create, update: if isAdmin() && isValidQuestion(incoming());
       allow delete: if isAdmin();
     }
 
@@ -274,24 +296,48 @@ service cloud.firestore {
     match /activationCodes/{code} {
       allow get: if isSignedIn();
       allow list: if isVendorOrAdmin();
-      allow create: if isVendorOrAdmin() || (incoming().paymentProvider == 'takano_pay' && incoming().isBulkRestocked == true);
-      allow update: if isVendorOrAdmin() || (
-        isSignedIn() && 
-        existing().isUsed == false && 
-        incoming().isUsed == true && 
-        incoming().usedBy == request.auth.uid &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['isUsed', 'usedBy', 'usedAt', 'usedByStudentId', 'commissionEarned', 'commissionCreditedAt'])
-      );
+      allow create: if isAdmin() ||
+                      (
+                        isLevel3Vendor() &&
+                        incoming().get('assignedTo', '') == request.auth.uid &&
+                        incoming().get('createdBy', '') == request.auth.uid
+                      ) ||
+                      (
+                        isServerAnonymous() &&
+                        incoming().paymentProvider == 'takano_pay' &&
+                        incoming().isBulkRestocked == true &&
+                        incoming().orderId is string &&
+                        exists(/databases/$(database)/documents/payment_orders/$(incoming().orderId)) &&
+                        get(/databases/$(database)/documents/payment_orders/$(incoming().orderId)).data.status == 'PENDING'
+                      );
+      allow update: if isAdmin() ||
+                      (
+                        isLevel3Vendor() &&
+                        existing().get('assignedTo', '') == request.auth.uid
+                      ) ||
+                      (
+                        isSignedIn() && 
+                        existing().isUsed == false && 
+                        incoming().isUsed == true && 
+                        incoming().usedBy == request.auth.uid &&
+                        incoming().diff(existing()).affectedKeys().hasOnly(['isUsed', 'usedBy', 'usedAt', 'usedByStudentId', 'commissionEarned', 'commissionCreditedAt'])
+                      );
       allow delete: if isAdmin() || (
-        isSignedIn() && 
-        (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('level', '1') == "3" ||
-         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('level', 3) == 3) &&
+        isLevel3Vendor() &&
         existing().get('assignedTo', '') == request.auth.uid
       );
     }
 
     match /payment_orders/{orderId} {
-      allow read, write: if true;
+      allow get: if isLevel5() || isServerAnonymous() || (isSignedIn() && resource != null && resource.data.vendorId == request.auth.uid);
+      allow list: if isLevel5() || isServerAnonymous() || (isSignedIn() && resource.data.vendorId == request.auth.uid);
+      allow create: if isLevel5() || isServerAnonymous();
+      allow update: if isLevel5() || (
+        isServerAnonymous() &&
+        existing().status == 'PENDING' &&
+        incoming().status in ['PAID', 'EXPIRED', 'CANCELLED']
+      );
+      allow delete: if isLevel5();
     }
 
     match /lendingSettlements/{settlementId} {
@@ -310,20 +356,26 @@ service cloud.firestore {
       allow create, update, delete: if isLevel5();
     }
     match /system/{docId} { 
-      allow read, list: if true; 
-      allow write: if isAdmin() || docId == "takano_pay";
-      
-      // Allow update on stats by any signed-in user for registration/activation counts, and restrict promo updates
-      allow update: if (docId == "stats" && isSignedIn()) || (
-                     docId == "promo" && 
-                     isSignedIn() && 
-                     existing().isActive == true &&
-                     incoming().count == existing().count + 1 &&
-                     incoming().quota == existing().quota &&
-                     incoming().isActive == (incoming().count < incoming().quota) &&
-                     // Ensure only the expected fields are updated
-                     incoming().diff(existing()).affectedKeys().hasOnly(['count', 'isActive'])
-                    );
+      allow get: if (docId in ['config', 'mobile', 'promo', 'stats']) ||
+                    (docId == 'takano_pay' && (isLevel5() || isServerAnonymous())) ||
+                    (docId != 'takano_pay' && isSignedIn());
+      allow list: if isLevel5();
+      allow create: if (isAdmin() && !(docId in ['takano_pay', 'webrtc'])) ||
+                      (docId in ['takano_pay', 'webrtc'] && isLevel5()) ||
+                      (docId == 'stats' && isSignedIn());
+      allow update: if (isAdmin() && !(docId in ['takano_pay', 'webrtc'])) ||
+                      (docId in ['takano_pay', 'webrtc'] && isLevel5()) ||
+                      (docId == 'stats' && isSignedIn()) ||
+                      (
+                        docId == "promo" && 
+                        isSignedIn() && 
+                        existing().isActive == true &&
+                        incoming().count == existing().count + 1 &&
+                        incoming().quota == existing().quota &&
+                        incoming().isActive == (incoming().count < incoming().quota) &&
+                        incoming().diff(existing()).affectedKeys().hasOnly(['count', 'isActive'])
+                      );
+      allow delete: if isLevel5();
     }
     match /cbt_sessions/{sessionId} {
       allow create: if isSignedIn() && !isLevel3Vendor() && incoming().userId == request.auth.uid;
@@ -345,7 +397,7 @@ service cloud.firestore {
       allow create: if isSignedIn();
       allow update, delete: if isAdmin();
     }
-    match /diagnostics/{docId} { allow read, write: if true; }
+    match /diagnostics/{docId} { allow read, write: if isSignedIn(); }
 
     // Chat rules - Vendors blocked
     match /chats/{chatId} {
