@@ -62,7 +62,9 @@ import {
   Undo2,
   ShieldAlert,
   Package,
-  Bot
+  Bot,
+  Eye,
+  EyeOff
 } from 'lucide-react';
 import { Course, UserLevel, Semester, Note, Question, ActivationCode, VerificationRequest, QuestionSheet, VideoQuestion, NotificationTarget, Announcement, TelegramConfig, AIConfig, NewsItem, LendingSettlement } from '../types';
 import { sendTelegramAlert, testTelegramConnection } from '../services/telegramService';
@@ -1001,6 +1003,8 @@ export default function AdminPanel() {
         units: unitsValue,
         updatedAt: new Date().toISOString()
       });
+
+      triggerAcademicUpdateStamp();
       
       // Update local state
       setCourses(prev => prev.map(c => c.id === courseToEdit.id ? { 
@@ -1014,6 +1018,31 @@ export default function AdminPanel() {
       setCourseToEdit(null);
     } catch (error: any) {
       toast.error(error.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleToggleCourseDisabled = async (course: Course) => {
+    if (!isLevel4) return;
+    const nextDisabled = !course.disabled;
+    setLoading(true);
+    try {
+      await updateDoc(doc(db, 'courses', course.id), {
+        disabled: nextDisabled,
+        updatedAt: new Date().toISOString()
+      });
+
+      triggerAcademicUpdateStamp();
+
+      setCourses(prev => prev.map(c => c.id === course.id ? {
+        ...c,
+        disabled: nextDisabled
+      } : c));
+
+      toast.success(`${course.code} ${nextDisabled ? 'disabled' : 'enabled'} successfully`);
+    } catch (error: any) {
+      toast.error(error.message || 'Failed to update course status');
     } finally {
       setLoading(false);
     }
@@ -3497,7 +3526,7 @@ export default function AdminPanel() {
                       required 
                     />
                   </div>
-                  {profile?.level === '4' && (
+                  {isLevel4 && (
                     <div className="flex items-center space-x-2 md:col-span-2 pt-2">
                       <input 
                         type="checkbox" 
@@ -3507,7 +3536,7 @@ export default function AdminPanel() {
                         className="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
                       />
                       <Label htmlFor="new-course-disabled" className="font-normal cursor-pointer text-sm text-muted-foreground">
-                        Disable Course (Invisible to all students and non-Level 4 admins)
+                        Disable Course (Invisible to students and non-admin users; accessible to Level 4 &amp; 5 admins)
                       </Label>
                     </div>
                   )}
@@ -3524,7 +3553,7 @@ export default function AdminPanel() {
                 Existing Courses
               </h3>
               <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-                {courses.filter(course => profile?.level === '4' || !course.disabled).map(course => (
+                {courses.filter(course => isLevel4 || !course.disabled).map(course => (
                   <Card key={course.id} className={`hover:shadow-md transition-shadow ${course.disabled ? 'opacity-70 border-dashed border-destructive/50' : ''}`}>
                     <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
                       <div className="space-y-1">
@@ -3537,6 +3566,19 @@ export default function AdminPanel() {
                         <CardDescription className="text-xs line-clamp-1">{course.title}</CardDescription>
                       </div>
                       <div className="flex items-center gap-1">
+                        {isLevel4 && (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className={`h-8 w-8 ${course.disabled ? 'text-emerald-600 hover:text-emerald-700 hover:bg-emerald-500/10' : 'text-amber-600 hover:text-amber-700 hover:bg-amber-500/10'}`}
+                            title={course.disabled ? 'Enable Course' : 'Disable Course'}
+                            aria-label={course.disabled ? 'Enable Course' : 'Disable Course'}
+                            onClick={() => handleToggleCourseDisabled(course)}
+                            disabled={loading}
+                          >
+                            {course.disabled ? <Eye className="h-4 w-4" /> : <EyeOff className="h-4 w-4" />}
+                          </Button>
+                        )}
                         <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => {
                           setCourseToEdit(course);
                           setEditCourse({
@@ -3563,6 +3605,9 @@ export default function AdminPanel() {
                         <Badge variant="outline" className="text-[10px] bg-primary/5 text-primary border-primary/20">{course.units ?? 3} Units</Badge>
                         {course.department && course.department !== 'general' && (
                           <Badge variant="secondary" className="text-[10px] truncate max-w-[120px]">{course.department}</Badge>
+                        )}
+                        {isLevel5 && course.At && (
+                          <Badge variant="outline" className="text-[10px] uppercase">{course.At}</Badge>
                         )}
                       </div>
                     </CardContent>
@@ -3631,7 +3676,7 @@ export default function AdminPanel() {
                         required 
                       />
                     </div>
-                    {profile?.level === '4' && (
+                    {isLevel4 && (
                       <div className="flex items-center space-x-2 pt-2">
                         <input 
                           type="checkbox" 
@@ -3641,7 +3686,7 @@ export default function AdminPanel() {
                           className="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
                         />
                         <Label htmlFor="edit-course-disabled" className="font-normal cursor-pointer text-sm text-muted-foreground">
-                          Disable Course (Invisible to all students and non-Level 4 admins)
+                          Disable Course (Invisible to students and non-admin users; accessible to Level 4 &amp; 5 admins)
                         </Label>
                       </div>
                     )}
@@ -3859,8 +3904,8 @@ export default function AdminPanel() {
                     >
                       <SelectTrigger><SelectValue placeholder="Select Course" /></SelectTrigger>
                       <SelectContent>
-                        {courses.filter(course => profile?.level === '4' || !course.disabled).map(course => (
-                          <SelectItem key={course.id} value={course.id}>{course.code} - {course.title}</SelectItem>
+                        {courses.filter(course => isLevel4 || !course.disabled).map(course => (
+                          <SelectItem key={course.id} value={course.id}>{course.code} - {course.title}{course.disabled ? ' (Disabled)' : ''}</SelectItem>
                         ))}
                       </SelectContent>
                     </Select>
@@ -4164,8 +4209,8 @@ export default function AdminPanel() {
                       <Select value={editNote.courseId} onValueChange={(v) => setEditNote({...editNote, courseId: v})}>
                         <SelectTrigger className="h-10"><SelectValue placeholder="Select Course" /></SelectTrigger>
                         <SelectContent>
-                          {courses.filter(course => profile?.level === '4' || !course.disabled).map(course => (
-                            <SelectItem key={course.id} value={course.id}>{course.code} - {course.title}</SelectItem>
+                          {courses.filter(course => isLevel4 || !course.disabled).map(course => (
+                            <SelectItem key={course.id} value={course.id}>{course.code} - {course.title}{course.disabled ? ' (Disabled)' : ''}</SelectItem>
                           ))}
                         </SelectContent>
                       </Select>
@@ -4266,8 +4311,8 @@ export default function AdminPanel() {
                         <Select value={newSheet.courseId} onValueChange={(v) => setNewSheet({...newSheet, courseId: v})}>
                           <SelectTrigger><SelectValue placeholder="Select Course" /></SelectTrigger>
                           <SelectContent>
-                            {courses.filter(course => profile?.level === '4' || !course.disabled).map(course => (
-                              <SelectItem key={course.id} value={course.id}>{course.code} - {course.title}</SelectItem>
+                            {courses.filter(course => isLevel4 || !course.disabled).map(course => (
+                              <SelectItem key={course.id} value={course.id}>{course.code} - {course.title}{course.disabled ? ' (Disabled)' : ''}</SelectItem>
                             ))}
                           </SelectContent>
                         </Select>

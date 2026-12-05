@@ -394,24 +394,6 @@ export default function PublicProfile() {
                   </Button>
                 </div>
               </div>
-              
-              <div className="bg-muted/50 p-2 rounded-lg relative group allow-copy">
-                <p className="text-[10px] uppercase text-muted-foreground font-bold mb-1">Firebase UID</p>
-                <div className="flex items-center justify-between">
-                  <p className="font-mono text-[10px] text-muted-foreground truncate max-w-[150px]">{profile.uid}</p>
-                  <Button 
-                    variant="ghost" 
-                    size="icon" 
-                    className="h-6 w-6 text-primary" 
-                    onClick={() => {
-                      navigator.clipboard.writeText(profile.uid);
-                      toast.success('Firebase UID copied!');
-                    }}
-                  >
-                    <Copy className="h-3 w-3" />
-                  </Button>
-                </div>
-              </div>
 
               <div className="grid grid-cols-2 gap-2 pt-2">
                 <div className="text-center">

@@ -1,13 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { collection, query, where, getDocs, limit } from 'firebase/firestore';
-import { db } from '../firebase';
 import { UserProfile } from '../types';
 import { Input } from './ui/input';
-import { Search, User, Loader2, X, Copy, Check as CheckIcon } from 'lucide-react';
+import { Search, Loader2, X, Copy } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { cn } from '../lib/utils';
+import { searchUsers } from '../lib/userSearch';
 
 export const UserSearch: React.FC<{ className?: string }> = ({ className }) => {
   const [searchTerm, setSearchTerm] = useState('');
@@ -28,62 +27,48 @@ export const UserSearch: React.FC<{ className?: string }> = ({ className }) => {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    const trimmed = searchTerm.trim();
+
+    if (trimmed.length < 2) {
+      setResults([]);
+      setIsOpen(false);
+      setIsSearching(false);
+      return;
+    }
+
     const delayDebounceFn = setTimeout(async () => {
-      if (searchTerm.length >= 2) {
-        setIsSearching(true);
-        try {
-          const usersRef = collection(db, 'users');
-          
-          // Perform two separate queries to avoid composite index requirements for OR queries with multiple fields
-          const usernameQuery = query(
-            usersRef,
-            where('username', '>=', searchTerm),
-            where('username', '<=', searchTerm + '\uf8ff'),
-            limit(5)
-          );
-          
-          const studentIdQuery = query(
-            usersRef,
-            where('studentId', '==', searchTerm),
-            limit(5)
-          );
-          
-          const [usernameSnap, studentIdSnap] = await Promise.all([
-            getDocs(usernameQuery),
-            getDocs(studentIdQuery)
-          ]);
-          
-          const usernameResults = usernameSnap.docs.map(doc => ({ uid: doc.id, ...doc.data() } as UserProfile));
-          const studentIdResults = studentIdSnap.docs.map(doc => ({ uid: doc.id, ...doc.data() } as UserProfile));
-          
-          // Merge results and remove duplicates
-          const combinedResults = [...usernameResults, ...studentIdResults];
-          const uniqueResults = combinedResults.filter((user, index, self) =>
-            index === self.findIndex((u) => u.uid === user.uid)
-          );
-          
-          setResults(uniqueResults.slice(0, 5));
+      setIsSearching(true);
+      try {
+        const matchedUsers = await searchUsers(trimmed, 6);
+        if (!cancelled) {
+          setResults(matchedUsers);
           setIsOpen(true);
-        } catch (error) {
-          console.error("Search error:", error);
+        }
+      } catch (error) {
+        console.error("Search error:", error);
+        if (!cancelled) {
           toast.error('Search failed. Please try again.');
-        } finally {
+        }
+      } finally {
+        if (!cancelled) {
           setIsSearching(false);
         }
-      } else {
-        setResults([]);
-        setIsOpen(false);
       }
-    }, 300);
+    }, 250);
 
-    return () => clearTimeout(delayDebounceFn);
+    return () => {
+      cancelled = true;
+      clearTimeout(delayDebounceFn);
+    };
   }, [searchTerm]);
 
   const handleSearch = (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (searchTerm.length >= 2) {
+    const trimmed = searchTerm.trim();
+    if (trimmed.length >= 2) {
       setIsOpen(false);
-      navigate(`/search?q=${encodeURIComponent(searchTerm)}`);
+      navigate(`/search?q=${encodeURIComponent(trimmed)}`);
     }
   };
 
@@ -97,7 +82,7 @@ export const UserSearch: React.FC<{ className?: string }> = ({ className }) => {
           className="pl-10 pr-10 h-10 bg-muted/50 border-none focus-visible:ring-1 focus-visible:ring-primary"
           value={searchTerm}
           onChange={(e) => setSearchTerm(e.target.value)}
-          onFocus={() => searchTerm.length >= 2 && setIsOpen(true)}
+          onFocus={() => searchTerm.trim().length >= 2 && setIsOpen(true)}
         />
         {searchTerm && (
           <button 
@@ -167,35 +152,21 @@ export const UserSearch: React.FC<{ className?: string }> = ({ className }) => {
                         <div className="flex flex-col gap-1 mt-0.5">
                           <div className="flex items-center gap-2 allow-copy">
                             <p className="text-[10px] text-muted-foreground font-mono">
-                              ID: {user.studentId}
+                              ID: {user.studentId || 'N/A'}
                             </p>
-                            <button 
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                navigator.clipboard.writeText(user.studentId);
-                                toast.success('Student ID copied!');
-                              }}
-                              className="p-1 hover:bg-primary/10 rounded transition-colors"
-                            >
-                              <Copy className="h-2.5 w-2.5 text-primary" />
-                            </button>
-                          </div>
-                          <div className="flex items-center gap-2 allow-copy">
-                            <p className="text-[10px] text-muted-foreground font-mono truncate max-w-[120px]">
-                              UID: {user.uid}
-                            </p>
-                            <button 
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                navigator.clipboard.writeText(user.uid);
-                                toast.success('Firebase UID copied!');
-                              }}
-                              className="p-1 hover:bg-primary/10 rounded transition-colors"
-                            >
-                              <Copy className="h-2.5 w-2.5 text-primary" />
-                            </button>
+                            {user.studentId && (
+                              <button 
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  navigator.clipboard.writeText(user.studentId);
+                                  toast.success('Student ID copied!');
+                                }}
+                                className="p-1 hover:bg-primary/10 rounded transition-colors"
+                              >
+                                <Copy className="h-2.5 w-2.5 text-primary" />
+                              </button>
+                            )}
                           </div>
                         </div>
                       </div>

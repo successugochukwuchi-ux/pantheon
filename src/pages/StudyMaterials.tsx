@@ -127,9 +127,14 @@ export default function StudyMaterials() {
       // Level 3 vendors can see all departments/levels but restricted to current semester
       if (isStudent) {
         loadedCourses = await getFilteredCoursesForStudent(loadedCourses, profile, true);
-      } else if (!isLevel5 && profile?.At) {
-        const userUni = (profile.At || 'futo').toLowerCase().trim();
-        loadedCourses = loadedCourses.filter(c => (c.At || 'futo').toLowerCase().trim() === userUni);
+      } else {
+        if (!showAllSemesters) {
+          loadedCourses = loadedCourses.filter(c => !c.disabled);
+        }
+        if (!isLevel5 && profile?.At) {
+          const userUni = (profile.At || 'futo').toLowerCase().trim();
+          loadedCourses = loadedCourses.filter(c => (c.At || 'futo').toLowerCase().trim() === userUni);
+        }
       }
       
       loadedCourses.sort((a, b) => a.code.localeCompare(b.code));

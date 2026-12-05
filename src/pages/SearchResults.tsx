@@ -1,15 +1,14 @@
 import React, { useState, useEffect } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
-import { collection, query, where, getDocs, limit } from 'firebase/firestore';
-import { db } from '../firebase';
 import { UserProfile } from '../types';
-import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
+import { Card, CardContent } from '../components/ui/card';
 import { Button } from '../components/ui/button';
-import { User, Search as SearchIcon, Loader2, ArrowLeft, Shield, Copy } from 'lucide-react';
+import { Search as SearchIcon, Loader2, ArrowLeft, Shield, Copy } from 'lucide-react';
 import { motion } from 'motion/react';
 import { Avatar, AvatarFallback, AvatarImage } from '../components/ui/avatar';
 import { Badge } from '../components/ui/badge';
 import { toast } from 'sonner';
+import { searchUsers } from '../lib/userSearch';
 
 export default function SearchResults() {
   const [searchParams] = useSearchParams();
@@ -19,49 +18,38 @@ export default function SearchResults() {
   const navigate = useNavigate();
 
   useEffect(() => {
+    let cancelled = false;
+    const trimmed = queryParam.trim();
+
     const fetchResults = async () => {
-      if (queryParam.length < 2) return;
-      
+      if (trimmed.length < 2) {
+        setResults([]);
+        setLoading(false);
+        return;
+      }
+
       setLoading(true);
       try {
-        const usersRef = collection(db, 'users');
-        
-        const usernameQuery = query(
-          usersRef,
-          where('username', '>=', queryParam),
-          where('username', '<=', queryParam + '\uf8ff'),
-          limit(20)
-        );
-        
-        const studentIdQuery = query(
-          usersRef,
-          where('studentId', '==', queryParam),
-          limit(20)
-        );
-        
-        const [usernameSnap, studentIdSnap] = await Promise.all([
-          getDocs(usernameQuery),
-          getDocs(studentIdQuery)
-        ]);
-        
-        const usernameResults = usernameSnap.docs.map(doc => ({ uid: doc.id, ...doc.data() } as UserProfile));
-        const studentIdResults = studentIdSnap.docs.map(doc => ({ uid: doc.id, ...doc.data() } as UserProfile));
-        
-        const combinedResults = [...usernameResults, ...studentIdResults];
-        const uniqueResults = combinedResults.filter((user, index, self) =>
-          index === self.findIndex((u) => u.uid === user.uid)
-        );
-        
-        setResults(uniqueResults);
+        const matchedUsers = await searchUsers(trimmed, 30);
+        if (!cancelled) {
+          setResults(matchedUsers);
+        }
       } catch (error) {
         console.error("Search error:", error);
-        toast.error('Failed to load search results');
+        if (!cancelled) {
+          toast.error('Failed to load search results');
+        }
       } finally {
-        setLoading(false);
+        if (!cancelled) {
+          setLoading(false);
+        }
       }
     };
 
     fetchResults();
+    return () => {
+      cancelled = true;
+    };
   }, [queryParam]);
 
   return (
@@ -111,52 +99,38 @@ export default function SearchResults() {
                           Activated
                         </Badge>
                       )}
-                      {(user.level === '3' || user.level === '4') && (
+                      {(user.level === '3' || user.level === '4' || user.level === '5') && (
                         <Badge variant="destructive" className="text-[10px] h-5 gap-1">
-                          <Shield className="h-3 w-3" /> Admin
+                          <Shield className="h-3 w-3" /> {user.level === '3' ? 'Vendor' : 'Admin'}
                         </Badge>
                       )}
                     </div>
                     <div className="flex flex-col gap-1 mt-1">
                       <div className="flex items-center gap-2 allow-copy">
                         <p className="text-sm text-muted-foreground font-mono">
-                          Student ID: {user.studentId}
+                          Student ID: {user.studentId || 'N/A'}
                         </p>
-                        <button 
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            navigator.clipboard.writeText(user.studentId);
-                            toast.success('Student ID copied!');
-                          }}
-                          className="p-1 px-1.5 hover:bg-primary/10 rounded-md transition-colors flex items-center gap-1 group/btn text-[10px] font-bold text-primary"
-                        >
-                          <Copy className="h-3 w-3" />
-                          COPY
-                        </button>
-                      </div>
-                      <div className="flex items-center gap-2 allow-copy">
-                        <p className="text-[11px] text-muted-foreground font-mono truncate max-w-[200px]">
-                          Firebase ID: {user.uid}
-                        </p>
-                        <button 
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            navigator.clipboard.writeText(user.uid);
-                            toast.success('Firebase UID copied!');
-                          }}
-                          className="p-1 px-1.5 hover:bg-primary/10 rounded-md transition-colors flex items-center gap-1 group/btn text-[10px] font-bold text-primary"
-                        >
-                          <Copy className="h-3 w-3" />
-                          COPY
-                        </button>
+                        {user.studentId && (
+                          <button 
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              navigator.clipboard.writeText(user.studentId);
+                              toast.success('Student ID copied!');
+                            }}
+                            className="p-1 px-1.5 hover:bg-primary/10 rounded-md transition-colors flex items-center gap-1 group/btn text-[10px] font-bold text-primary"
+                          >
+                            <Copy className="h-3 w-3" />
+                            COPY
+                          </button>
+                        )}
                       </div>
                     </div>
                     <div className="flex gap-4 mt-3">
                       <div className="text-xs px-2 py-1 bg-muted rounded-md font-medium">
-                        {(user.level === '3' || user.level === '4') ? `Level ${user.level}` : `${user.academicLevel || user.level} Level`}
+                        {(user.level === '3' || user.level === '4' || user.level === '5') ? `Level ${user.level}` : `${user.academicLevel || user.level} Level`}
                       </div>
                       <div className="text-xs px-2 py-1 bg-muted rounded-md font-medium">
-                        {user.referralCount} Referrals
+                        {user.referralCount ?? 0} Referrals
                       </div>
                     </div>
                   </div>

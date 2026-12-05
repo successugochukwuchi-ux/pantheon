@@ -65,7 +65,7 @@ export default function PastQuestions() {
       if (isStudent) {
         filtered = await getFilteredCoursesForStudent(allCourses, profile, true);
       } else {
-        filtered = allCourses.filter(c => showAllSemesters || c.semester === systemConfig.currentSemester);
+        filtered = allCourses.filter(c => showAllSemesters || (c.semester === systemConfig.currentSemester && !c.disabled));
         if (!isLevel5 && profile?.At) {
           const userUni = (profile.At || 'futo').toLowerCase().trim();
           filtered = filtered.filter(c => (c.At || 'futo').toLowerCase().trim() === userUni);

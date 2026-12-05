@@ -631,25 +631,6 @@ export default function Settings() {
                 )}
               </div>
             </div>
-            <div className="flex flex-col gap-1">
-              <span className="text-xs text-muted-foreground uppercase font-semibold">Account ID</span>
-              <div className="flex items-center gap-2 bg-muted px-2 py-1 rounded opacity-50 allow-copy">
-                <span className="font-mono text-xs">{user?.uid}</span>
-                {user?.uid && (
-                  <Button 
-                    variant="ghost" 
-                    size="icon" 
-                    className="h-6 w-6 text-primary" 
-                    onClick={() => {
-                      navigator.clipboard.writeText(user.uid);
-                      toast.success('Account ID copied!');
-                    }}
-                  >
-                    <Copy className="h-3 w-3" />
-                  </Button>
-                )}
-              </div>
-            </div>
             <div className="flex flex-col gap-1 w-full pt-2 border-t">
               <div className="flex items-center justify-between">
                 <div>

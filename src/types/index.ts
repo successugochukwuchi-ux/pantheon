@@ -6,6 +6,7 @@ export interface UserProfile {
   studentId: string; // 11-digit numeric ID
   email: string;
   username?: string;
+  username_lower?: string;
   department?: string;
   mobileNumber?: string;
   level: UserLevel;
