@@ -735,19 +735,34 @@ export class McpFirestoreStore {
 
     try {
       const stagedRef = doc(serverDb, 'mcp_token_verifiers', ctx.tokenHash, 'staged', proposalId);
-      if (existingForMirror) {
+      let baseMirror = existingForMirror;
+      if (!baseMirror) {
+        try {
+          baseMirror = await this.getScopedProposalOrThrow(ctx, proposalId);
+        } catch {}
+      }
+      if (baseMirror) {
         const mergedMirror = JSON.parse(
           JSON.stringify({
-            ...existingForMirror,
+            ...baseMirror,
             ...cleanPatch,
             id: proposalId,
+            courseId: baseMirror.courseId,
+            At: normalizeCampus(baseMirror.At),
             status: 'pending',
           })
         );
         delete mergedMirror.lastEditedByTokenHash;
         await setDoc(stagedRef, mergedMirror, { merge: true });
       } else {
-        const mirrorPatch = { ...cleanPatch };
+        const mirrorPatch: Record<string, any> = {
+          ...cleanPatch,
+          At: ctx.scopedCampus,
+          status: 'pending',
+        };
+        if (cleanPatch?.proposedPayload?.courseId) {
+          mirrorPatch.courseId = cleanPatch.proposedPayload.courseId;
+        }
         delete mirrorPatch.lastEditedByTokenHash;
         await setDoc(stagedRef, mirrorPatch, { merge: true });
       }

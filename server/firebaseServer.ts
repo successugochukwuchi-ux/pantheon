@@ -39,12 +39,9 @@ export function ensureServerFirestoreAuth(): Promise<void> {
     serverAuthPromise = signInAnonymously(serverAuth)
       .then(() => undefined)
       .catch((err) => {
+        serverAuthPromise = null;
         console.warn('[FirebaseServer] Anonymous auth notice:', err?.message || err);
-      })
-      .finally(() => {
-        if (!serverAuth.currentUser) {
-          serverAuthPromise = null;
-        }
+        throw err;
       });
   }
   return serverAuthPromise;

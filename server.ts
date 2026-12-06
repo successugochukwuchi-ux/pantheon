@@ -6,16 +6,22 @@ import compression from "compression";
 import http from "http";
 import path from "path";
 import fs from "fs";
-import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import { generateEdgeTTS, streamEdgeTTS, synthesizeViaGoogleTTS, MICROSOFT_VOICES } from "./src/lib/edge-tts";
 import { autoCorrectQuestionData, autoCorrectLatexSyntax, autoCorrectNoteContent } from "./src/lib/latexAutoCorrect";
 import { takanoStore } from "./server/takanoStore.js";
-import { emailWorker } from "./server/emailWorker.js";
 import { collection, doc, getDoc, getDocs, query, where } from "firebase/firestore";
 import { serverDb, ensureServerFirestoreAuth } from "./server/firebaseServer.js";
 import { mountMcpRoutes } from "./server/mcpHttp.js";
 import { resolveUserContextFromFirebaseIdToken, AuthenticatedUserContext } from "./server/mcpStore.js";
+
+let emailWorkerPromise: Promise<typeof import("./server/emailWorker.js")["emailWorker"]> | null = null;
+function getEmailWorker() {
+  if (!emailWorkerPromise) {
+    emailWorkerPromise = import("./server/emailWorker.js").then((m) => m.emailWorker);
+  }
+  return emailWorkerPromise;
+}
 
 function getBearerTokenFromReq(req: express.Request): string {
   const raw = String(req.headers.authorization || "").trim();
@@ -97,9 +103,36 @@ function assertSafeExternalBaseUrl(rawUrl: string): string {
   return parsed.toString().replace(/\/+$/, "");
 }
 
+function resolveServerPort(): number {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg.startsWith("--port=")) {
+      const parsed = parseInt(arg.slice("--port=".length), 10);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    } else if ((arg === "--port" || arg === "-p") && i + 1 < args.length) {
+      const parsed = parseInt(args[i + 1], 10);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
+  if (
+    process.env.NODE_ENV !== "production" &&
+    process.env.PORT &&
+    process.env.NGINX_PORT &&
+    process.env.PORT === process.env.NGINX_PORT &&
+    process.env.DEFAULT_APP_PORT
+  ) {
+    const defaultPort = parseInt(process.env.DEFAULT_APP_PORT, 10);
+    if (Number.isFinite(defaultPort) && defaultPort > 0) return defaultPort;
+  }
+  const envPort = process.env.PORT ? parseInt(process.env.PORT, 10) : NaN;
+  if (Number.isFinite(envPort) && envPort > 0) return envPort;
+  return 3000;
+}
+
 async function startServer() {
   const app = express();
-  const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
+  const PORT = resolveServerPort();
   const server = http.createServer(app);
 
   // Add Security Headers and CORS Middleware
@@ -182,7 +215,7 @@ async function startServer() {
     try {
       const config = await takanoStore.loadConfig();
       const retailPrices = await takanoStore.getRetailPrices();
-      const workerStatus = emailWorker.getStatus();
+      const workerStatus = (await getEmailWorker()).getStatus();
 
       let isOverseer = false;
       const bearer = getBearerTokenFromReq(req);
@@ -347,7 +380,7 @@ async function startServer() {
           result: { newEmailsProcessed: 0, errors: [], status: "STANDBY", message: "No active pending orders." },
         });
       }
-      const result = await emailWorker.scanOnce({ force: user.isOverseer });
+      const result = await (await getEmailWorker()).scanOnce({ force: user.isOverseer });
       res.json({ success: true, result });
     } catch (err: any) {
       res.status(err?.statusCode || 500).json({ success: false, error: err.message });
@@ -1928,7 +1961,7 @@ CRITICAL REQUIREMENTS:
     },
   });
 
-  // Vite middleware for development
+  // Vite middleware for development (initialized concurrently so the HTTP server binds immediately)
   if (process.env.NODE_ENV !== "production") {
     app.use((req, res, next) => {
       if (req.path.startsWith("/node_modules/.vite/deps/") && req.query.v) {
@@ -1937,11 +1970,27 @@ CRITICAL REQUIREMENTS:
       next();
     });
     app.use(frontendCompression);
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa",
+    const viteReadyPromise = import("vite").then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: process.env.DISABLE_HMR === "true" ? false : { server },
+          ...(process.env.DISABLE_HMR === "true" ? { ws: false } : {}),
+        },
+        appType: "spa",
+      })
+    );
+    viteReadyPromise.catch((err) => {
+      console.error("Failed to initialize Vite dev server:", err);
     });
-    app.use(vite.middlewares);
+    app.use(async (req, res, next) => {
+      try {
+        const vite = await viteReadyPromise;
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
+    });
   } else {
     // In production we serve compressed static assets from the compiled dist directory
     app.use(frontendCompression);
@@ -1978,13 +2027,23 @@ CRITICAL REQUIREMENTS:
     });
   }
 
+  server.on("error", (err: any) => {
+    console.error(`Server failed to listen on port ${PORT}:`, err);
+    process.exit(1);
+  });
+
   server.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
-    // Start Takano Pay background IMAP scanning daemon
-    emailWorker.start().catch((err) => {
-      console.warn("Background email worker start issue:", err.message);
-    });
+    // Start Takano Pay background IMAP scanning daemon asynchronously after port is open
+    getEmailWorker()
+      .then((worker) => worker.start())
+      .catch((err) => {
+        console.warn("Background email worker start issue:", err.message);
+      });
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error("Fatal server startup error:", err);
+  process.exit(1);
+});

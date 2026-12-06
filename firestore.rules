@@ -117,9 +117,13 @@ service cloud.firestore {
              get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isBanned', false) != true;
     }
 
+    function safeLowerStr(val, fallback) {
+      return (val is string && val.size() > 0) ? val.lower() : fallback;
+    }
+
     function callerAt() {
       return exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('At', 'futo').lower()
+        ? safeLowerStr(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('At', 'futo'), 'futo')
         : 'futo';
     }
 
@@ -572,6 +576,15 @@ service cloud.firestore {
     // 4. ADMIN MCP SERVER (TOKENS, STAGED PROPOSALS, AUDIT LOGS)
     // ===============================================================
 
+    function isMcpEligibleAdminDoc(userData) {
+      return userData.get('isBanned', false) != true && (
+        userData.get('level', '1') in ['4', '5', 4, 5] ||
+        userData.get('isAdmin', false) == true ||
+        userData.get('role', '') in ['admin', 'superadmin', 'overseer'] ||
+        safeLowerStr(userData.get('email', ''), '') == 'successugochukwuchi@gmail.com'
+      );
+    }
+
     function isValidMcpProposalCreate(data) {
       return data.status == 'pending' &&
              data.actionType in ['create_note', 'update_note', 'create_question_sheet', 'add_questions', 'update_questions'] &&
@@ -585,15 +598,11 @@ service cloud.firestore {
              get(/databases/$(database)/documents/mcp_tokens/$(data.createdByTokenId)).data.isRevoked == false &&
              get(/databases/$(database)/documents/mcp_tokens/$(data.createdByTokenId)).data.adminUid == data.createdByAdminUid &&
              (
-               get(/databases/$(database)/documents/mcp_tokens/$(data.createdByTokenId)).data.adminLevel == '5' ||
-               get(/databases/$(database)/documents/mcp_tokens/$(data.createdByTokenId)).data.At.lower() == data.At.lower()
+               get(/databases/$(database)/documents/mcp_tokens/$(data.createdByTokenId)).data.get('adminLevel', '4') in ['5', 5] ||
+               safeLowerStr(get(/databases/$(database)/documents/mcp_tokens/$(data.createdByTokenId)).data.get('At', 'futo'), 'futo') == safeLowerStr(data.At, 'futo')
              ) &&
              exists(/databases/$(database)/documents/users/$(data.createdByAdminUid)) &&
-             get(/databases/$(database)/documents/users/$(data.createdByAdminUid)).data.get('isBanned', false) != true &&
-             (
-               get(/databases/$(database)/documents/users/$(data.createdByAdminUid)).data.get('level', '1') in ['4', '5'] ||
-               get(/databases/$(database)/documents/users/$(data.createdByAdminUid)).data.get('email', '') == 'successugochukwuchi@gmail.com'
-             );
+             isMcpEligibleAdminDoc(get(/databases/$(database)/documents/users/$(data.createdByAdminUid)).data);
     }
 
     function isValidActiveMcpTokenHashForCampus(tokenHash, targetAt) {
@@ -602,15 +611,11 @@ service cloud.firestore {
              exists(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)) &&
              get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.isRevoked == false &&
              (
-               get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.adminLevel == '5' ||
-               get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.At.lower() == targetAt.lower()
+               get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.get('adminLevel', '4') in ['5', 5] ||
+               safeLowerStr(get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.get('At', 'futo'), 'futo') == safeLowerStr(targetAt, 'futo')
              ) &&
              exists(/databases/$(database)/documents/users/$(get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.adminUid)) &&
-             get(/databases/$(database)/documents/users/$(get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.adminUid)).data.get('isBanned', false) != true &&
-             (
-               get(/databases/$(database)/documents/users/$(get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.adminUid)).data.get('level', '1') in ['4', '5'] ||
-               get(/databases/$(database)/documents/users/$(get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.adminUid)).data.get('email', '') == 'successugochukwuchi@gmail.com'
-             );
+             isMcpEligibleAdminDoc(get(/databases/$(database)/documents/users/$(get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.adminUid)).data);
     }
 
     function isValidMcpProposalAgentRevision(existingData, incomingData) {
@@ -618,7 +623,7 @@ service cloud.firestore {
              incomingData.status == 'pending' &&
              incomingData.actionType == existingData.actionType &&
              incomingData.targetCollection == existingData.targetCollection &&
-             incomingData.targetDocId == existingData.targetDocId &&
+             incomingData.get('targetDocId', null) == existingData.get('targetDocId', null) &&
              incomingData.courseId == existingData.courseId &&
              incomingData.At == existingData.At &&
              incomingData.createdByAdminUid == existingData.createdByAdminUid &&
@@ -642,7 +647,7 @@ service cloud.firestore {
                'lastEditedByAdminName',
                'lastEditedByTokenHash'
              ]) &&
-             isValidActiveMcpTokenHashForCampus(incomingData.lastEditedByTokenHash, existingData.At);
+             isValidActiveMcpTokenHashForCampus(incomingData.lastEditedByTokenHash, existingData.get('At', 'futo'));
     }
 
     function isValidMcpProposalDeleteIntent(existingData, incomingData) {
@@ -650,7 +655,7 @@ service cloud.firestore {
              incomingData.status == 'pending' &&
              incomingData.actionType == existingData.actionType &&
              incomingData.targetCollection == existingData.targetCollection &&
-             incomingData.targetDocId == existingData.targetDocId &&
+             incomingData.get('targetDocId', null) == existingData.get('targetDocId', null) &&
              incomingData.courseId == existingData.courseId &&
              incomingData.At == existingData.At &&
              incomingData.createdByAdminUid == existingData.createdByAdminUid &&
@@ -658,20 +663,20 @@ service cloud.firestore {
              incomingData.createdAt == existingData.createdAt &&
              incomingData.deleteRequestedAt == request.time &&
              incomingData.diff(existingData).affectedKeys().hasOnly(['deleteRequestedByTokenHash', 'deleteRequestedAt']) &&
-             isValidActiveMcpTokenHashForCampus(incomingData.deleteRequestedByTokenHash, existingData.At);
+             isValidActiveMcpTokenHashForCampus(incomingData.deleteRequestedByTokenHash, existingData.get('At', 'futo'));
     }
 
     match /mcp_tokens/{tokenId} {
-      allow get, list: if isNotBanned() && (isLevel5() || (isLevel4() && existing().get('At', 'futo').lower() == callerAt()));
+      allow get, list: if isNotBanned() && (isLevel5() || (isLevel4() && safeLowerStr(existing().get('At', 'futo'), 'futo') == callerAt()));
       allow create: if isValidId(tokenId) &&
                       isNotBanned() &&
-                      (isLevel5() || (isLevel4() && incoming().At.lower() == callerAt() && incoming().adminLevel == '4')) &&
+                      (isLevel5() || (isLevel4() && safeLowerStr(incoming().At, 'futo') == callerAt() && incoming().adminLevel == '4')) &&
                       incoming().tokenId == tokenId &&
                       incoming().adminUid == request.auth.uid &&
                       incoming().tokenHash is string && incoming().tokenHash.size() == 64 &&
                       incoming().isRevoked == false;
       allow update: if isNotBanned() &&
-                      (isLevel5() || (isLevel4() && existing().get('At', 'futo').lower() == callerAt())) &&
+                      (isLevel5() || (isLevel4() && safeLowerStr(existing().get('At', 'futo'), 'futo') == callerAt())) &&
                       incoming().diff(existing()).affectedKeys().hasOnly(['isRevoked', 'revokedAt', 'revokedBy', 'lastUsedAt']) &&
                       incoming().isRevoked is bool;
       allow delete: if isLevel5();
@@ -682,12 +687,12 @@ service cloud.firestore {
       allow get: if isSignedIn() && tokenHash.matches('^[a-f0-9]{64}$');
       allow create: if tokenHash.matches('^[a-f0-9]{64}$') &&
                       isNotBanned() &&
-                      (isLevel5() || (isLevel4() && incoming().At.lower() == callerAt() && incoming().adminLevel == '4')) &&
+                      (isLevel5() || (isLevel4() && safeLowerStr(incoming().At, 'futo') == callerAt() && incoming().adminLevel == '4')) &&
                       incoming().adminUid == request.auth.uid &&
                       incoming().tokenId is string &&
                       incoming().isRevoked == false;
       allow update: if isNotBanned() &&
-                      (isLevel5() || (isLevel4() && existing().get('At', 'futo').lower() == callerAt())) &&
+                      (isLevel5() || (isLevel4() && safeLowerStr(existing().get('At', 'futo'), 'futo') == callerAt())) &&
                       incoming().diff(existing()).affectedKeys().hasOnly(['isRevoked', 'expiresAt']);
       allow delete: if isLevel5();
 
@@ -718,12 +723,12 @@ service cloud.firestore {
     }
 
     match /mcp_proposals/{proposalId} {
-      allow get, list: if isNotBanned() && (isLevel5() || (isLevel4() && existing().get('At', 'futo').lower() == callerAt()));
+      allow get, list: if isNotBanned() && (isLevel5() || (isLevel4() && safeLowerStr(existing().get('At', 'futo'), 'futo') == callerAt()));
       allow create: if isSignedIn() && isValidMcpProposalCreate(incoming());
       allow update: if isValidId(proposalId) && (
         (
           isNotBanned() &&
-          (isLevel5() || (isLevel4() && existing().get('At', 'futo').lower() == callerAt())) &&
+          (isLevel5() || (isLevel4() && safeLowerStr(existing().get('At', 'futo'), 'futo') == callerAt())) &&
           existing().status == 'pending' &&
           incoming().status in ['approved', 'rejected'] &&
           incoming().reviewedByUid == request.auth.uid &&
@@ -744,12 +749,12 @@ service cloud.firestore {
         existing().deleteRequestedAt is timestamp &&
         request.time <= existing().deleteRequestedAt + duration.value(30, 's') &&
         'deleteRequestedByTokenHash' in existing() &&
-        isValidActiveMcpTokenHashForCampus(existing().deleteRequestedByTokenHash, existing().At)
+        isValidActiveMcpTokenHashForCampus(existing().deleteRequestedByTokenHash, existing().get('At', 'futo'))
       );
     }
 
     match /mcp_audit_logs/{logId} {
-      allow get, list: if isNotBanned() && (isLevel5() || (isLevel4() && existing().get('At', 'futo').lower() == callerAt()));
+      allow get, list: if isNotBanned() && (isLevel5() || (isLevel4() && safeLowerStr(existing().get('At', 'futo'), 'futo') == callerAt()));
       allow create: if isSignedIn() &&
                       incoming().eventType is string &&
                       incoming().adminUid is string &&
