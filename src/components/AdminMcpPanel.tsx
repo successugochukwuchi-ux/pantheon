@@ -270,6 +270,9 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
   const [auditLogs, setAuditLogs] = useState<McpAuditLog[]>([]);
   const [resolvedRenderBase, setResolvedRenderBase] = useState<string>(RENDER_BACKEND_URL);
   const [mcpEndpoint, setMcpEndpoint] = useState<string>(`${RENDER_BACKEND_URL}/mcp`);
+  const [backendTransportMode, setBackendTransportMode] = useState<
+    'unknown' | 'stateless' | 'legacy'
+  >('unknown');
 
   // Proposal inspector state
   const [selectedProposal, setSelectedProposal] = useState<McpProposal | null>(null);
@@ -357,8 +360,11 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
           { headers: { Authorization: `Bearer ${idToken}` } },
           effectiveBase
         );
-        if (!cancelled && data?.mcpEndpoint) {
-          setMcpEndpoint(data.mcpEndpoint);
+        if (!cancelled && data) {
+          if (data.mcpEndpoint) {
+            setMcpEndpoint(data.mcpEndpoint);
+          }
+          setBackendTransportMode(data.transportMode === 'stateless' ? 'stateless' : 'legacy');
         }
       } catch {
         // Non-fatal on static hosts if Render backend is waking or pending CORS update
@@ -1070,6 +1076,16 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
                 active token{activeTokensCount === 1 ? '' : 's'}
               </div>
               <div className="font-mono text-[11px] text-primary">{mcpEndpoint}</div>
+              {backendTransportMode === 'stateless' && (
+                <div className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                  Stateless HTTP · Auth token only (no session ID)
+                </div>
+              )}
+              {backendTransportMode === 'legacy' && (
+                <div className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                  Remote server running legacy session mode · Redeploy backend
+                </div>
+              )}
             </div>
           </div>
         </CardHeader>
@@ -1316,6 +1332,16 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
+                {backendTransportMode === 'legacy' && (
+                  <div className="p-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">
+                    <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                    <span>
+                      Your live endpoint ({mcpEndpoint}) is still running an older build that uses
+                      session IDs. Redeploy your backend with the latest code so remote HTTP clients
+                      stay connected with just the Bearer token.
+                    </span>
+                  </div>
+                )}
                 <div className="flex flex-wrap gap-1.5">
                   <Button
                     type="button"

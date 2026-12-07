@@ -1,10 +1,11 @@
 import dotenv from 'dotenv';
-dotenv.config();
 
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { authenticateMcpBearerToken, mcpStore } from './mcpStore.js';
-import { createCoLearnMcpServer } from './mcpServer.js';
+// CRITICAL: MCP Stdio reserves stdout exclusively for JSON-RPC frames.
+// Redirect console.log to stderr and pass quiet:true so dotenv v17 never prints banners to stdout.
+console.log = (...args: unknown[]) => {
+  console.error(...args);
+};
+dotenv.config({ quiet: true });
 
 function parseCliArg(flag: string): string | undefined {
   const prefix = `${flag}=`;
@@ -17,7 +18,58 @@ function parseCliArg(flag: string): string | undefined {
 
 const DEFAULT_RENDER_MCP_URL = 'https://colearn-backend-tzo9.onrender.com/mcp';
 
+function isTransientTransportError(err: unknown): boolean {
+  const msg = String((err as any)?.message || err || '').toLowerCase();
+  const code = Number((err as any)?.code);
+  if ([502, 503, 504, 429, 408].includes(code)) return true;
+  return (
+    msg.includes('fetch failed') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('socket hang up') ||
+    msg.includes('502') ||
+    msg.includes('503') ||
+    msg.includes('504') ||
+    msg.includes('bad gateway') ||
+    msg.includes('service unavailable')
+  );
+}
+
+async function sendWithRetry(
+  remote: { send: (msg: any) => Promise<void> },
+  message: any,
+  maxAttempts = 3
+): Promise<void> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await remote.send(message);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxAttempts && isTransientTransportError(err)) {
+        await new Promise((r) => setTimeout(r, attempt * 1000));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
 async function main() {
+  const [
+    { StdioServerTransport },
+    { StreamableHTTPClientTransport },
+    { authenticateMcpBearerToken, mcpStore },
+    { createCoLearnMcpServer },
+  ] = await Promise.all([
+    import('@modelcontextprotocol/sdk/server/stdio.js'),
+    import('@modelcontextprotocol/sdk/client/streamableHttp.js'),
+    import('./mcpStore.js'),
+    import('./mcpServer.js'),
+  ]);
+
   const rawToken =
     parseCliArg('--token') ||
     (process.env.COLEARN_MCP_TOKEN && process.env.COLEARN_MCP_TOKEN.trim()) ||
@@ -61,16 +113,28 @@ async function main() {
       });
     };
     remote.onerror = (err) => {
-      console.error('[CoLearn MCP Bridge] Remote transport error:', err?.message || err);
+      console.error('[CoLearn MCP Bridge] Remote transport warning:', err?.message || err);
     };
     remote.onclose = () => {
-      console.error('[CoLearn MCP Bridge] Remote session closed.');
-      process.exit(0);
+      console.error('[CoLearn MCP Bridge] Remote transport closed.');
     };
 
     stdio.onmessage = (message) => {
-      remote.send(message).catch((err) => {
-        console.error('[CoLearn MCP Bridge] Failed forwarding stdio -> remote:', err);
+      sendWithRetry(remote, message).catch((err: any) => {
+        const errMsg = err?.message || String(err || 'Remote MCP request failed');
+        console.error('[CoLearn MCP Bridge] Failed forwarding stdio -> remote:', errMsg);
+        if (message && typeof message === 'object' && 'id' in message && message.id !== undefined) {
+          stdio
+            .send({
+              jsonrpc: '2.0',
+              id: message.id,
+              error: {
+                code: -32000,
+                message: errMsg,
+              },
+            })
+            .catch(() => {});
+        }
       });
     };
     stdio.onerror = (err) => {

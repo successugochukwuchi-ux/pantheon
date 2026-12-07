@@ -256,8 +256,9 @@ export function mountMcpRoutes(app: Express): void {
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
         res.setHeader(
           'Access-Control-Allow-Headers',
-          'Content-Type, Authorization, X-CoLearn-Mcp-Token, mcp-session-id, mcp-protocol-version'
+          'Content-Type, Authorization, X-CoLearn-Mcp-Token, mcp-session-id, mcp-protocol-version, last-event-id'
         );
+        res.setHeader('Access-Control-Expose-Headers', 'mcp-session-id, mcp-protocol-version');
         res.setHeader('Access-Control-Max-Age', '86400');
         return res.sendStatus(204);
       }
@@ -306,22 +307,38 @@ export function mountMcpRoutes(app: Express): void {
         delete req.headers['mcp-session-id'];
       }
 
-      // Ensure StreamableHTTPServerTransport does not reject JSON-only or */* POST clients with 406
-      const origAccept = String(req.headers.accept || '');
-      const clientAcceptsSse = origAccept.includes('text/event-stream');
-      const acceptsJsonOrWildcard =
-        !origAccept || origAccept.includes('*/*') || origAccept.includes('application/json');
-      if (acceptsJsonOrWildcard && (!origAccept.includes('application/json') || !clientAcceptsSse)) {
+      // Tolerate unrecognized/newer mcp-protocol-version headers rather than rejecting with 400
+      const incomingProtocol = String(req.headers['mcp-protocol-version'] || '').trim();
+      if (
+        incomingProtocol &&
+        !['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05', '2024-10-07'].includes(
+          incomingProtocol
+        )
+      ) {
+        delete req.headers['mcp-protocol-version'];
+      }
+
+      // Ensure StreamableHTTPServerTransport never rejects JSON-only, SSE-only, or */* POST clients with 406
+      const origAccept = String(req.headers.accept || '').toLowerCase();
+      const clientExplicitlyPrefersSseOnly =
+        origAccept.includes('text/event-stream') &&
+        !origAccept.includes('application/json') &&
+        !origAccept.includes('*/*');
+      if (!origAccept.includes('application/json') || !origAccept.includes('text/event-stream')) {
         req.headers.accept = 'application/json, text/event-stream';
       }
 
-      // Prevent Node's socket timeout from terminating long-running audit tool calls
+      // Prevent proxy caching/buffering and Node socket idle timeouts
+      res.setHeader('Cache-Control', 'no-store, no-transform');
+      res.setHeader('X-Accel-Buffering', 'no');
       res.setTimeout?.(0);
 
       const mcpServer = createCoLearnMcpServer(ctx, mcpStore);
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
-        enableJsonResponse: !clientAcceptsSse,
+        // Return atomic application/json responses whenever the client accepts JSON so reverse proxies
+        // (Cloudflare/Render) never prematurely drop chunked SSE response streams.
+        enableJsonResponse: !clientExplicitlyPrefersSseOnly,
         keepAliveMs: 10_000,
       });
 
