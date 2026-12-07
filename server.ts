@@ -134,6 +134,9 @@ async function startServer() {
   const app = express();
   const PORT = resolveServerPort();
   const server = http.createServer(app);
+  // Keep sockets open longer than upstream reverse-proxy idle timeouts (e.g., Render / Cloud Run 60s)
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
 
   // Add Security Headers and CORS Middleware
   app.use((req, res, next) => {

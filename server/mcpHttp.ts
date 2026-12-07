@@ -1,13 +1,9 @@
-import { randomUUID } from 'node:crypto';
 import type { Express, Request, Response } from 'express';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import {
   authenticateMcpBearerToken,
   generateScopedMcpTokenPayload,
   mcpStore,
-  McpSessionContext,
   resolveAdminContextFromFirebaseIdToken,
 } from './mcpStore.js';
 import { createCoLearnMcpServer } from './mcpServer.js';
@@ -15,29 +11,31 @@ import { takanoStore } from './takanoStore.js';
 
 const DEFAULT_RENDER_BACKEND_URL = 'https://colearn-backend-tzo9.onrender.com';
 
-interface ActiveMcpHttpSession {
-  sessionId: string;
-  tokenId: string;
-  ctx: McpSessionContext;
-  server: McpServer;
-  transport: StreamableHTTPServerTransport;
-  lastActivityAt: number;
+const inFlightClosersByTokenId = new Map<string, Set<() => void>>();
+
+function registerInFlightCloser(tokenId: string, closeFn: () => void): () => void {
+  let set = inFlightClosersByTokenId.get(tokenId);
+  if (!set) {
+    set = new Set();
+    inFlightClosersByTokenId.set(tokenId, set);
+  }
+  set.add(closeFn);
+  return () => {
+    const current = inFlightClosersByTokenId.get(tokenId);
+    if (!current) return;
+    current.delete(closeFn);
+    if (current.size === 0) {
+      inFlightClosersByTokenId.delete(tokenId);
+    }
+  };
 }
 
-const activeHttpSessions = new Map<string, ActiveMcpHttpSession>();
-
-// Periodically prune idle sessions (> 2 hours)
-const sessionPruneInterval = setInterval(() => {
-  const cutoff = Date.now() - 2 * 60 * 60 * 1000;
-  for (const [sid, session] of activeHttpSessions.entries()) {
-    if (session.lastActivityAt < cutoff) {
-      session.transport.close().catch(() => {});
-      activeHttpSessions.delete(sid);
-    }
+function getInFlightCount(): number {
+  let total = 0;
+  for (const set of inFlightClosersByTokenId.values()) {
+    total += set.size;
   }
-}, 15 * 60 * 1000);
-if (typeof (sessionPruneInterval as any)?.unref === 'function') {
-  (sessionPruneInterval as any).unref();
+  return total;
 }
 
 function extractBearerToken(req: Request): string {
@@ -117,16 +115,16 @@ function resolveRequestOriginRestriction(req: Request, res: Response): boolean {
 }
 
 export async function closeSessionsForTokenId(tokenId: string): Promise<number> {
+  const closers = inFlightClosersByTokenId.get(tokenId);
+  if (!closers || closers.size === 0) return 0;
   let closed = 0;
-  for (const [sid, sess] of activeHttpSessions.entries()) {
-    if (sess.tokenId === tokenId) {
-      try {
-        await sess.transport.close();
-      } catch {}
-      activeHttpSessions.delete(sid);
+  for (const closeFn of Array.from(closers)) {
+    try {
+      closeFn();
       closed++;
-    }
+    } catch {}
   }
+  inFlightClosersByTokenId.delete(tokenId);
   return closed;
 }
 
@@ -161,6 +159,7 @@ export function mountMcpRoutes(app: Express): void {
       return res.json({
         success: true,
         mcpEndpoint,
+        transportMode: 'stateless',
         admin: {
           uid: admin.uid,
           username: admin.username,
@@ -168,7 +167,7 @@ export function mountMcpRoutes(app: Express): void {
           isOverseer: admin.isOverseer,
           scopedCampus: admin.isOverseer ? 'ALL' : admin.campus,
         },
-        activeHttpSessionsCount: activeHttpSessions.size,
+        activeHttpSessionsCount: getInFlightCount(),
       });
     } catch (err: any) {
       return res.status(401).json({ success: false, error: err?.message || 'Unauthorized' });
@@ -227,7 +226,7 @@ export function mountMcpRoutes(app: Express): void {
         tokenId,
         adminUid: admin.uid,
         At: admin.campus,
-        targetSummary: `Revoked MCP token ${tokenId} (closed ${closedCount} active HTTP session(s))`,
+        targetSummary: `Revoked MCP token ${tokenId} (closed ${closedCount} active HTTP request(s))`,
         status: 'ok',
         createdAt: new Date().toISOString(),
       });
@@ -239,7 +238,8 @@ export function mountMcpRoutes(app: Express): void {
   });
 
   // =========================================================================
-  // 2. Remote Streamable HTTP MCP Endpoint (/mcp)
+  // 2. Remote Stateless Streamable HTTP MCP Endpoint (/mcp)
+  //    Auth is strictly per-request via Bearer token — no mcp-session-id needed.
   // =========================================================================
 
   app.all('/mcp', async (req: Request, res: Response) => {
@@ -272,107 +272,83 @@ export function mountMcpRoutes(app: Express): void {
       }
 
       const ctx = await authenticateMcpBearerToken(rawToken);
-      const sessionIdHeader = req.headers['mcp-session-id'] as string | undefined;
-      const isInitPost = req.method === 'POST' && isInitializeRequest(req.body);
 
-      // Ensure StreamableHTTPServerTransport does not reject JSON-only or */* POST clients with 406
-      const origAccept = String(req.headers.accept || '');
-      const clientAcceptsSse = origAccept.includes('text/event-stream');
-      if (req.method === 'POST') {
-        const acceptsJsonOrWildcard =
-          !origAccept || origAccept.includes('*/*') || origAccept.includes('application/json');
-        if (acceptsJsonOrWildcard && (!origAccept.includes('application/json') || !clientAcceptsSse)) {
-          req.headers.accept = 'application/json, text/event-stream';
-        }
-      }
-
-      if (sessionIdHeader && !isInitPost) {
-        const existing = activeHttpSessions.get(sessionIdHeader);
-        if (!existing) {
-          return res.status(404).json({
-            jsonrpc: '2.0',
-            error: { code: -32001, message: 'MCP session not found or expired. Re-initialize.' },
-            id: null,
-          });
-        }
-        if (existing.tokenId !== ctx.tokenId) {
-          return res.status(403).json({
-            jsonrpc: '2.0',
-            error: { code: -32001, message: 'Session token mismatch.' },
-            id: null,
-          });
-        }
-
-        existing.lastActivityAt = Date.now();
-        if (req.method === 'DELETE') {
-          await existing.transport.handleRequest(req as any, res as any);
-          activeHttpSessions.delete(sessionIdHeader);
-          return;
-        }
-        if (req.method === 'GET') {
-          await existing.transport.handleRequest(req as any, res as any);
-          return;
-        }
-        if (req.method === 'POST') {
-          await existing.transport.handleRequest(req as any, res as any, req.body);
-          return;
-        }
-        res.setHeader('Allow', 'GET, POST, DELETE, OPTIONS');
-        return res.status(405).send('Method Not Allowed');
-      }
-
-      // New session initialization (also handles re-init if a stale mcp-session-id header was sent)
-      if (isInitPost) {
-        const mcpServer = createCoLearnMcpServer(ctx, mcpStore);
-        const transport = new StreamableHTTPServerTransport({
-          sessionIdGenerator: () => randomUUID(),
-          enableJsonResponse: !clientAcceptsSse,
-          onsessioninitialized: (sid) => {
-            activeHttpSessions.set(sid, {
-              sessionId: sid,
-              tokenId: ctx.tokenId,
-              ctx,
-              server: mcpServer,
-              transport,
-              lastActivityAt: Date.now(),
-            });
-          },
-          onsessionclosed: (sid) => {
-            activeHttpSessions.delete(sid);
-          },
-        });
-
-        transport.onclose = () => {
-          if (transport.sessionId) {
-            activeHttpSessions.delete(transport.sessionId);
-          }
-        };
-
-        await mcpServer.connect(transport);
-        await transport.handleRequest(req as any, res as any, req.body);
-        return;
-      }
-
-      if (req.method === 'GET' && !sessionIdHeader) {
+      // Stateless MCP servers MUST return 405 on GET /mcp so Streamable HTTP clients
+      // do not keep a fragile idle GET SSE stream open across reverse proxies.
+      if (req.method === 'GET') {
         res.setHeader('Allow', 'POST, DELETE, OPTIONS');
         return res.status(405).json({
           jsonrpc: '2.0',
           error: {
             code: -32000,
-            message: 'Method Not Allowed: Send a POST initialize request to open a Streamable HTTP MCP session.',
+            message: 'Method Not Allowed: CoLearn MCP uses stateless POST requests authenticated via Bearer token.',
           },
           id: null,
         });
       }
 
-      return res.status(400).json({
-        jsonrpc: '2.0',
-        error: {
-          code: -32000,
-          message: 'Bad Request: Missing mcp-session-id header or invalid initialize request.',
-        },
-        id: null,
+      // Stateless mode has no persistent session state to tear down, so DELETE succeeds cleanly.
+      if (req.method === 'DELETE') {
+        return res.status(200).json({ ok: true, stateless: true });
+      }
+
+      if (req.method !== 'POST') {
+        res.setHeader('Allow', 'POST, DELETE, OPTIONS');
+        return res.status(405).json({
+          jsonrpc: '2.0',
+          error: { code: -32000, message: 'Method Not Allowed' },
+          id: null,
+        });
+      }
+
+      // Ignore any stale mcp-session-id header sent by older/reconnecting clients
+      if ('mcp-session-id' in req.headers) {
+        delete req.headers['mcp-session-id'];
+      }
+
+      // Ensure StreamableHTTPServerTransport does not reject JSON-only or */* POST clients with 406
+      const origAccept = String(req.headers.accept || '');
+      const clientAcceptsSse = origAccept.includes('text/event-stream');
+      const acceptsJsonOrWildcard =
+        !origAccept || origAccept.includes('*/*') || origAccept.includes('application/json');
+      if (acceptsJsonOrWildcard && (!origAccept.includes('application/json') || !clientAcceptsSse)) {
+        req.headers.accept = 'application/json, text/event-stream';
+      }
+
+      // Prevent Node's socket timeout from terminating long-running audit tool calls
+      res.setTimeout?.(0);
+
+      const mcpServer = createCoLearnMcpServer(ctx, mcpStore);
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+        enableJsonResponse: !clientAcceptsSse,
+        keepAliveMs: 10_000,
       });
+
+      let cleaned = false;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        unregister();
+        transport.close().catch(() => {});
+        mcpServer.close().catch(() => {});
+      };
+
+      const unregister = registerInFlightCloser(ctx.tokenId, () => {
+        try {
+          if (!res.writableEnded) {
+            res.destroy();
+          }
+        } catch {}
+        cleanup();
+      });
+
+      res.once('close', cleanup);
+      res.once('finish', cleanup);
+
+      await mcpServer.connect(transport);
+      await transport.handleRequest(req as any, res as any, req.body);
+      return;
     } catch (err: any) {
       const msg = err?.message || 'MCP request failed';
       console.error('[MCP HTTP Error]:', msg);
