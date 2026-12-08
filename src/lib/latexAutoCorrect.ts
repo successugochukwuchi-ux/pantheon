@@ -13,6 +13,12 @@
  * - JSON serialization artifacts (\\\\frac -> \frac)
  */
 
+import {
+  replaceAllMhchemCommands,
+  STANDALONE_CURRENCY_REGEX,
+  wrapUnwrappedMathExpressions,
+} from './colearnMathCatalog';
+
 /**
  * Decodes HTML entities into real characters
  */
@@ -71,6 +77,27 @@ export function normalizeUnicodeMathSymbols(str: string): string {
     .replace(/∫/g, '\\int ')
     .replace(/∂/g, '\\partial ')
     .replace(/∇/g, '\\nabla ')
+    .replace(/→/g, '\\to ')
+    .replace(/←/g, '\\leftarrow ')
+    .replace(/↔/g, '\\leftrightarrow ')
+    .replace(/⇒/g, '\\implies ')
+    .replace(/⇐/g, '\\impliedby ')
+    .replace(/⇔/g, '\\iff ')
+    .replace(/↦/g, '\\mapsto ')
+    .replace(/∀/g, '\\forall ')
+    .replace(/∃/g, '\\exists ')
+    .replace(/∈/g, '\\in ')
+    .replace(/∉/g, '\\notin ')
+    .replace(/⊂/g, '\\subset ')
+    .replace(/⊆/g, '\\subseteq ')
+    .replace(/∪/g, '\\cup ')
+    .replace(/∩/g, '\\cap ')
+    .replace(/∅/g, '\\emptyset ')
+    .replace(/ℝ/g, '\\mathbb{R}')
+    .replace(/ℕ/g, '\\mathbb{N}')
+    .replace(/ℤ/g, '\\mathbb{Z}')
+    .replace(/ℚ/g, '\\mathbb{Q}')
+    .replace(/ℂ/g, '\\mathbb{C}')
     .replace(/([0-9]+)\s*°\s*C\b/g, (_, num) => `$${num}^\\circ\\text{C}$`)
     .replace(/([0-9]+)\s*°(?!\w)/g, (_, num) => `$${num}^\\circ$`);
 }
@@ -402,6 +429,9 @@ export function autoCorrectMathExpression(math: string): string {
   // Strip any accidental internal dollar signs
   m = m.replace(/\$/g, '');
 
+  // Convert unsupported mhchem \ce{...} into standard KaTeX subscripts/arrows
+  m = replaceAllMhchemCommands(m);
+
   // 2. Protect \text{...} blocks from math transformations
   const { protectedStr, tokens: textTokens } = protectLatexTextBlocks(m, 'MATHEXPRTXT');
   m = protectedStr;
@@ -520,9 +550,14 @@ export function autoCloseInlineMathDollars(str: string): string {
     // If no dollar or display math only, skip
     if (!line.includes('$')) return line;
 
-    // Temporarily mask display math $$...$$
+    // Temporarily mask display math $$...$$ and standalone currency literals ($50, $1,200.50)
     const dispTokens: string[] = [];
     let l = line.replace(/\$\$[\s\S]*?\$\$/g, (m) => {
+      const idx = dispTokens.length;
+      dispTokens.push(m);
+      return `___TMP_DISP_${idx}___`;
+    });
+    l = l.replace(STANDALONE_CURRENCY_REGEX, (m) => {
       const idx = dispTokens.length;
       dispTokens.push(m);
       return `___TMP_DISP_${idx}___`;
@@ -588,8 +623,9 @@ export function wrapBareLatexInDollars(plainText: string): string {
     return `___COLEARN_MATH_TOKEN_${idx}___`;
   };
 
-  // 2. Tokenize any existing valid math blocks ($$..$$ and $..$)
-  let s = str.replace(/(\$\$[\s\S]+?\$\$|\$[^\$\n]+?\$)/g, (m) => {
+  // 2. Tokenize standalone currency and existing valid math blocks ($$..$$ and $..$)
+  let s = str.replace(STANDALONE_CURRENCY_REGEX, (m) => makeToken(m));
+  s = s.replace(/(\$\$[\s\S]+?\$\$|\$[^\$\n]+?\$)/g, (m) => {
     const isBlock = m.startsWith('$$');
     const inner = isBlock ? m.slice(2, -2) : m.slice(1, -1);
     const cleaned = autoCorrectMathExpression(inner);
@@ -657,9 +693,7 @@ export function autoCorrectLatexSyntax(input: string): string {
   // 4. Repair LaTeX environments (cases, aligned, matrix)
   text = autoRepairLatexEnvironments(text);
 
-  // 5. MASTER TOKENIZER FOR VALID DELIMITED MATH ($$...$$ and $...$)
-  // As long as text is written with the two dollar sign delimiters,
-  // it is tokenized, protected, and rendered as LaTeX math.
+  // 5. MASTER TOKENIZER FOR VALID DELIMITED MATH (<MATH>, $$...$$, currency, and later $...$)
   const masterMathTokens: string[] = [];
   const createMasterMathToken = (latexContent: string) => {
     const idx = masterMathTokens.length;
@@ -667,19 +701,31 @@ export function autoCorrectLatexSyntax(input: string): string {
     return `___COLEARN_MASTER_MATH_TOKEN_${idx}___`;
   };
 
-  // 5A. Display Math: $$...$$
+  // 5A. Protect <MATH>...</MATH> display blocks and $$...$$
+  text = text.replace(/<MATH>([\s\S]*?)<\/MATH>/gi, (_, inner) => {
+    const cleaned = autoCorrectMathExpression(inner);
+    return createMasterMathToken(`<MATH>${cleaned}</MATH>`);
+  });
   text = text.replace(/\$\$([\s\S]*?)\$\$/g, (_, inner) => {
     const cleaned = autoCorrectMathExpression(inner);
     return createMasterMathToken(`$$\n${cleaned}\n$$`);
   });
 
-  // 5B. Inline Math: $...$ (paired single dollar signs on a single line)
-  // Preserves formulas like $x_1, x_2, \dots, x_n$ completely intact.
+  // 5B. Protect standalone currency signs ($50, $1,200.00) so they never pair with later $...$
+  text = text.replace(STANDALONE_CURRENCY_REGEX, (m) => createMasterMathToken(m));
+
+  // 6. Handle any stray unclosed dollar signs in remaining text before expression coalescing
+  text = autoCloseInlineMathDollars(text);
+
+  // 7. Wrap full unwrapped CoLearn math expressions (limits, full equation chains, functions,
+  // tuples, differentials) AND coalesce fragmented `$...$` islands BEFORE bare atom wrapping
+  text = wrapUnwrappedMathExpressions(text);
+
+  // 8. Tokenize & auto-correct all valid single-line $...$ blocks before bare LaTeX sweep
   text = text.replace(/(?<!\\)\$(?!\$)([^\$\n]+?)(?<!\\)\$/g, (fullMatch, inner) => {
     const trimmed = inner.trim();
     if (!trimmed) return fullMatch;
 
-    // Currency check: ignore if strictly a currency phrase like "$50 and fee is $20"
     const isCurrencyText = /^\d+(?:\.\d{2})?\s+(?:and|or|plus|minus|to)\s+\d+(?:\.\d{2})?$/i.test(trimmed);
     if (isCurrencyText) {
       return fullMatch;
@@ -689,19 +735,15 @@ export function autoCorrectLatexSyntax(input: string): string {
     return createMasterMathToken(`$${cleaned}$`);
   });
 
-  // 6. Handle any stray unclosed dollar signs in the remaining non-math text
-  text = autoCloseInlineMathDollars(text);
-
-  // 7. Wrap any remaining naked LaTeX formulas (bare fractions, roots, Greek letters with \)
-  // in the plain text chunks.
+  // 9. Wrap any remaining naked LaTeX commands (bare fractions, roots, Greek letters with \)
   text = wrapBareLatexInDollars(text);
 
-  // 8. Restore all protected master math tokens
+  // 10. Restore all protected master math tokens
   text = text.replace(/___COLEARN_MASTER_MATH_TOKEN_(\d+)___/g, (_, idx) => {
     return masterMathTokens[parseInt(idx, 10)];
   });
 
-  // 9. Clean up accidental multiple dollar signs (avoid stripping valid $$ display delimiters)
+  // 11. Clean up accidental multiple dollar signs (avoid stripping valid $$ display delimiters)
   text = text.replace(/\${3,}/g, '$$');
   text = text.replace(/(?<!\$)\$\s+(?!\$)\$/g, '');
 

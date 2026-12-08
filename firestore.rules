@@ -595,7 +595,7 @@ service cloud.firestore {
              data.createdByTokenId is string &&
              data.serverIntegrity is string && data.serverIntegrity.size() == 64 &&
              exists(/databases/$(database)/documents/mcp_tokens/$(data.createdByTokenId)) &&
-             get(/databases/$(database)/documents/mcp_tokens/$(data.createdByTokenId)).data.isRevoked == false &&
+             get(/databases/$(database)/documents/mcp_tokens/$(data.createdByTokenId)).data.get('isRevoked', false) == false &&
              get(/databases/$(database)/documents/mcp_tokens/$(data.createdByTokenId)).data.adminUid == data.createdByAdminUid &&
              (
                get(/databases/$(database)/documents/mcp_tokens/$(data.createdByTokenId)).data.get('adminLevel', '4') in ['5', 5] ||
@@ -609,7 +609,7 @@ service cloud.firestore {
       return tokenHash is string &&
              tokenHash.matches('^[a-f0-9]{64}$') &&
              exists(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)) &&
-             get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.isRevoked == false &&
+             get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.get('isRevoked', false) == false &&
              (
                get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.get('adminLevel', '4') in ['5', 5] ||
                safeLowerStr(get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.get('At', 'futo'), 'futo') == safeLowerStr(targetAt, 'futo')
@@ -708,7 +708,7 @@ service cloud.firestore {
                                   (isNotBanned() && (isLevel5() || isLevel4())) ||
                                   (
                                     exists(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)) &&
-                                    get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.isRevoked == false
+                                    get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.get('isRevoked', false) == false
                                   )
                                 );
         allow delete: if isLevel5() || (
@@ -717,7 +717,7 @@ service cloud.firestore {
           tokenHash.matches('^[a-f0-9]{64}$') &&
           existing().status == 'pending' &&
           exists(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)) &&
-          get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.isRevoked == false
+          get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.get('isRevoked', false) == false
         );
       }
     }
@@ -739,6 +739,26 @@ service cloud.firestore {
         ) || (
           isSignedIn() &&
           isValidMcpProposalDeleteIntent(existing(), incoming())
+        ) || (
+          isNotBanned() &&
+          (isLevel5() || (isLevel4() && safeLowerStr(existing().get('At', 'futo'), 'futo') == callerAt())) &&
+          existing().status == 'pending' &&
+          incoming().status == 'pending' &&
+          incoming().actionType == existing().actionType &&
+          incoming().targetCollection == existing().targetCollection &&
+          incoming().courseId == existing().courseId &&
+          incoming().At == existing().At &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'proposedPayload',
+            'diffSummary',
+            'verificationReport',
+            'updatedAt',
+            'revisionCount',
+            'rationale',
+            'baseHash',
+            'lastEditedByAdminUid',
+            'lastEditedByAdminName'
+          ])
         )
       );
       allow delete: if isLevel5() || (
@@ -751,6 +771,54 @@ service cloud.firestore {
         'deleteRequestedByTokenHash' in existing() &&
         isValidActiveMcpTokenHashForCampus(existing().deleteRequestedByTokenHash, existing().get('At', 'futo'))
       );
+    }
+
+    match /mcp_oauth_clients/{clientId} {
+      allow get: if isSignedIn() && isValidId(clientId);
+      allow list: if isNotBanned() && (isLevel5() || (isLevel4() && safeLowerStr(existing().get('At', 'futo'), 'futo') == callerAt()));
+      allow create: if isSignedIn() &&
+                      isValidId(clientId) &&
+                      incoming().clientId == clientId &&
+                      incoming().clientName is string &&
+                      incoming().clientName.size() > 0 &&
+                      incoming().clientName.size() <= 120 &&
+                      incoming().redirectUris is list &&
+                      incoming().redirectUris.size() > 0 &&
+                      incoming().redirectUris.size() <= 10;
+      allow update: if false;
+      allow delete: if isLevel5() || (isNotBanned() && isLevel4() && existing().get('adminUid', '') == request.auth.uid);
+    }
+
+    match /mcp_oauth_codes/{codeHash} {
+      allow list: if false;
+      allow get: if isSignedIn() && codeHash.matches('^[a-f0-9]{64}$');
+      allow create: if codeHash.matches('^[a-f0-9]{64}$') &&
+                      isNotBanned() &&
+                      (isLevel5() || isLevel4()) &&
+                      incoming().adminUid == request.auth.uid &&
+                      incoming().clientId is string &&
+                      incoming().encryptedPayload is string;
+      allow update: if isSignedIn() &&
+                      codeHash.matches('^[a-f0-9]{64}$') &&
+                      existing().get('used', false) == false &&
+                      incoming().used == true &&
+                      incoming().diff(existing()).affectedKeys().hasOnly(['used', 'usedAt']);
+      allow delete: if isSignedIn() && codeHash.matches('^[a-f0-9]{64}$');
+    }
+
+    match /mcp_oauth_refresh/{refreshHash} {
+      allow list: if false;
+      allow get: if isSignedIn() && refreshHash.matches('^[a-f0-9]{64}$');
+      allow create: if refreshHash.matches('^[a-f0-9]{64}$') &&
+                      isNotBanned() &&
+                      (isLevel5() || isLevel4()) &&
+                      incoming().adminUid == request.auth.uid &&
+                      incoming().clientId is string &&
+                      incoming().encryptedPayload is string;
+      allow update: if isSignedIn() &&
+                      refreshHash.matches('^[a-f0-9]{64}$') &&
+                      incoming().diff(existing()).affectedKeys().hasOnly(['lastUsedAt', 'isRevoked', 'revokedAt']);
+      allow delete: if isLevel5() || (isNotBanned() && isLevel4() && existing().get('adminUid', '') == request.auth.uid);
     }
 
     match /mcp_audit_logs/{logId} {

@@ -83,6 +83,7 @@ const Diagnostic = lazyWithRetry(() => import('./pages/Diagnostic'));
 const VideoLibrary = lazyWithRetry(() => import('./pages/VideoLibrary'));
 const Compete = lazyWithRetry(() => import('./pages/Compete'));
 const PlxVerifier = lazyWithRetry(() => import('./pages/PlxVerifier'));
+const McpOAuthConsent = lazyWithRetry(() => import('./pages/McpOAuthConsent'));
 
 const PageLoadingFallback = () => (
   <div className="flex min-h-screen items-center justify-center bg-background text-foreground p-4">
@@ -182,6 +183,7 @@ export default function App() {
                       </ProtectedRoute>
                     } />
                     <Route path="/plx-verifier" element={<PlxVerifier />} />
+                    <Route path="/mcp-oauth" element={<McpOAuthConsent />} />
                     <Route path="/onboarding" element={
                       <ProtectedRoute requireActivation={false} requireOnboarding={false}>
                         <Onboarding />

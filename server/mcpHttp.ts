@@ -3,11 +3,14 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import {
   authenticateMcpBearerToken,
   generateScopedMcpTokenPayload,
+  invalidateMcpTokenAuthCache,
   mcpStore,
   resolveAdminContextFromFirebaseIdToken,
 } from './mcpStore.js';
 import { createCoLearnMcpServer } from './mcpServer.js';
 import { takanoStore } from './takanoStore.js';
+import { healNoteWithHermesModel, invalidateHermesConfigCache } from './hermesNoteHealer.js';
+import { mountMcpOAuthRoutes, resolvePublicOrigin } from './mcpOAuth.js';
 
 const DEFAULT_RENDER_BACKEND_URL = 'https://colearn-backend-tzo9.onrender.com';
 
@@ -146,6 +149,9 @@ export function mountMcpRoutes(app: Express): void {
     next();
   });
 
+  // Mount OAuth 2.1 + PKCE + Dynamic Client Registration routes for ChatGPT Connectors/Plugins
+  mountMcpOAuthRoutes(app, resolveRequestOriginRestriction);
+
   app.get('/api/admin/mcp/status', async (req: Request, res: Response) => {
     try {
       const idToken = extractBearerToken(req);
@@ -167,6 +173,13 @@ export function mountMcpRoutes(app: Express): void {
           isOverseer: admin.isOverseer,
           scopedCampus: admin.isOverseer ? 'ALL' : admin.campus,
         },
+        oauth: {
+          authorizationUrl: `${renderBase}/oauth/authorize`,
+          tokenUrl: `${renderBase}/oauth/token`,
+          registrationUrl: `${renderBase}/oauth/register`,
+          protectedResourceUrl: `${renderBase}/.well-known/oauth-protected-resource`,
+        },
+        readStats: mcpStore.getReadStats(),
         activeHttpSessionsCount: getInFlightCount(),
       });
     } catch (err: any) {
@@ -220,6 +233,7 @@ export function mountMcpRoutes(app: Express): void {
         return res.status(400).json({ success: false, error: 'tokenId is required.' });
       }
 
+      invalidateMcpTokenAuthCache(tokenId);
       const closedCount = await closeSessionsForTokenId(tokenId);
       await mcpStore.appendAuditLog({
         eventType: 'token_revoked',
@@ -234,6 +248,77 @@ export function mountMcpRoutes(app: Express): void {
       return res.json({ success: true, closedSessions: closedCount });
     } catch (err: any) {
       return res.status(401).json({ success: false, error: err?.message || 'Unauthorized' });
+    }
+  });
+
+  app.post('/api/admin/mcp/cache/invalidate', async (req: Request, res: Response) => {
+    try {
+      const idToken = extractBearerToken(req);
+      await resolveAdminContextFromFirebaseIdToken(idToken);
+      const { courseId, resetAuthCache } = req.body || {};
+      mcpStore.invalidateCatalogCache(courseId ? String(courseId) : undefined);
+      invalidateHermesConfigCache();
+      if (resetAuthCache) {
+        invalidateMcpTokenAuthCache();
+      }
+      return res.json({ success: true, readStats: mcpStore.getReadStats() });
+    } catch (err: any) {
+      return res.status(401).json({ success: false, error: err?.message || 'Unauthorized' });
+    }
+  });
+
+  app.post('/api/admin/mcp/heal-note', async (req: Request, res: Response) => {
+    try {
+      const idToken = extractBearerToken(req);
+      const admin = await resolveAdminContextFromFirebaseIdToken(idToken);
+      const {
+        title = 'Untitled Note',
+        courseCode = '',
+        courseTitle = '',
+        noteType = 'lecture',
+        content,
+        hint,
+        At,
+      } = req.body || {};
+
+      if (At && !admin.isOverseer && String(At).toLowerCase().trim() !== admin.campus) {
+        return res.status(403).json({
+          success: false,
+          error: `Campus scope violation: note belongs to "${String(At).toUpperCase()}" outside your "${admin.campus.toUpperCase()}" scope.`,
+        });
+      }
+
+      const rawContent =
+        typeof content === 'string'
+          ? content
+          : Array.isArray(content)
+            ? JSON.stringify(content)
+            : '';
+
+      if (!rawContent.trim()) {
+        return res.status(400).json({ success: false, error: 'Note content is required for healing.' });
+      }
+
+      const result = await healNoteWithHermesModel({
+        title: String(title || 'Untitled Note'),
+        courseCode: String(courseCode || ''),
+        courseTitle: String(courseTitle || ''),
+        noteType: noteType === 'past_question' || noteType === 'cbt' ? noteType : 'lecture',
+        content: rawContent,
+        hint: hint ? String(hint) : undefined,
+        adminIdToken: idToken,
+      });
+
+      return res.json(result);
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to heal note with Hermes.';
+      const status =
+        msg.toLowerCase().includes('access denied') ||
+        msg.toLowerCase().includes('firebase') ||
+        msg.toLowerCase().includes('missing')
+          ? 401
+          : 500;
+      return res.status(status).json({ success: false, error: msg });
     }
   });
 
@@ -265,6 +350,10 @@ export function mountMcpRoutes(app: Express): void {
 
       const rawToken = extractBearerToken(req);
       if (!rawToken) {
+        res.setHeader(
+          'WWW-Authenticate',
+          `Bearer resource_metadata="${resolvePublicOrigin(req)}/.well-known/oauth-protected-resource"`
+        );
         return res.status(401).json({
           jsonrpc: '2.0',
           error: { code: -32001, message: 'Missing Authorization: Bearer <mcp_token>.' },
@@ -377,6 +466,12 @@ export function mountMcpRoutes(app: Express): void {
           ? 401
           : 500;
       if (!res.headersSent) {
+        if (status === 401) {
+          res.setHeader(
+            'WWW-Authenticate',
+            `Bearer resource_metadata="${resolvePublicOrigin(req)}/.well-known/oauth-protected-resource"`
+          );
+        }
         return res.status(status).json({
           jsonrpc: '2.0',
           error: { code: -32001, message: msg },

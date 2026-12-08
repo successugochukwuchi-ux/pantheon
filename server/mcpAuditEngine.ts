@@ -268,13 +268,28 @@ export async function runBulkPlxAndLatexAudit(
     );
   }
 
-  const allCourses = await store.listAllCourses();
-  const courseMap = new Map<string, Course>(allCourses.map((c) => [c.id, c]));
-
   let targetCourseIds: Set<string> | null = null;
-  if (filters.courseId) {
-    await store.getScopedCourseOrThrow(ctx, filters.courseId);
-    targetCourseIds = new Set([filters.courseId]);
+  let singleScopedNote: Note | null = null;
+  const courseMap = new Map<string, Course>();
+
+  if (filters.noteId) {
+    const { note, course } = await store.getScopedNoteOrThrow(ctx, filters.noteId);
+    singleScopedNote = note;
+    if (course) {
+      courseMap.set(course.id, course);
+    }
+    if (filters.courseId && note.courseId !== filters.courseId) {
+      throw new Error(`Note "${filters.noteId}" does not belong to course "${filters.courseId}".`);
+    }
+  } else if (filters.courseId) {
+    const course = await store.getScopedCourseOrThrow(ctx, filters.courseId);
+    courseMap.set(course.id, course);
+    targetCourseIds = new Set([course.id]);
+  } else {
+    const allCourses = await store.listAllCourses();
+    for (const c of allCourses) {
+      courseMap.set(c.id, c);
+    }
   }
 
   const matchesCourseFilters = (courseId: string | undefined, docAt?: string): boolean => {
@@ -294,9 +309,8 @@ export async function runBulkPlxAndLatexAudit(
 
   if (includeNotes) {
     let notesToScan: Note[] = [];
-    if (filters.noteId) {
-      const { note } = await store.getScopedNoteOrThrow(ctx, filters.noteId);
-      notesToScan = [note];
+    if (singleScopedNote) {
+      notesToScan = [singleScopedNote];
     } else if (filters.courseId) {
       notesToScan = await store.listNotesForCourse(filters.courseId);
     } else {

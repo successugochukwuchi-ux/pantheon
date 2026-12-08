@@ -3,6 +3,7 @@ import { NoteBlock } from '../types';
 import { parsePlxStringToBlocks } from './plxParser';
 import { verifyPlxDocument, PlxVerificationResult, compilePlxAccentShortcuts } from './plxVerifier';
 import { autoCorrectMathExpression } from './latexAutoCorrect';
+import { findUnwrappedMathExpressions } from './colearnMathCatalog';
 
 export interface ParsedNoteRepresentation {
   format: 'blocks' | 'plx' | 'legacy';
@@ -381,17 +382,21 @@ export function validateQuestionFields(question: {
       }
     }
 
-    const stripped = masked.replace(/(?<!\\)\$(?!\$)([^\$\n]+?)(?<!\\)\$/g, ' ');
-    const bareMatch = /\\(frac|dfrac|sqrt|sum|int|alpha|beta|gamma|theta|pi|Delta|Omega|times|div|leq|geq|neq)\b/.exec(
-      stripped
+    const stripped = masked.replace(/(?<!\\)\$(?!\$)([^\$\n]+?)(?<!\\)\$/g, (m) =>
+      m.replace(/[^\n]/g, ' ')
     );
-    if (bareMatch) {
+    const unwrappedHits = findUnwrappedMathExpressions(stripped);
+    for (const hit of unwrappedHits) {
+      if (hit.category === 'legacy_delimiter' || hit.category === 'unclosed_dollar') continue;
       issues.push({
         severity: 'warning',
-        code: 'LATEX_BARE_COMMAND',
+        code: hit.category === 'latex_command' ? 'LATEX_BARE_COMMAND' : 'LATEX_UNWRAPPED_EXPRESSION',
         field,
-        message: `Bare LaTeX command \\${bareMatch[1]} outside $...$ in ${field}.`,
-        snippet: stripped.slice(Math.max(0, bareMatch.index - 10), bareMatch.index + 40),
+        message:
+          hit.category === 'latex_command'
+            ? `Bare LaTeX command ${hit.match} outside $...$ in ${field}.`
+            : `Unwrapped math expression ${hit.match} (${hit.category.replace(/_/g, ' ')}) outside $...$ in ${field}.`,
+        snippet: hit.match.slice(0, 80),
       });
     }
   };

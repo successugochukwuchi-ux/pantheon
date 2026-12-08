@@ -27,6 +27,7 @@ import {
   ShieldCheck,
   Terminal,
   Trash2,
+  Wand2,
   XCircle,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -36,6 +37,16 @@ import { getBackendCandidates, RENDER_BACKEND_URL } from '../lib/backendConfig';
 import { sha256 } from '../lib/crypto';
 import { computeContentHash, parseStoredNoteContent } from '../lib/plxSerializer';
 import { MathMarkdown } from './MathMarkdown';
+import {
+  AdminMcpNoteHealerTab,
+  type HermesHealApiResponse,
+} from './mcp/AdminMcpNoteHealerTab';
+import { AdminMcpOAuthCard, type McpReadStats } from './mcp/AdminMcpOAuthCard';
+import {
+  auditBlocksForMathAndArtifacts,
+  useDomMathHealthCheck,
+  VisualMathVerifyPanel,
+} from './mcp/NoteMathAuditClient';
 import { Button } from './ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
 import {
@@ -260,7 +271,7 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
     user?.email?.toLowerCase() === 'successugochukwuchi@gmail.com';
   const userUni = (profile?.At || 'futo').toLowerCase().trim() || 'futo';
 
-  const [activeTab, setActiveTab] = useState<'queue' | 'tokens' | 'logs'>('queue');
+  const [activeTab, setActiveTab] = useState<'queue' | 'heal' | 'tokens' | 'logs'>('queue');
   const [statusFilter, setStatusFilter] = useState<'pending' | 'approved' | 'rejected' | 'all'>(
     'pending'
   );
@@ -270,13 +281,28 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
   const [auditLogs, setAuditLogs] = useState<McpAuditLog[]>([]);
   const [resolvedRenderBase, setResolvedRenderBase] = useState<string>(RENDER_BACKEND_URL);
   const [mcpEndpoint, setMcpEndpoint] = useState<string>(`${RENDER_BACKEND_URL}/mcp`);
+  const [oauthUrls, setOauthUrls] = useState<
+    | {
+        authorizationUrl: string;
+        tokenUrl: string;
+        registrationUrl: string;
+        protectedResourceUrl: string;
+      }
+    | undefined
+  >(undefined);
+  const [readStats, setReadStats] = useState<McpReadStats | null>(null);
   const [backendTransportMode, setBackendTransportMode] = useState<
     'unknown' | 'stateless' | 'legacy'
   >('unknown');
 
   // Proposal inspector state
   const [selectedProposal, setSelectedProposal] = useState<McpProposal | null>(null);
-  const [inspectorView, setInspectorView] = useState<'preview' | 'diff' | 'diagnostics'>('preview');
+  const [inspectorView, setInspectorView] = useState<'preview' | 'math' | 'diff' | 'diagnostics'>(
+    'preview'
+  );
+  const [healingProposal, setHealingProposal] = useState(false);
+  const [lastHealNoteSummary, setLastHealNoteSummary] = useState<string | null>(null);
+  const proposalPreviewRef = React.useRef<HTMLDivElement | null>(null);
   const [reviewReason, setReviewReason] = useState('');
   const [submittingDecision, setSubmittingDecision] = useState(false);
 
@@ -363,6 +389,12 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         if (!cancelled && data) {
           if (data.mcpEndpoint) {
             setMcpEndpoint(data.mcpEndpoint);
+          }
+          if (data.oauth) {
+            setOauthUrls(data.oauth);
+          }
+          if (data.readStats) {
+            setReadStats(data.readStats);
           }
           setBackendTransportMode(data.transportMode === 'stateless' ? 'stateless' : 'legacy');
         }
@@ -495,6 +527,111 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
     if (Array.isArray(payload.questions)) return payload.questions;
     return [];
   }, [selectedProposal]);
+
+  const proposalMathAudit = useMemo(() => {
+    return auditBlocksForMathAndArtifacts(parsedProposalBlocks);
+  }, [parsedProposalBlocks]);
+
+  const proposalDomMathStats = useDomMathHealthCheck(
+    proposalPreviewRef,
+    `${selectedProposal?.id || ''}:${selectedProposal?.revisionCount || 0}:${inspectorView}`
+  );
+
+  const callHealNoteApi = async (payload: {
+    title: string;
+    courseCode?: string;
+    courseTitle?: string;
+    noteType?: string;
+    content: string;
+    hint?: string;
+    At?: string;
+  }): Promise<HermesHealApiResponse> => {
+    if (!user) throw new Error('You must be signed in.');
+    const idToken = await user.getIdToken();
+    return callBackendApi('/api/admin/mcp/heal-note', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify(payload),
+    });
+  };
+
+  const invalidateMcpBackendCache = async (courseId?: string) => {
+    if (!user) return;
+    try {
+      const idToken = await user.getIdToken();
+      const res = await callBackendApi('/api/admin/mcp/cache/invalidate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify(courseId ? { courseId } : {}),
+      });
+      if (res?.readStats) setReadStats(res.readStats);
+    } catch {}
+  };
+
+  const handleHealProposalWithHermes = async () => {
+    if (!selectedProposal || !user || !profile) return;
+    if (selectedProposal.targetCollection !== 'notes') return;
+    const rawContent = selectedProposal.proposedPayload?.content;
+    if (typeof rawContent !== 'string' || !rawContent.trim()) {
+      toast.error('Proposal has no note content to heal.');
+      return;
+    }
+
+    setHealingProposal(true);
+    setLastHealNoteSummary(null);
+    const toastId = toast.loading('Crosschecking & healing staged note with Hermes...');
+    try {
+      const healed = await callHealNoteApi({
+        title: selectedProposal.proposedPayload?.title || 'Untitled Note',
+        courseCode: selectedProposal.courseCode,
+        courseTitle: selectedProposal.courseTitle,
+        noteType: selectedProposal.proposedPayload?.type || 'lecture',
+        content: rawContent,
+        At: selectedProposal.At,
+      });
+
+      const updatedPayload = {
+        ...selectedProposal.proposedPayload,
+        content: healed.healedContentJson,
+      };
+      const updatedDiffSummary = {
+        ...(selectedProposal.diffSummary || {}),
+        summaryText: `Hermes Healed · ${healed.summary}`,
+        plxPreview: healed.healedPlx,
+      };
+      const now = new Date().toISOString();
+      const nextRevision = (selectedProposal.revisionCount || 0) + 1;
+
+      if (selectedProposal.status === 'pending') {
+        const patch: Record<string, any> = {
+          proposedPayload: updatedPayload,
+          diffSummary: updatedDiffSummary,
+          verificationReport: healed.verificationReport,
+          updatedAt: now,
+          revisionCount: nextRevision,
+          rationale: selectedProposal.rationale,
+          baseHash: selectedProposal.baseHash,
+          lastEditedByAdminUid: user.uid,
+          lastEditedByAdminName: profile.username || user.email || user.uid,
+        };
+        await updateDoc(doc(db, 'mcp_proposals', selectedProposal.id), patch);
+        setSelectedProposal((prev) => (prev ? { ...prev, ...patch } : null));
+      }
+
+      setLastHealNoteSummary(`${healed.summary} (${healed.provider}/${healed.model})`);
+      toast.success(healed.summary, { id: toastId });
+    } catch (err: any) {
+      toast.error(err?.message || 'Hermes heal failed for this proposal.', { id: toastId });
+    } finally {
+      setHealingProposal(false);
+    }
+  };
 
   const buildClientSideScopedToken = async (label: string, expiresInDays: number) => {
     if (!user) throw new Error('You must be signed in.');
@@ -900,6 +1037,7 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         createdAt: now,
       });
 
+      await invalidateMcpBackendCache(selectedProposal.courseId);
       triggerRefresh();
       toast.success('Proposal approved and published to live collection.', { id: toastId });
       setSelectedProposal(null);
@@ -1102,12 +1240,21 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
             </Button>
             <Button
               size="sm"
+              variant={activeTab === 'heal' ? 'default' : 'outline'}
+              onClick={() => setActiveTab('heal')}
+              className="gap-1.5"
+            >
+              <Wand2 className="h-3.5 w-3.5" />
+              <span>Hermes Note Heal</span>
+            </Button>
+            <Button
+              size="sm"
               variant={activeTab === 'tokens' ? 'default' : 'outline'}
               onClick={() => setActiveTab('tokens')}
               className="gap-1.5"
             >
               <KeyRound className="h-3.5 w-3.5" />
-              <span>Access Tokens & Client Setup</span>
+              <span>Access Tokens &amp; OAuth</span>
             </Button>
             <Button
               size="sm"
@@ -1121,6 +1268,23 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
           </div>
         </CardContent>
       </Card>
+
+      {/* TAB: HERMES NOTE CROSSCHECK & HEAL */}
+      {activeTab === 'heal' && (
+        <AdminMcpNoteHealerTab
+          courses={courses}
+          notes={notes}
+          isLevel5={isLevel5}
+          userUni={userUni}
+          renderNoteBlockPreview={renderNoteBlockPreview}
+          callHealNoteApi={callHealNoteApi}
+          onAfterSaveLiveNote={async (courseId) => {
+            await triggerAcademicUpdateStamp();
+            await invalidateMcpBackendCache(courseId);
+            triggerRefresh();
+          }}
+        />
+      )}
 
       {/* TAB 1: STAGING QUEUE */}
       {activeTab === 'queue' && (
@@ -1222,6 +1386,7 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
                           onClick={() => {
                             setSelectedProposal(p);
                             setInspectorView('preview');
+                            setLastHealNoteSummary(null);
                             setReviewReason('');
                           }}
                           className="gap-1.5"
@@ -1391,6 +1556,14 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
                 </Button>
               </CardContent>
             </Card>
+
+            <AdminMcpOAuthCard
+              mcpEndpoint={mcpEndpoint}
+              oauthUrls={oauthUrls}
+              readStats={readStats}
+              callBackendApi={callBackendApi}
+              onStatsUpdated={(stats) => setReadStats(stats)}
+            />
           </div>
 
           {/* Issued Tokens Table */}
@@ -1563,6 +1736,25 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
                     <Eye className="h-3.5 w-3.5" />
                     <span>Student Preview</span>
                   </Button>
+                  {selectedProposal.targetCollection === 'notes' && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={inspectorView === 'math' ? 'default' : 'ghost'}
+                      onClick={() => setInspectorView('math')}
+                      className={`h-8 text-xs gap-1.5 ${
+                        inspectorView !== 'math' && !proposalMathAudit.allRenderedOk
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : ''
+                      }`}
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      <span>
+                        Math Check ({proposalMathAudit.validExpressions}/
+                        {proposalMathAudit.totalExpressions})
+                      </span>
+                    </Button>
+                  )}
                   <Button
                     type="button"
                     size="sm"
@@ -1594,6 +1786,23 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
                       {selectedProposal.verificationReport?.warningCount || 0}W)
                     </span>
                   </Button>
+                  {selectedProposal.targetCollection === 'notes' &&
+                    selectedProposal.status === 'pending' && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={healingProposal || submittingDecision}
+                        onClick={handleHealProposalWithHermes}
+                        className="h-8 text-xs gap-1.5"
+                      >
+                        {healingProposal ? (
+                          <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Wand2 className="h-3.5 w-3.5" />
+                        )}
+                        <span>{healingProposal ? 'Healing...' : 'Heal with Hermes'}</span>
+                      </Button>
+                    )}
                 </div>
 
                 <div className="text-[11px] text-muted-foreground hidden sm:block">
@@ -1614,17 +1823,41 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
                 </div>
               </div>
 
+              {lastHealNoteSummary && (
+                <div className="shrink-0 px-3 py-2 rounded-lg border border-emerald-500/40 bg-emerald-500/5 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 shrink-0" />
+                  <span>{lastHealNoteSummary}</span>
+                </div>
+              )}
+
               <div className="flex-1 min-h-0 overflow-y-auto pr-2 space-y-4">
                 {inspectorView === 'preview' && (
                   <div className="space-y-4">
                     {selectedProposal.targetCollection === 'notes' && (
-                      <div className="p-5 sm:p-6 rounded-xl border bg-background space-y-4">
-                        <div className="border-b pb-3">
-                          <div className="text-xs uppercase tracking-wider text-muted-foreground">
-                            {selectedProposal.proposedPayload?.type || 'lecture'} Note Preview
+                      <div
+                        ref={proposalPreviewRef}
+                        className="p-5 sm:p-6 rounded-xl border bg-background space-y-4"
+                      >
+                        <div className="border-b pb-3 flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="text-xs uppercase tracking-wider text-muted-foreground">
+                              {selectedProposal.proposedPayload?.type || 'lecture'} Note Preview
+                            </div>
+                            <div className="text-xl font-bold text-foreground mt-0.5">
+                              {selectedProposal.proposedPayload?.title}
+                            </div>
                           </div>
-                          <div className="text-xl font-bold text-foreground mt-0.5">
-                            {selectedProposal.proposedPayload?.title}
+                          <div className="text-[11px] text-muted-foreground">
+                            Visual KaTeX DOM: {proposalDomMathStats.katexNodes} rendered ·{' '}
+                            <span
+                              className={
+                                proposalDomMathStats.katexErrors > 0
+                                  ? 'text-destructive font-semibold'
+                                  : 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                              }
+                            >
+                              {proposalDomMathStats.katexErrors} error(s)
+                            </span>
                           </div>
                         </div>
                         <div className="space-y-3">
@@ -1689,6 +1922,13 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
                       </div>
                     )}
                   </div>
+                )}
+
+                {inspectorView === 'math' && selectedProposal.targetCollection === 'notes' && (
+                  <VisualMathVerifyPanel
+                    audit={proposalMathAudit}
+                    domStats={proposalDomMathStats}
+                  />
                 )}
 
                 {inspectorView === 'diff' && (

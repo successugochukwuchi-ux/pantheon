@@ -23,6 +23,7 @@ import {
   normalizeCampus,
   signProposalIntegrity,
 } from './mcpStore.js';
+import { COLEARN_MATH_SPEC_PROMPT_SUMMARY } from '../src/lib/colearnMathCatalog';
 
 function jsonResult(data: unknown) {
   return {
@@ -65,6 +66,8 @@ function readPlxStandardText(): string {
     '- Block tags: H1, H2, TEXT, B, I, U, MATH, LIST, ORDERED, TABLE, VIDEO, DIAGRAM, QUES',
     '- Math: Inline $...$ on single line; block math inside <MATH>...</MATH> without $ delimiters; KaTeX only (no \\ce{}).',
     '- Questions: <QUES ="1">Stem\\n<COR ="...">\\n<INC ="...">\\n<EXP ="..."></QUES>',
+    '',
+    COLEARN_MATH_SPEC_PROMPT_SUMMARY,
   ].join('\n');
 }
 
@@ -346,7 +349,7 @@ export function createCoLearnMcpServer(
     {
       title: 'Propose New Note (Staged)',
       description:
-        'Stage a new note for an EXISTING course inside your campus scope. Validates PLX v4.0 and KaTeX before staging. If a pending create_note proposal already exists for the same course & title (or proposalId is passed), it updates that pending proposal in-place instead of creating duplicates.',
+        'Stage a new note for an EXISTING course inside your campus scope. Validates PLX v4.0 and KaTeX before staging (every math expression listed in `colearn://math-expressions`—including functions like $f(x,y)$, points $(x_0,y_0)$, limits, derivatives, and Unicode symbols—must be wrapped in `$...$` or `<MATH>`). If a pending create_note proposal already exists for the same course & title (or proposalId is passed), it updates that pending proposal in-place instead of creating duplicates.',
       inputSchema: {
         courseId: z.string().min(1).describe('Existing Firestore course ID.'),
         title: z.string().min(2).max(200).describe('Note title.'),
@@ -550,7 +553,7 @@ export function createCoLearnMcpServer(
     {
       title: 'Propose Note Fix / Update (Staged)',
       description:
-        'Stage a fix or update to an existing note inside your campus scope. Validates PLX v4.0 + KaTeX, verifies campus isolation and optimistic baseHash, and automatically updates any existing pending proposal for this noteId in-place (unless createNew=true) instead of creating duplicate staged requests.',
+        'Stage a fix or update to an existing note inside your campus scope. Validates PLX v4.0 + KaTeX (every expression class in `colearn://math-expressions`—including $f(x,y)$, $(x_0,y_0)$, limits, derivatives, sets, Unicode symbols—must be wrapped in `$...$` or `<MATH>`), verifies campus isolation and optimistic baseHash, and automatically updates any existing pending proposal for this noteId in-place (unless createNew=true).',
       inputSchema: {
         noteId: z.string().min(1).describe('Existing note ID to fix/update.'),
         title: z.string().min(2).max(200).optional().describe('Updated note title (defaults to existing title).'),
@@ -2013,6 +2016,26 @@ export function createCoLearnMcpServer(
   );
 
   server.registerResource(
+    'math-expressions',
+    'colearn://math-expressions',
+    {
+      title: 'CoLearn Rendered Mathematical Expressions Catalog',
+      description:
+        'Complete list of all mathematical & scientific expression categories CoLearn renders via KaTeX so models never leave f(x,y), (x0,y0), limits, derivatives, or Unicode symbols unwrapped.',
+      mimeType: 'text/markdown',
+    },
+    async (uri) => ({
+      contents: [
+        {
+          uri: uri.href,
+          mimeType: 'text/markdown',
+          text: COLEARN_MATH_SPEC_PROMPT_SUMMARY,
+        },
+      ],
+    })
+  );
+
+  server.registerResource(
     'course-notes-plx',
     new ResourceTemplate('colearn://course/{courseId}/notes', {
       list: async () => {
@@ -2115,7 +2138,7 @@ export function createCoLearnMcpServer(
             text: [
               `Audit and crosscheck all notes and past questions for CoLearn course "${courseId}".`,
               'Follow this workflow:',
-              '1. Read `colearn://scope` and `colearn://plx-standard` to respect campus scope and PLX v4.0 / KaTeX rules (no \\ce{}, single-line $...$, CSV <TABLE>).',
+              '1. Read `colearn://scope`, `colearn://plx-standard`, and `colearn://math-expressions` so you respect campus scope, PLX v4.0 rules, and wrap EVERY mathematical expression category (functions like `$f(x,y)$`, coordinates `$(x_0, y_0)$`, limits `$\\lim_{(x,y) \\to (x_0, y_0)}$`, derivatives, subscripts, sets, Unicode symbols) in `$...$` or `<MATH>` (no `\\ce{}`, CSV `<TABLE>`).',
               '2. Call `list_mcp_proposals` with `courseId` and `status: "pending"` to see if any pending proposals already exist.',
               '3. Run `audit_plx_and_latex` with `courseId`, `includeAutoHealPreview: true`, and `onlyWithIssues: false`.',
               '4. Run `crosscheck_questions_against_notes` for the same `courseId`.',

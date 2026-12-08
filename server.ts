@@ -14,6 +14,7 @@ import { collection, doc, getDoc, getDocs, query, where } from "firebase/firesto
 import { serverDb, ensureServerFirestoreAuth } from "./server/firebaseServer.js";
 import { mountMcpRoutes } from "./server/mcpHttp.js";
 import { resolveUserContextFromFirebaseIdToken, AuthenticatedUserContext } from "./server/mcpStore.js";
+import { resolveHermesConfigCached } from "./server/hermesNoteHealer.js";
 
 let emailWorkerPromise: Promise<typeof import("./server/emailWorker.js")["emailWorker"]> | null = null;
 function getEmailWorker() {
@@ -156,11 +157,14 @@ async function startServer() {
     // X-XSS-Protection
     res.setHeader("X-XSS-Protection", "1; mode=block");
 
-    // CORS Headers (skip wildcard CORS for authenticated MCP and admin MCP endpoints)
+    // CORS Headers (skip wildcard CORS for authenticated MCP, Admin MCP, and OAuth endpoints)
     const isMcpScopedRoute =
       req.path === "/mcp" ||
       req.path.startsWith("/mcp/") ||
-      req.path.startsWith("/api/admin/mcp");
+      req.path.startsWith("/api/admin/mcp") ||
+      req.path.startsWith("/oauth/") ||
+      req.path.startsWith("/.well-known/oauth-") ||
+      req.path === "/.well-known/openid-configuration";
 
     if (!isMcpScopedRoute) {
       res.setHeader("Access-Control-Allow-Origin", "*");
@@ -785,37 +789,7 @@ async function startServer() {
   }
 
   async function resolveEffectiveHermesConfig(rawConfig: any) {
-    let cfg = rawConfig && typeof rawConfig === 'object' ? { ...rawConfig } : {};
-    if (!cfg.provider && !cfg.baseUrl && !cfg.apiKey) {
-      try {
-        const snap = await raceTimeout(getDoc(doc(serverDb, 'system', 'hermes')), 2000, 'Load system/hermes');
-        if (snap && snap.exists()) {
-          cfg = { ...snap.data(), ...cfg };
-        }
-      } catch {}
-    }
-
-    const rawKey = cfg?.apiKey || '';
-    const apiKey = rawKey?.toString().replace(/\s+/g, '').replace(/['"]/g, '').replace(/[\u200B-\u200D\uFEFF]/g, '') || '';
-    const baseUrl = typeof cfg?.baseUrl === 'string' ? cfg.baseUrl.trim() : '';
-
-    let provider = (cfg?.provider || '').toString().trim().toLowerCase();
-    if (!provider) {
-      if (baseUrl) {
-        provider = baseUrl.includes('generativelanguage.googleapis.com') ? 'gemini' : 'custom';
-      } else if (apiKey.startsWith('gsk_')) {
-        provider = 'groq';
-      } else if (apiKey.startsWith('sk-or-')) {
-        provider = 'openrouter';
-      } else if (apiKey.startsWith('AIza')) {
-        provider = 'gemini';
-      } else if (apiKey.startsWith('sk-')) {
-        provider = 'openai';
-      } else {
-        provider = 'gemini';
-      }
-    }
-
+    const { cfg, provider, apiKey, baseUrl } = await resolveHermesConfigCached(rawConfig);
     return { cfg, provider, apiKey, baseUrl };
   }
 

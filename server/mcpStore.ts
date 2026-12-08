@@ -312,9 +312,42 @@ export function generateScopedMcpTokenPayload(params: {
   return { rawToken, tokenRecord, verifierRecord };
 }
 
+const TOKEN_AUTH_CACHE_TTL_MS = 60_000;
+const COURSES_CACHE_TTL_MS = 180_000;
+const NOTES_CACHE_TTL_MS = 120_000;
+const SHEETS_CACHE_TTL_MS = 120_000;
+const DISCIPLINES_CACHE_TTL_MS = 300_000;
+const COURSE_SCOPED_CACHE_TTL_MS = 90_000;
+const PROPOSALS_CACHE_TTL_MS = 15_000;
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const tokenAuthCache = new Map<
+  string,
+  { ctx: McpSessionContext; tokenExpiresAtMs: number; cacheExpiresAt: number }
+>();
+
+export function invalidateMcpTokenAuthCache(tokenIdOrHash?: string): void {
+  if (!tokenIdOrHash) {
+    tokenAuthCache.clear();
+    return;
+  }
+  tokenAuthCache.delete(tokenIdOrHash);
+  for (const [hash, entry] of tokenAuthCache.entries()) {
+    if (entry.ctx.tokenId === tokenIdOrHash || hash === tokenIdOrHash) {
+      tokenAuthCache.delete(hash);
+    }
+  }
+}
+
 /**
  * Authenticates an incoming MCP bearer token against mcp_token_verifiers/{sha256(token)}
  * and re-validates the issuing admin's live Level 4/5 profile and campus scope.
+ * Uses a 60s in-memory TTL cache (invalidated immediately on token revocation) so
+ * stateless multi-call MCP sessions do not burn 2 Firestore reads per JSON-RPC request.
  */
 export async function authenticateMcpBearerToken(rawToken: string): Promise<McpSessionContext> {
   const cleaned = String(rawToken || '').trim();
@@ -322,9 +355,21 @@ export async function authenticateMcpBearerToken(rawToken: string): Promise<McpS
     throw new Error('Malformed MCP access token.');
   }
 
-  await ensureServerFirestoreAuth();
   const tokenHash = sha256Hex(cleaned);
+  const now = Date.now();
+  const cached = tokenAuthCache.get(tokenHash);
+  if (cached && cached.cacheExpiresAt > now) {
+    if (cached.tokenExpiresAtMs > 0 && cached.tokenExpiresAtMs <= now) {
+      tokenAuthCache.delete(tokenHash);
+      throw new Error('This MCP access token has expired.');
+    }
+    mcpStore.recordCacheHit(2);
+    return cached.ctx;
+  }
+
+  await ensureServerFirestoreAuth();
   const verifierSnap = await getDoc(doc(serverDb, 'mcp_token_verifiers', tokenHash));
+  mcpStore.recordLiveReads(1);
   if (!verifierSnap.exists()) {
     throw new Error('Invalid MCP access token.');
   }
@@ -333,12 +378,14 @@ export async function authenticateMcpBearerToken(rawToken: string): Promise<McpS
   if (v.isRevoked) {
     throw new Error('This MCP access token has been revoked by an administrator.');
   }
-  if (v.expiresAt && new Date(v.expiresAt).getTime() <= Date.now()) {
+  const tokenExpiresAtMs = v.expiresAt ? new Date(v.expiresAt).getTime() : 0;
+  if (tokenExpiresAtMs > 0 && tokenExpiresAtMs <= now) {
     throw new Error('This MCP access token has expired.');
   }
 
   // Re-verify live admin record so demoted/banned admins lose MCP access immediately
   const userSnap = await getDoc(doc(serverDb, 'users', String(v.adminUid || '')));
+  mcpStore.recordLiveReads(1);
   if (!userSnap.exists()) {
     throw new Error('Token owner profile no longer exists.');
   }
@@ -354,7 +401,7 @@ export async function authenticateMcpBearerToken(rawToken: string): Promise<McpS
     throw new Error('Token campus scope no longer matches administrator campus.');
   }
 
-  return {
+  const ctx: McpSessionContext = {
     tokenId: String(v.tokenId),
     tokenHash,
     tokenLabel: String(v.label || 'Admin MCP Agent'),
@@ -365,13 +412,112 @@ export async function authenticateMcpBearerToken(rawToken: string): Promise<McpS
     scopedCampus: check.isOverseer ? tokenAt : check.campus,
     isOverseer: check.isOverseer,
   };
+
+  tokenAuthCache.set(tokenHash, {
+    ctx,
+    tokenExpiresAtMs,
+    cacheExpiresAt: now + TOKEN_AUTH_CACHE_TTL_MS,
+  });
+
+  return ctx;
 }
 
 export class McpFirestoreStore {
+  private liveReads = 0;
+  private cacheHits = 0;
+  private estimatedReadsSaved = 0;
+
+  private coursesCache: CacheEntry<Course[]> | null = null;
+  private notesCache: CacheEntry<Note[]> | null = null;
+  private sheetsCache: CacheEntry<QuestionSheet[]> | null = null;
+  private disciplinesCache: CacheEntry<Discipline[]> | null = null;
+  private courseByIdCache = new Map<string, CacheEntry<Course | null>>();
+  private notesByCourseCache = new Map<string, CacheEntry<Note[]>>();
+  private sheetsByCourseCache = new Map<string, CacheEntry<QuestionSheet[]>>();
+  private proposalsCache = new Map<string, CacheEntry<McpProposal[]>>();
+
+  private inFlight = new Map<string, Promise<any>>();
+
+  recordLiveReads(docCount: number): void {
+    this.liveReads += Math.max(1, docCount);
+  }
+
+  recordCacheHit(estimatedDocsSaved: number): void {
+    this.cacheHits += 1;
+    this.estimatedReadsSaved += Math.max(1, estimatedDocsSaved);
+  }
+
+  getReadStats() {
+    return {
+      liveReads: this.liveReads,
+      cacheHits: this.cacheHits,
+      estimatedReadsSaved: this.estimatedReadsSaved,
+      warmCollections: {
+        courses: Boolean(this.coursesCache && this.coursesCache.expiresAt > Date.now()),
+        notes: Boolean(this.notesCache && this.notesCache.expiresAt > Date.now()),
+        questionSheets: Boolean(this.sheetsCache && this.sheetsCache.expiresAt > Date.now()),
+        disciplines: Boolean(this.disciplinesCache && this.disciplinesCache.expiresAt > Date.now()),
+      },
+    };
+  }
+
+  invalidateProposalsCache(tokenHash?: string): void {
+    if (!tokenHash) {
+      this.proposalsCache.clear();
+      return;
+    }
+    for (const key of Array.from(this.proposalsCache.keys())) {
+      if (key.startsWith(`${tokenHash}:`)) {
+        this.proposalsCache.delete(key);
+      }
+    }
+  }
+
+  invalidateCatalogCache(courseId?: string): void {
+    if (courseId) {
+      this.courseByIdCache.delete(courseId);
+      this.notesByCourseCache.delete(courseId);
+      this.sheetsByCourseCache.delete(courseId);
+    } else {
+      this.courseByIdCache.clear();
+      this.notesByCourseCache.clear();
+      this.sheetsByCourseCache.clear();
+    }
+    this.coursesCache = null;
+    this.notesCache = null;
+    this.sheetsCache = null;
+    this.disciplinesCache = null;
+    this.proposalsCache.clear();
+  }
+
+  private async coalesce<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const existing = this.inFlight.get(key);
+    if (existing) return existing as Promise<T>;
+    const p = fn().finally(() => {
+      this.inFlight.delete(key);
+    });
+    this.inFlight.set(key, p);
+    return p;
+  }
+
   async listAllCourses(): Promise<Course[]> {
-    await ensureServerFirestoreAuth();
-    const snap = await getDocs(collection(serverDb, 'courses'));
-    return snap.docs.map((d) => ({ id: d.id, ...d.data() } as Course));
+    const now = Date.now();
+    if (this.coursesCache && this.coursesCache.expiresAt > now) {
+      this.recordCacheHit(Math.max(1, this.coursesCache.value.length));
+      return this.coursesCache.value;
+    }
+    return this.coalesce('allCourses', async () => {
+      await ensureServerFirestoreAuth();
+      const snap = await getDocs(collection(serverDb, 'courses'));
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as Course));
+      this.recordLiveReads(list.length || 1);
+      const exp = Date.now() + COURSES_CACHE_TTL_MS;
+      this.coursesCache = { value: list, expiresAt: exp };
+      for (const c of list) {
+        this.courseByIdCache.set(c.id, { value: c, expiresAt: exp });
+      }
+      return list;
+    });
   }
 
   async listScopedCourses(ctx: McpSessionContext, requestedUniversity?: string): Promise<Course[]> {
@@ -386,13 +532,36 @@ export class McpFirestoreStore {
     return all.filter((c) => normalizeCampus(c.At) === targetCampus);
   }
 
+  private async getCourseByIdCached(courseId: string): Promise<Course | null> {
+    const now = Date.now();
+    if (this.coursesCache && this.coursesCache.expiresAt > now) {
+      const hit = this.coursesCache.value.find((c) => c.id === courseId) || null;
+      this.recordCacheHit(1);
+      return hit;
+    }
+    const perCourse = this.courseByIdCache.get(courseId);
+    if (perCourse && perCourse.expiresAt > now) {
+      this.recordCacheHit(1);
+      return perCourse.value;
+    }
+    return this.coalesce(`course:${courseId}`, async () => {
+      await ensureServerFirestoreAuth();
+      const snap = await getDoc(doc(serverDb, 'courses', courseId));
+      this.recordLiveReads(1);
+      const course = snap.exists() ? ({ id: snap.id, ...snap.data() } as Course) : null;
+      this.courseByIdCache.set(courseId, {
+        value: course,
+        expiresAt: Date.now() + COURSE_SCOPED_CACHE_TTL_MS,
+      });
+      return course;
+    });
+  }
+
   async getScopedCourseOrThrow(ctx: McpSessionContext, courseId: string): Promise<Course> {
-    await ensureServerFirestoreAuth();
-    const snap = await getDoc(doc(serverDb, 'courses', courseId));
-    if (!snap.exists()) {
+    const course = await this.getCourseByIdCached(courseId);
+    if (!course) {
       throw new Error(`Course "${courseId}" not found.`);
     }
-    const course = { id: snap.id, ...snap.data() } as Course;
     if (!ctx.isOverseer && normalizeCampus(course.At) !== ctx.scopedCampus) {
       throw new Error(
         `Campus scope violation: Course "${course.code}" belongs to "${normalizeCampus(course.At).toUpperCase()}", outside your "${ctx.scopedCampus.toUpperCase()}" scope.`
@@ -402,41 +571,79 @@ export class McpFirestoreStore {
   }
 
   async listDisciplines(): Promise<Discipline[]> {
-    await ensureServerFirestoreAuth();
-    const snap = await getDocs(collection(serverDb, 'disciplines'));
-    return snap.docs.map((d) => ({ id: d.id, ...d.data() } as Discipline));
+    const now = Date.now();
+    if (this.disciplinesCache && this.disciplinesCache.expiresAt > now) {
+      this.recordCacheHit(Math.max(1, this.disciplinesCache.value.length));
+      return this.disciplinesCache.value;
+    }
+    return this.coalesce('disciplines', async () => {
+      await ensureServerFirestoreAuth();
+      const snap = await getDocs(collection(serverDb, 'disciplines'));
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as Discipline));
+      this.recordLiveReads(list.length || 1);
+      this.disciplinesCache = {
+        value: list,
+        expiresAt: Date.now() + DISCIPLINES_CACHE_TTL_MS,
+      };
+      return list;
+    });
   }
 
   async listAllNotes(): Promise<Note[]> {
-    await ensureServerFirestoreAuth();
-    const snap = await getDocs(collection(serverDb, 'notes'));
-    return snap.docs.map((d) => ({ id: d.id, ...d.data() } as Note));
+    const now = Date.now();
+    if (this.notesCache && this.notesCache.expiresAt > now) {
+      this.recordCacheHit(Math.max(1, this.notesCache.value.length));
+      return this.notesCache.value;
+    }
+    return this.coalesce('allNotes', async () => {
+      await ensureServerFirestoreAuth();
+      const snap = await getDocs(collection(serverDb, 'notes'));
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as Note));
+      this.recordLiveReads(list.length || 1);
+      this.notesCache = { value: list, expiresAt: Date.now() + NOTES_CACHE_TTL_MS };
+      return list;
+    });
   }
 
   async listNotesForCourse(courseId: string): Promise<Note[]> {
-    await ensureServerFirestoreAuth();
-    const q = query(collection(serverDb, 'notes'), where('courseId', '==', courseId));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => ({ id: d.id, ...d.data() } as Note));
+    const now = Date.now();
+    if (this.notesCache && this.notesCache.expiresAt > now) {
+      const filtered = this.notesCache.value.filter((n) => n.courseId === courseId);
+      this.recordCacheHit(Math.max(1, filtered.length));
+      return filtered;
+    }
+    const perCourse = this.notesByCourseCache.get(courseId);
+    if (perCourse && perCourse.expiresAt > now) {
+      this.recordCacheHit(Math.max(1, perCourse.value.length));
+      return perCourse.value;
+    }
+    return this.coalesce(`notesForCourse:${courseId}`, async () => {
+      await ensureServerFirestoreAuth();
+      const q = query(collection(serverDb, 'notes'), where('courseId', '==', courseId));
+      const snap = await getDocs(q);
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as Note));
+      this.recordLiveReads(list.length || 1);
+      this.notesByCourseCache.set(courseId, {
+        value: list,
+        expiresAt: Date.now() + COURSE_SCOPED_CACHE_TTL_MS,
+      });
+      return list;
+    });
   }
 
   async getScopedNoteOrThrow(
     ctx: McpSessionContext,
     noteId: string
   ): Promise<{ note: Note; course: Course | null; effectiveCampus: string }> {
+    // Always fetch live single note doc (1 read) so baseHash optimistic locking is exact
     await ensureServerFirestoreAuth();
     const snap = await getDoc(doc(serverDb, 'notes', noteId));
+    this.recordLiveReads(1);
     if (!snap.exists()) {
       throw new Error(`Note "${noteId}" not found.`);
     }
     const note = { id: snap.id, ...snap.data() } as Note;
-    let course: Course | null = null;
-    if (note.courseId) {
-      const cSnap = await getDoc(doc(serverDb, 'courses', note.courseId));
-      if (cSnap.exists()) {
-        course = { id: cSnap.id, ...cSnap.data() } as Course;
-      }
-    }
+    const course = note.courseId ? await this.getCourseByIdCached(note.courseId) : null;
     const effectiveCampus = normalizeCampus(note.At || course?.At);
     if (!ctx.isOverseer && effectiveCampus !== ctx.scopedCampus) {
       throw new Error(
@@ -449,20 +656,51 @@ export class McpFirestoreStore {
   async listVideoQuestions(noteId: string): Promise<VideoQuestion[]> {
     await ensureServerFirestoreAuth();
     const snap = await getDocs(collection(serverDb, `notes/${noteId}/videoQuestions`));
-    return snap.docs.map((d) => ({ id: d.id, ...d.data() } as VideoQuestion));
+    const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as VideoQuestion));
+    this.recordLiveReads(list.length || 1);
+    return list;
   }
 
   async listAllQuestionSheets(): Promise<QuestionSheet[]> {
-    await ensureServerFirestoreAuth();
-    const snap = await getDocs(collection(serverDb, 'questionSheets'));
-    return snap.docs.map((d) => ({ id: d.id, ...d.data() } as QuestionSheet));
+    const now = Date.now();
+    if (this.sheetsCache && this.sheetsCache.expiresAt > now) {
+      this.recordCacheHit(Math.max(1, this.sheetsCache.value.length));
+      return this.sheetsCache.value;
+    }
+    return this.coalesce('allSheets', async () => {
+      await ensureServerFirestoreAuth();
+      const snap = await getDocs(collection(serverDb, 'questionSheets'));
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as QuestionSheet));
+      this.recordLiveReads(list.length || 1);
+      this.sheetsCache = { value: list, expiresAt: Date.now() + SHEETS_CACHE_TTL_MS };
+      return list;
+    });
   }
 
   async listSheetsForCourse(courseId: string): Promise<QuestionSheet[]> {
-    await ensureServerFirestoreAuth();
-    const q = query(collection(serverDb, 'questionSheets'), where('courseId', '==', courseId));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => ({ id: d.id, ...d.data() } as QuestionSheet));
+    const now = Date.now();
+    if (this.sheetsCache && this.sheetsCache.expiresAt > now) {
+      const filtered = this.sheetsCache.value.filter((s) => s.courseId === courseId);
+      this.recordCacheHit(Math.max(1, filtered.length));
+      return filtered;
+    }
+    const perCourse = this.sheetsByCourseCache.get(courseId);
+    if (perCourse && perCourse.expiresAt > now) {
+      this.recordCacheHit(Math.max(1, perCourse.value.length));
+      return perCourse.value;
+    }
+    return this.coalesce(`sheetsForCourse:${courseId}`, async () => {
+      await ensureServerFirestoreAuth();
+      const q = query(collection(serverDb, 'questionSheets'), where('courseId', '==', courseId));
+      const snap = await getDocs(q);
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as QuestionSheet));
+      this.recordLiveReads(list.length || 1);
+      this.sheetsByCourseCache.set(courseId, {
+        value: list,
+        expiresAt: Date.now() + COURSE_SCOPED_CACHE_TTL_MS,
+      });
+      return list;
+    });
   }
 
   async getScopedSheetOrThrow(
@@ -471,17 +709,12 @@ export class McpFirestoreStore {
   ): Promise<{ sheet: QuestionSheet; questions: Question[]; course: Course | null; effectiveCampus: string }> {
     await ensureServerFirestoreAuth();
     const snap = await getDoc(doc(serverDb, 'questionSheets', sheetId));
+    this.recordLiveReads(1);
     if (!snap.exists()) {
       throw new Error(`QuestionSheet "${sheetId}" not found.`);
     }
     const sheet = { id: snap.id, ...snap.data() } as QuestionSheet;
-    let course: Course | null = null;
-    if (sheet.courseId) {
-      const cSnap = await getDoc(doc(serverDb, 'courses', sheet.courseId));
-      if (cSnap.exists()) {
-        course = { id: cSnap.id, ...cSnap.data() } as Course;
-      }
-    }
+    const course = sheet.courseId ? await this.getCourseByIdCached(sheet.courseId) : null;
     const effectiveCampus = normalizeCampus(sheet.At || course?.At);
     if (!ctx.isOverseer && effectiveCampus !== ctx.scopedCampus) {
       throw new Error(
@@ -500,9 +733,11 @@ export class McpFirestoreStore {
     await ensureServerFirestoreAuth();
     const q = query(collection(serverDb, 'questions'), where('sheetId', '==', sheet.id));
     const snap = await getDocs(q);
-    return snap.docs
+    const list = snap.docs
       .map((d) => ({ id: d.id, ...d.data() } as Question))
       .sort((a, b) => (a.order || 0) - (b.order || 0));
+    this.recordLiveReads(list.length || 1);
+    return list;
   }
 
   private sanitizeProposalForOutput(p: McpProposal): McpProposal {
@@ -524,7 +759,26 @@ export class McpFirestoreStore {
       );
     }
     const proposalRef = doc(collection(serverDb, 'mcp_proposals'));
-    await setDoc(proposalRef, cleanPayload);
+    try {
+      await setDoc(proposalRef, cleanPayload);
+    } catch (err: any) {
+      const msg = String(err?.message || err || '');
+      if (msg.toLowerCase().includes('permission') || err?.code === 'permission-denied') {
+        console.error('[MCPStore] createStagingProposal permission-denied:', {
+          actionType: cleanPayload.actionType,
+          targetCollection: cleanPayload.targetCollection,
+          courseId: cleanPayload.courseId,
+          At: cleanPayload.At,
+          tokenId: ctx.tokenId,
+          adminUid: ctx.adminUid,
+          adminLevel: ctx.adminLevel,
+        });
+        throw new Error(
+          `Firestore denied staging proposal creation for ${cleanPayload.actionType} (${cleanPayload.courseId}, campus=${cleanPayload.At}, tokenId=${ctx.tokenId}, level=${ctx.adminLevel}): ${msg}`
+        );
+      }
+      throw err;
+    }
 
     try {
       await setDoc(
@@ -535,6 +789,7 @@ export class McpFirestoreStore {
       console.warn('[MCPStore] Staged mirror write warning:', mirrorErr?.message || mirrorErr);
     }
 
+    this.invalidateProposalsCache(ctx.tokenHash);
     return proposalRef.id;
   }
 
@@ -592,30 +847,43 @@ export class McpFirestoreStore {
       limit?: number;
     }
   ): Promise<McpProposal[]> {
-    await ensureServerFirestoreAuth();
+    const cacheKey = `${ctx.tokenHash}:${filters?.status || 'all'}`;
+    const cached = this.proposalsCache.get(cacheKey);
     let items: McpProposal[] = [];
 
-    try {
-      const stagedCol = collection(serverDb, 'mcp_token_verifiers', ctx.tokenHash, 'staged');
-      const stagedQuery = filters?.status
-        ? query(stagedCol, where('status', '==', filters.status))
-        : stagedCol;
-      const stagedSnap = await getDocs(stagedQuery);
-      items = stagedSnap.docs.map((d) => ({ id: d.id, ...d.data() } as McpProposal));
-    } catch {
-      // Fallback to direct mcp_proposals query if server auth ever has elevated privileges
-      const constraints: any[] = [];
-      if (!ctx.isOverseer) {
-        constraints.push(where('At', '==', ctx.scopedCampus));
+    if (cached && cached.expiresAt > Date.now()) {
+      this.recordCacheHit(Math.max(1, cached.value.length));
+      items = cached.value;
+    } else {
+      await ensureServerFirestoreAuth();
+      try {
+        const stagedCol = collection(serverDb, 'mcp_token_verifiers', ctx.tokenHash, 'staged');
+        const stagedQuery = filters?.status
+          ? query(stagedCol, where('status', '==', filters.status))
+          : stagedCol;
+        const stagedSnap = await getDocs(stagedQuery);
+        items = stagedSnap.docs.map((d) => ({ id: d.id, ...d.data() } as McpProposal));
+        this.recordLiveReads(items.length || 1);
+      } catch {
+        // Fallback to direct mcp_proposals query if server auth ever has elevated privileges
+        const constraints: any[] = [];
+        if (!ctx.isOverseer) {
+          constraints.push(where('At', '==', ctx.scopedCampus));
+        }
+        if (filters?.status) {
+          constraints.push(where('status', '==', filters.status));
+        }
+        const q = constraints.length
+          ? query(collection(serverDb, 'mcp_proposals'), ...constraints)
+          : collection(serverDb, 'mcp_proposals');
+        const snap = await getDocs(q);
+        items = snap.docs.map((d) => ({ id: d.id, ...d.data() } as McpProposal));
+        this.recordLiveReads(items.length || 1);
       }
-      if (filters?.status) {
-        constraints.push(where('status', '==', filters.status));
-      }
-      const q = constraints.length
-        ? query(collection(serverDb, 'mcp_proposals'), ...constraints)
-        : collection(serverDb, 'mcp_proposals');
-      const snap = await getDocs(q);
-      items = snap.docs.map((d) => ({ id: d.id, ...d.data() } as McpProposal));
+      this.proposalsCache.set(cacheKey, {
+        value: items,
+        expiresAt: Date.now() + PROPOSALS_CACHE_TTL_MS,
+      });
     }
 
     if (!ctx.isOverseer) {
@@ -731,7 +999,24 @@ export class McpFirestoreStore {
       );
     }
 
-    await updateDoc(doc(serverDb, 'mcp_proposals', proposalId), cleanPatch);
+    try {
+      await updateDoc(doc(serverDb, 'mcp_proposals', proposalId), cleanPatch);
+    } catch (err: any) {
+      const msg = String(err?.message || err || '');
+      if (msg.toLowerCase().includes('permission') || err?.code === 'permission-denied') {
+        console.error('[MCPStore] updatePendingStagingProposal permission-denied:', {
+          proposalId,
+          tokenId: ctx.tokenId,
+          adminUid: ctx.adminUid,
+          adminLevel: ctx.adminLevel,
+          scopedCampus: ctx.scopedCampus,
+        });
+        throw new Error(
+          `Firestore denied updating pending proposal "${proposalId}" (tokenId=${ctx.tokenId}, level=${ctx.adminLevel}): it may already be approved/rejected or outside your campus scope. (${msg})`
+        );
+      }
+      throw err;
+    }
 
     try {
       const stagedRef = doc(serverDb, 'mcp_token_verifiers', ctx.tokenHash, 'staged', proposalId);
@@ -769,6 +1054,7 @@ export class McpFirestoreStore {
     } catch (mirrorErr: any) {
       console.warn('[MCPStore] Staged mirror update warning:', mirrorErr?.message || mirrorErr);
     }
+    this.invalidateProposalsCache(ctx.tokenHash);
   }
 
   async deletePendingStagingProposal(
@@ -800,6 +1086,7 @@ export class McpFirestoreStore {
     } catch (mirrorErr: any) {
       console.warn('[MCPStore] Staged mirror delete warning:', mirrorErr?.message || mirrorErr);
     }
+    this.invalidateProposalsCache(ctx.tokenHash);
   }
 
   async appendAuditLog(entry: Omit<McpAuditLog, 'id'>): Promise<void> {

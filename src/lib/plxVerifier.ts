@@ -2,6 +2,10 @@ import katex from 'katex';
 import { NoteBlock } from '../types';
 import { parsePlxStringToBlocks, isTableDividerLine } from './plxParser';
 import { autoCorrectMathExpression, autoCorrectLatexSyntax } from './latexAutoCorrect';
+import {
+  findUnwrappedMathExpressions,
+  maskStandaloneCurrencyPreserveLength,
+} from './colearnMathCatalog';
 
 export type PlxIssueSeverity = 'error' | 'warning';
 export type PlxIssueCategory =
@@ -628,7 +632,7 @@ function validateInlineLatexInText(
   }
 
   // Mask $$...$$ blocks and validate them
-  const maskedLines = text.replace(/\$\$([\s\S]*?)\$\$/g, (full, inner, offset) => {
+  let maskedLines = text.replace(/\$\$([\s\S]*?)\$\$/g, (full, inner, offset) => {
     const exprLine = baseLine + getLineNumber(text, offset) - 1;
     validateMathExpression(inner, true, exprLine, tag, issues, stats);
     // Preserve newline count so line numbers remain accurate
@@ -652,6 +656,7 @@ function validateInlineLatexInText(
   }
 
   // Check per-line single $ delimiters (SafeMathRenderer inline math regex does NOT cross newlines!)
+  maskedLines = maskStandaloneCurrencyPreserveLength(maskedLines);
   const lines = maskedLines.split('\n');
   let openSingleDollarLine: number | null = null;
 
@@ -722,25 +727,28 @@ function validateInlineLatexInText(
     stats.errors++;
   }
 
-  // Strip valid $...$ and check for bare unwrapped LaTeX commands in plain prose
+  // Strip valid $...$ and scan remaining prose against the full CoLearn math expression catalog
   const plainTextOnly = maskedLines.replace(/(?<!\\)\$(?!\$)([^\$\n]+?)(?<!\\)\$/g, (m) =>
     m.replace(/[^\n]/g, ' ')
   );
 
-  const bareCmdRegex =
-    /\\(frac|dfrac|tfrac|sqrt|sum|prod|int|lim|sin|cos|tan|alpha|beta|gamma|delta|theta|pi|lambda|mu|sigma|omega|Delta|Omega|times|div|pm|leq|geq|neq|approx|infty|partial|nabla|begin)\b/g;
-  let bareMatch: RegExpExecArray | null;
-  while ((bareMatch = bareCmdRegex.exec(plainTextOnly)) !== null) {
-    const cmdLine = baseLine + getLineNumber(plainTextOnly, bareMatch.index) - 1;
+  const unwrappedHits = findUnwrappedMathExpressions(plainTextOnly);
+  for (const hit of unwrappedHits) {
+    if (hit.category === 'legacy_delimiter' || hit.category === 'unclosed_dollar') {
+      continue; // Already reported above with exact offset/line details
+    }
+    const isBareLatex = hit.category === 'latex_command';
     issues.push({
       severity: 'warning',
       category: 'latex',
-      code: 'LATEX_BARE_COMMAND',
-      line: cmdLine,
+      code: isBareLatex ? 'LATEX_BARE_COMMAND' : 'LATEX_UNWRAPPED_EXPRESSION',
+      line: baseLine + hit.line - 1,
       tag,
-      message: `Bare LaTeX command \`\\${bareMatch[1]}\` found outside \`$...$\` or \`<MATH>\`.`,
-      snippet: snippetAt(plainTextOnly.slice(Math.max(0, bareMatch.index - 15), bareMatch.index + 45)),
-      suggestion: 'Explicitly wrap inline math expressions inside `$...$` or use `<MATH>...</MATH>`.',
+      message: isBareLatex
+        ? `Bare LaTeX command \`${hit.match}\` found outside \`$...$\` or \`<MATH>\`.`
+        : `Unwrapped mathematical expression \`${hit.match}\` (${hit.category.replace(/_/g, ' ')}) found outside \`$...$\` or \`<MATH>\`.`,
+      snippet: snippetAt(hit.match),
+      suggestion: hit.suggestion,
     });
   }
 }
