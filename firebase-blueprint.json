@@ -1254,9 +1254,27 @@
         "adminLevel": { "type": "string", "enum": ["4", "5"] },
         "At": { "type": "string" },
         "isRevoked": { "type": "boolean" },
-        "expiresAt": { "type": "string", "format": "date-time" }
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "isScopeFeed": { "type": "boolean" },
+        "campusFeedHash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "campusFeedMap": { "type": "object" }
       },
       "required": ["tokenId", "adminUid", "adminLevel", "At", "isRevoked"]
+    },
+    "McpScopeFeed": {
+      "title": "McpScopeFeed",
+      "description": "Campus-scoped non-enumerable proposal feed hash directory for sharing staged/approved/rejected proposals across authorized tokens",
+      "type": "object",
+      "properties": {
+        "campus": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "feedHash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "lastBackfilledAt": { "type": "string", "format": "date-time" },
+        "lastBackfilledCount": { "type": "number" }
+      },
+      "required": ["campus", "feedHash", "createdByUid", "createdAt"]
     },
     "McpProposal": {
       "title": "McpProposal",
@@ -1481,7 +1499,11 @@
     },
     "/mcp_token_verifiers/{tokenHash}/staged/{proposalId}": {
       "schema": "McpProposal",
-      "description": "Token-scoped mirror of staged MCP proposals for secure agent inspection and in-place pending revisions"
+      "description": "Token-scoped or campus-feed mirror of MCP proposals for secure agent inspection and in-place pending revisions"
+    },
+    "/mcp_scope_feeds/{campusId}": {
+      "schema": "McpScopeFeed",
+      "description": "Admin-only directory mapping campus codes to non-enumerable proposal feed hashes"
     },
     "/mcp_proposals/{proposalId}": {
       "schema": "McpProposal",

@@ -10,6 +10,7 @@ import {
 import { createCoLearnMcpServer } from './mcpServer.js';
 import { takanoStore } from './takanoStore.js';
 import { healNoteWithHermesModel, invalidateHermesConfigCache } from './hermesNoteHealer.js';
+import { ensureScopeFeedsSyncedForAdmin } from './mcpFeedSync.js';
 import { mountMcpOAuthRoutes, resolvePublicOrigin } from './mcpOAuth.js';
 
 const DEFAULT_RENDER_BACKEND_URL = 'https://colearn-backend-tzo9.onrender.com';
@@ -156,7 +157,20 @@ export function mountMcpRoutes(app: Express): void {
     try {
       const idToken = extractBearerToken(req);
       const admin = await resolveAdminContextFromFirebaseIdToken(idToken);
-      const takanoCfg = await takanoStore.loadConfig().catch(() => null);
+      const [takanoCfg, feedSync] = await Promise.all([
+        takanoStore.loadConfig().catch(() => null),
+        ensureScopeFeedsSyncedForAdmin(admin, idToken).catch((err: any) => {
+          console.warn('[MCP HTTP] Status feed sync warning:', err?.message || err);
+          return null;
+        }),
+      ]);
+      if (
+        feedSync &&
+        (feedSync.updatedTokenVerifiersCount > 0 || feedSync.backfilledProposalsCount > 0)
+      ) {
+        invalidateMcpTokenAuthCache();
+        mcpStore.invalidateProposalsCache();
+      }
       const renderBase = (takanoCfg?.renderBackendUrl || DEFAULT_RENDER_BACKEND_URL)
         .trim()
         .replace(/\/+$/, '');
@@ -179,6 +193,18 @@ export function mountMcpRoutes(app: Express): void {
           registrationUrl: `${renderBase}/oauth/register`,
           protectedResourceUrl: `${renderBase}/.well-known/oauth-protected-resource`,
         },
+        ...(feedSync
+          ? {
+              scopeFeed: {
+                campusFeedHash: feedSync.campusFeedHash,
+                ...(admin.isOverseer && feedSync.campusFeedMap
+                  ? { campusFeedMap: feedSync.campusFeedMap }
+                  : {}),
+                backfilledProposalsCount: feedSync.backfilledProposalsCount,
+                updatedTokenVerifiersCount: feedSync.updatedTokenVerifiersCount,
+              },
+            }
+          : {}),
         readStats: mcpStore.getReadStats(),
         activeHttpSessionsCount: getInFlightCount(),
       });
@@ -203,6 +229,28 @@ export function mountMcpRoutes(app: Express): void {
         expiresInDays: Number(expiresInDays) || 30,
       });
 
+      const feedSync = await ensureScopeFeedsSyncedForAdmin(admin, idToken, {
+        newlyMintedTokenHash: generated.tokenRecord.tokenHash,
+      }).catch((err: any) => {
+        console.warn('[MCP HTTP] Token mint feed sync warning:', err?.message || err);
+        return null;
+      });
+      if (
+        feedSync &&
+        (feedSync.updatedTokenVerifiersCount > 0 || feedSync.backfilledProposalsCount > 0)
+      ) {
+        invalidateMcpTokenAuthCache();
+        mcpStore.invalidateProposalsCache();
+      }
+
+      const verifierRecord = {
+        ...generated.verifierRecord,
+        ...(feedSync?.campusFeedHash ? { campusFeedHash: feedSync.campusFeedHash } : {}),
+        ...(admin.isOverseer && feedSync?.campusFeedMap
+          ? { campusFeedMap: feedSync.campusFeedMap }
+          : {}),
+      };
+
       await mcpStore.appendAuditLog({
         eventType: 'token_minted',
         tokenId: generated.tokenRecord.tokenId,
@@ -217,7 +265,7 @@ export function mountMcpRoutes(app: Express): void {
         success: true,
         rawToken: generated.rawToken,
         tokenRecord: generated.tokenRecord,
-        verifierRecord: generated.verifierRecord,
+        verifierRecord,
       });
     } catch (err: any) {
       return res.status(401).json({ success: false, error: err?.message || 'Unauthorized' });
@@ -262,6 +310,24 @@ export function mountMcpRoutes(app: Express): void {
         invalidateMcpTokenAuthCache();
       }
       return res.json({ success: true, readStats: mcpStore.getReadStats() });
+    } catch (err: any) {
+      return res.status(401).json({ success: false, error: err?.message || 'Unauthorized' });
+    }
+  });
+
+  app.post('/api/admin/mcp/sync-feeds', async (req: Request, res: Response) => {
+    try {
+      const idToken = extractBearerToken(req);
+      const admin = await resolveAdminContextFromFirebaseIdToken(idToken);
+      const result = await ensureScopeFeedsSyncedForAdmin(admin, idToken, {
+        forceBackfill: true,
+      });
+      invalidateMcpTokenAuthCache();
+      mcpStore.invalidateProposalsCache();
+      return res.json({
+        success: true,
+        ...result,
+      });
     } catch (err: any) {
       return res.status(401).json({ success: false, error: err?.message || 'Unauthorized' });
     }

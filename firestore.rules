@@ -73,7 +73,7 @@ service cloud.firestore {
         )) ||
         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && (
           get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('level', '1') in ["4", "5"] ||
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('level', 4) in [4, 5] ||
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('level', 1) in [4, 5] ||
           get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '') in ['admin', 'superadmin', 'overseer'] ||
           get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('email', '') == "successugochukwuchi@gmail.com"
         ))
@@ -693,7 +693,10 @@ service cloud.firestore {
                       incoming().isRevoked == false;
       allow update: if isNotBanned() &&
                       (isLevel5() || (isLevel4() && safeLowerStr(existing().get('At', 'futo'), 'futo') == callerAt())) &&
-                      incoming().diff(existing()).affectedKeys().hasOnly(['isRevoked', 'expiresAt']);
+                      incoming().diff(existing()).affectedKeys().hasOnly(['isRevoked', 'expiresAt', 'campusFeedHash', 'campusFeedMap']) &&
+                      (!incoming().diff(existing()).affectedKeys().hasAny(['campusFeedMap']) || isLevel5()) &&
+                      (!('campusFeedHash' in incoming()) || (incoming().campusFeedHash is string && incoming().campusFeedHash.matches('^[a-f0-9]{64}$'))) &&
+                      (!('campusFeedMap' in incoming()) || incoming().campusFeedMap is map);
       allow delete: if isLevel5();
 
       match /staged/{proposalId} {
@@ -720,6 +723,38 @@ service cloud.firestore {
           get(/databases/$(database)/documents/mcp_token_verifiers/$(tokenHash)).data.get('isRevoked', false) == false
         );
       }
+    }
+
+    function isValidMcpScopeFeed(data, campusId) {
+      return data.keys().hasAll(['campus', 'feedHash', 'createdAt', 'createdByUid']) &&
+             data.keys().hasOnly(['campus', 'feedHash', 'createdAt', 'createdByUid', 'lastBackfilledAt', 'lastBackfilledCount', 'updatedAt']) &&
+             data.campus == campusId &&
+             data.campus is string && data.campus.size() >= 2 && data.campus.size() <= 40 &&
+             data.feedHash is string && data.feedHash.matches('^[a-f0-9]{64}$') &&
+             data.createdByUid is string && data.createdByUid.size() <= 128 &&
+             data.createdAt is string && data.createdAt.size() <= 64 &&
+             (!('lastBackfilledAt' in data) || (data.lastBackfilledAt is string && data.lastBackfilledAt.size() <= 64)) &&
+             (!('lastBackfilledCount' in data) || data.lastBackfilledCount is number) &&
+             (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    match /mcp_scope_feeds/{campusId} {
+      allow get, list: if isNotBanned() && (isLevel5() || (isLevel4() && safeLowerStr(campusId, 'futo') == callerAt()));
+      allow create: if isValidId(campusId) &&
+                      isNotBanned() &&
+                      (isLevel5() || (isLevel4() && safeLowerStr(campusId, 'futo') == callerAt())) &&
+                      isValidMcpScopeFeed(incoming(), campusId) &&
+                      incoming().createdByUid == request.auth.uid;
+      allow update: if isValidId(campusId) &&
+                      isNotBanned() &&
+                      (isLevel5() || (isLevel4() && safeLowerStr(campusId, 'futo') == callerAt())) &&
+                      isValidMcpScopeFeed(incoming(), campusId) &&
+                      incoming().campus == existing().campus &&
+                      incoming().feedHash == existing().feedHash &&
+                      incoming().createdAt == existing().createdAt &&
+                      incoming().createdByUid == existing().createdByUid &&
+                      incoming().diff(existing()).affectedKeys().hasOnly(['lastBackfilledAt', 'lastBackfilledCount', 'updatedAt']);
+      allow delete: if isLevel5();
     }
 
     match /mcp_proposals/{proposalId} {

@@ -112,6 +112,49 @@ function buildQuestionVerificationReport(
   };
 }
 
+function summarizeProposalForList(p: McpProposal) {
+  return {
+    id: p.id,
+    actionType: p.actionType,
+    targetCollection: p.targetCollection,
+    targetDocId: p.targetDocId ?? null,
+    courseId: p.courseId,
+    courseCode: p.courseCode,
+    courseTitle: p.courseTitle,
+    At: p.At,
+    status: p.status,
+    revisionCount: p.revisionCount ?? 0,
+    createdAt: p.createdAt,
+    ...(p.updatedAt ? { updatedAt: p.updatedAt } : {}),
+    rationale: String(p.rationale || '').slice(0, 300),
+    summaryText: p.diffSummary?.summaryText || '',
+    diffCounts: {
+      blocksAdded: p.diffSummary?.blocksAdded ?? 0,
+      blocksRemoved: p.diffSummary?.blocksRemoved ?? 0,
+      blocksModified: p.diffSummary?.blocksModified ?? 0,
+      questionsAffected: p.diffSummary?.questionsAffected ?? 0,
+    },
+    ...(p.proposedPayload?.title ? { proposedTitle: p.proposedPayload.title } : {}),
+    ...(p.proposedPayload?.type ? { proposedNoteType: p.proposedPayload.type } : {}),
+    ...(p.proposedPayload?.year ? { proposedSheetYear: p.proposedPayload.year } : {}),
+    ...(p.proposedPayload?.semester ? { proposedSheetSemester: p.proposedPayload.semester } : {}),
+    verificationSummary: {
+      valid: Boolean(p.verificationReport?.valid),
+      errorCount: p.verificationReport?.errorCount ?? 0,
+      warningCount: p.verificationReport?.warningCount ?? 0,
+      mathErrors: p.verificationReport?.mathErrors ?? 0,
+      questionsCount: p.verificationReport?.questionsCount ?? 0,
+    },
+    createdByTokenId: p.createdByTokenId,
+    createdByTokenLabel: p.createdByTokenLabel,
+    createdByAdminName: p.createdByAdminName,
+    ...(p.reviewedByName ? { reviewedByName: p.reviewedByName } : {}),
+    ...(p.reviewedAt ? { reviewedAt: p.reviewedAt } : {}),
+    ...(p.reviewReason ? { reviewReason: p.reviewReason } : {}),
+    ...(p.appliedTargetId ? { appliedTargetId: p.appliedTargetId } : {}),
+  };
+}
+
 export function createCoLearnMcpServer(
   ctx: McpSessionContext,
   store: McpFirestoreStore
@@ -290,9 +333,13 @@ export function createCoLearnMcpServer(
     {
       title: 'List MCP Staging Proposals',
       description:
-        'View pending, approved, or rejected MCP staging proposals inside your campus scope (including revisionCount, updatedAt, and admin rejection notes so you can inspect, revise with get_mcp_proposal / update_pending_proposal, or remove obsolete pending drafts with delete_staged_proposal).',
+        'View pending, approved, or rejected MCP staging proposals inside your authorized scope (campus-pinned for Level 4; cross-campus with optional university filter for Level 5 overseers). Returns paginated compact summaries, statusBreakdown counts, totalMatching, and nextOffset; call get_mcp_proposal(proposalId) for full PLX/question payloads.',
       inputSchema: {
         status: z.enum(['pending', 'approved', 'rejected']).optional(),
+        university: z
+          .string()
+          .optional()
+          .describe('Level 5 only: filter proposals by university/campus code (e.g. futo, unilag).'),
         courseId: z.string().optional(),
         actionType: z
           .enum([
@@ -304,13 +351,49 @@ export function createCoLearnMcpServer(
           ])
           .optional(),
         targetDocId: z.string().optional().describe('Filter by target noteId or sheetId.'),
-        limit: z.number().int().min(1).max(100).optional(),
+        limit: z.number().int().min(1).max(100).optional().describe('Page size (default 25, max 100).'),
+        offset: z.number().int().min(0).optional().describe('Pagination offset (default 0).'),
+        includeFullContent: z
+          .boolean()
+          .optional()
+          .describe('Include full PLX/JSON payloads inline (default false; keep false when listing large queues and use get_mcp_proposal per item).'),
       },
     },
-    async (args) =>
-      auditAndRun('list_mcp_proposals', `status=${args.status || 'all'}`, () =>
-        store.listScopedProposals(ctx, args)
-      )
+    async (args) => {
+      if (!ctx.isOverseer && args.university && normalizeCampus(args.university) !== ctx.scopedCampus) {
+        return errorResult(
+          `Campus scope violation: Your Level 4 token is restricted to "${ctx.scopedCampus.toUpperCase()}".`
+        );
+      }
+      return auditAndRun(
+        'list_mcp_proposals',
+        `status=${args.status || 'all'} campus=${args.university || (ctx.isOverseer ? 'ALL' : ctx.scopedCampus)} offset=${args.offset || 0}`,
+        async () => {
+          const result = await store.listScopedProposalsPaginated(ctx, {
+            status: args.status,
+            university: args.university,
+            courseId: args.courseId,
+            actionType: args.actionType,
+            targetDocId: args.targetDocId,
+            limit: args.limit,
+            offset: args.offset,
+          });
+          return {
+            scope: result.scope,
+            totalMatching: result.totalMatching,
+            returnedCount: result.returnedCount,
+            offset: result.offset,
+            limit: result.limit,
+            hasMore: result.hasMore,
+            nextOffset: result.nextOffset,
+            statusBreakdown: result.statusBreakdown,
+            proposals: args.includeFullContent
+              ? result.proposals
+              : result.proposals.map(summarizeProposalForList),
+          };
+        }
+      );
+    }
   );
 
   server.registerTool(

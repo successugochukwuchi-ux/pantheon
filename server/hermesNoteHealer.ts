@@ -720,7 +720,8 @@ async function callActiveHermesTextCompletion(
     provider: string;
     apiKey: string;
     baseUrl: string;
-  }
+  },
+  timeoutMs: number = 120_000
 ): Promise<{ text: string; provider: string; model: string }> {
   const resolved = overrideConfig || (await resolveHermesConfigCached());
   const { cfg, provider, apiKey, baseUrl } = resolved;
@@ -758,7 +759,8 @@ async function callActiveHermesTextCompletion(
       },
     });
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 95_000);
+    const geminiTimeoutMs = Math.min(timeoutMs, 95_000);
+    const timeout = setTimeout(() => controller.abort(), geminiTimeoutMs);
     try {
       const resp = await ai.models.generateContent({
         model,
@@ -774,6 +776,11 @@ async function callActiveHermesTextCompletion(
       const outText = String(resp.text || '').trim();
       if (!outText) throw new Error('Gemini returned an empty response.');
       return { text: outText, provider: 'gemini', model };
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || String(err?.message || '').toLowerCase().includes('aborted')) {
+        throw new Error(`Hermes Gemini request timed out after ${Math.round(geminiTimeoutMs / 1000)}s`);
+      }
+      throw err;
     } finally {
       clearTimeout(timeout);
     }
@@ -806,7 +813,7 @@ async function callActiveHermesTextCompletion(
   });
 
   const controller = new AbortController();
-  const totalTimeout = setTimeout(() => controller.abort(), 120_000);
+  const totalTimeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     let resp = await fetch(primaryEndpoint, {
       method: 'POST',
@@ -902,6 +909,11 @@ async function callActiveHermesTextCompletion(
       throw new Error('Hermes streaming model returned empty content.');
     }
     return { text: outText, provider, model };
+  } catch (err: any) {
+    if (err?.name === 'AbortError' || String(err?.message || '').toLowerCase().includes('aborted')) {
+      throw new Error(`Hermes AI request timed out after ${Math.round(timeoutMs / 1000)}s`);
+    }
+    throw err;
   } finally {
     clearTimeout(totalTimeout);
   }
@@ -935,6 +947,115 @@ function stripToPlxDocument(rawLlmOutput: string): string {
   return plxMatch ? plxMatch[0] : unwrapped;
 }
 
+function scoreCompiledNoteHealth(
+  audit: MathRenderAudit,
+  verificationErrorCount: number
+): number {
+  return (
+    audit.brokenMathCount * 10 +
+    audit.unwrappedMathCount * 3 +
+    audit.artifactCount * 5 +
+    verificationErrorCount * 10
+  );
+}
+
+function splitBlocksIntoChunks(
+  blocks: NoteBlock[],
+  maxBlocksPerChunk = 12,
+  maxCharsPerChunk = 4200
+): NoteBlock[][] {
+  const chunks: NoteBlock[][] = [];
+  let current: NoteBlock[] = [];
+  let currentLen = 0;
+
+  for (const b of blocks) {
+    const bLen = String(b?.content || '').length + 40;
+    if (
+      current.length > 0 &&
+      (current.length >= maxBlocksPerChunk || currentLen + bLen > maxCharsPerChunk)
+    ) {
+      chunks.push(current);
+      current = [];
+      currentLen = 0;
+    }
+    current.push(b);
+    currentLen += bLen;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
+async function healSinglePlxPass(
+  plxInput: string,
+  input: HealNoteInput,
+  noteType: 'lecture' | 'past_question' | 'cbt',
+  mode: 'study-material' | 'note',
+  resolvedCfg: Awaited<ReturnType<typeof resolveHermesConfigCached>>,
+  chunkLabel?: string,
+  timeoutMs = 95_000
+): Promise<{
+  plxMarkup: string;
+  blocks: NoteBlock[];
+  provider: string;
+  model: string;
+  audit: MathRenderAudit;
+  verificationErrors: number;
+}> {
+  const chunkAudit = extractMathRenderAudit(parseStoredNoteContent(plxInput).blocks);
+  const prompt = [
+    `Course: ${input.courseCode || 'N/A'} — ${input.courseTitle || ''}`,
+    `Note Title: ${input.title}${chunkLabel ? ` (${chunkLabel})` : ''}`,
+    `Note Type: ${noteType} (PLX mode: ${mode})`,
+    input.hint ? `Admin Guidance: ${input.hint}` : '',
+    '',
+    `Audit findings for this ${chunkLabel ? 'section' : 'note'}:`,
+    `- Delimited KaTeX errors: ${chunkAudit.brokenMathCount}`,
+    `- Unwrapped math expressions detected in prose: ${chunkAudit.unwrappedMathCount}`,
+    `- Unreadable JSON/artifact leaks: ${chunkAudit.artifactCount}`,
+    chunkAudit.unwrappedExamples.length > 0
+      ? `- Sample unwrapped math: ${chunkAudit.unwrappedExamples
+          .slice(0, 8)
+          .map((u) => `"${u.snippet}" (${u.category})`)
+          .join(', ')}`
+      : '',
+    chunkAudit.brokenExamples.length > 0
+      ? `- Sample KaTeX errors: ${chunkAudit.brokenExamples
+          .slice(0, 6)
+          .map((b) => `"${b.latex}" -> ${b.error}`)
+          .join(' | ')}`
+      : '',
+    '',
+    'SECTION PLX TO CROSSCHECK & HEAL (return ONLY <PLX>...</PLX> for these blocks):',
+    plxInput,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const completion = await callActiveHermesTextCompletion(
+    HERMES_HEALER_SYSTEM_PROMPT,
+    prompt,
+    resolvedCfg,
+    timeoutMs
+  );
+
+  const candidatePlx = stripToPlxDocument(completion.text);
+  const cleaned = cleanUnreadableNoteArtifacts(candidatePlx);
+  const compiled = compileNoteInputToBlocks(
+    cleaned.blocks.length > 0 ? cleaned.plxMarkup : plxInput,
+    noteType
+  );
+  const audit = extractMathRenderAudit(compiled.blocks);
+
+  return {
+    plxMarkup: compiled.plxMarkup,
+    blocks: compiled.blocks,
+    provider: completion.provider,
+    model: completion.model,
+    audit,
+    verificationErrors: compiled.verification.errors.length,
+  };
+}
+
 export async function healNoteWithHermesModel(
   input: HealNoteInput
 ): Promise<HealNoteResult> {
@@ -964,59 +1085,94 @@ export async function healNoteWithHermesModel(
 
     if (!hasUsableKey) {
       fallbackReason = 'No active Hermes API key or custom endpoint URL found in system/hermes.';
-    } else {
-      const pass1Prompt = [
-        `Course: ${input.courseCode || 'N/A'} — ${input.courseTitle || ''}`,
-        `Note Title: ${input.title}`,
-        `Note Type: ${noteType} (PLX mode: ${mode})`,
-        input.hint ? `Admin Guidance: ${input.hint}` : '',
-        '',
-        `Initial audit findings before Hermes pass:`,
-        `- Delimited KaTeX errors: ${beforeAudit.brokenMathCount}`,
-        `- Unwrapped math expressions detected in prose: ${beforeAudit.unwrappedMathCount}`,
-        `- Unreadable JSON/artifact leaks: ${beforeAudit.artifactCount}`,
-        beforeAudit.unwrappedExamples.length > 0
-          ? `- Sample unwrapped math detected: ${beforeAudit.unwrappedExamples
-              .slice(0, 10)
-              .map((u) => `"${u.snippet}" (${u.category})`)
-              .join(', ')}`
-          : '',
-        beforeAudit.brokenExamples.length > 0
-          ? `- Sample KaTeX errors: ${beforeAudit.brokenExamples
-              .slice(0, 6)
-              .map((b) => `"${b.latex}" -> ${b.error}`)
-              .join(' | ')}`
-          : '',
-        '',
-        'NOTE PLX TO CROSSCHECK & HEAL:',
-        preCleaned.plxMarkup,
-      ]
-        .filter(Boolean)
-        .join('\n');
+    } else if (preCleaned.plxMarkup.length > 6500 && preCleaned.blocks.length > 6) {
+      // Chunk large notes so Hermes AI finishes quickly without timing out regenerating 250+ formulas
+      const chunks = splitBlocksIntoChunks(preCleaned.blocks, 12, 4200);
+      const chunkPlans = chunks.map((chunkBlocks, idx) => {
+        const chunkPlx = blocksToPlx(chunkBlocks);
+        const compiled = compileNoteInputToBlocks(chunkPlx, noteType);
+        const audit = extractMathRenderAudit(compiled.blocks);
+        const score = scoreCompiledNoteHealth(audit, compiled.verification.errors.length);
+        return { idx, chunkBlocks, chunkPlx, compiled, audit, score };
+      });
 
-      const pass1 = await callActiveHermesTextCompletion(
-        HERMES_HEALER_SYSTEM_PROMPT,
-        pass1Prompt,
-        resolvedCfg
+      const dirtyPlans = chunkPlans.filter((p) => p.score > 0);
+      // Prioritize every chunk with errors/unwrapped math; if all deterministic-clean, heal up to 6 chunks for readability
+      const selectedPlans = (dirtyPlans.length > 0 ? dirtyPlans : chunkPlans).slice(0, 8);
+      const healedChunkByIdx = new Map<number, NoteBlock[]>();
+      let firstChunkError: string | undefined;
+
+      const CONCURRENCY = 3;
+      for (let start = 0; start < selectedPlans.length; start += CONCURRENCY) {
+        const batch = selectedPlans.slice(start, start + CONCURRENCY);
+        const results = await Promise.allSettled(
+          batch.map((plan) =>
+            healSinglePlxPass(
+              plan.chunkPlx,
+              input,
+              noteType,
+              mode,
+              resolvedCfg!,
+              `Section ${plan.idx + 1}/${chunks.length}`,
+              85_000
+            )
+          )
+        );
+
+        results.forEach((res, bi) => {
+          const plan = batch[bi];
+          if (res.status === 'fulfilled') {
+            activeProvider = res.value.provider;
+            activeModel = res.value.model;
+            modelUsed = true;
+            const afterScore = scoreCompiledNoteHealth(
+              res.value.audit,
+              res.value.verificationErrors
+            );
+            if (res.value.blocks.length > 0 && afterScore <= plan.score) {
+              healedChunkByIdx.set(plan.idx, res.value.blocks);
+            }
+          } else if (!firstChunkError) {
+            firstChunkError = res.reason?.message || String(res.reason);
+          }
+        });
+      }
+
+      if (modelUsed) {
+        const reassembled: NoteBlock[] = [];
+        for (const plan of chunkPlans) {
+          const replacement = healedChunkByIdx.get(plan.idx);
+          reassembled.push(...(replacement && replacement.length > 0 ? replacement : plan.chunkBlocks));
+        }
+        if (reassembled.length > 0) {
+          workingPlx = blocksToPlx(reassembled);
+        }
+      } else if (firstChunkError) {
+        fallbackReason = firstChunkError;
+      }
+    } else {
+      const pass1 = await healSinglePlxPass(
+        preCleaned.plxMarkup,
+        input,
+        noteType,
+        mode,
+        resolvedCfg,
+        undefined,
+        110_000
       );
       activeProvider = pass1.provider;
       activeModel = pass1.model;
       modelUsed = true;
 
-      const candidatePlx = stripToPlxDocument(pass1.text);
-      const pass1Cleaned = cleanUnreadableNoteArtifacts(candidatePlx);
-      if (pass1Cleaned.blocks.length > 0) {
-        workingPlx = pass1Cleaned.plxMarkup;
+      if (pass1.blocks.length > 0) {
+        workingPlx = pass1.plxMarkup;
       }
 
       // Visual KaTeX & unwrapped-math confirmation check -> Pass 2 targeted repair if anything remains!
       const pass1Compiled = compileNoteInputToBlocks(workingPlx, noteType);
       const pass1Audit = extractMathRenderAudit(pass1Compiled.blocks);
 
-      if (
-        !pass1Compiled.verification.valid ||
-        !pass1Audit.allVisualClean
-      ) {
+      if (!pass1Compiled.verification.valid || !pass1Audit.allVisualClean) {
         const repairFindings: string[] = [];
         if (pass1Audit.brokenExamples.length > 0) {
           repairFindings.push(
@@ -1065,23 +1221,22 @@ export async function healNoteWithHermesModel(
           const pass2 = await callActiveHermesTextCompletion(
             HERMES_HEALER_SYSTEM_PROMPT,
             pass2Prompt,
-            resolvedCfg
+            resolvedCfg,
+            95_000
           );
           const pass2Candidate = stripToPlxDocument(pass2.text);
           const pass2Cleaned = cleanUnreadableNoteArtifacts(pass2Candidate);
           if (pass2Cleaned.blocks.length > 0) {
             const pass2Check = compileNoteInputToBlocks(pass2Cleaned.plxMarkup, noteType);
             const pass2Audit = extractMathRenderAudit(pass2Check.blocks);
-            const pass1Score =
-              pass1Audit.brokenMathCount * 10 +
-              pass1Audit.unwrappedMathCount * 3 +
-              pass1Audit.artifactCount * 5 +
-              pass1Compiled.verification.errors.length * 10;
-            const pass2Score =
-              pass2Audit.brokenMathCount * 10 +
-              pass2Audit.unwrappedMathCount * 3 +
-              pass2Audit.artifactCount * 5 +
-              pass2Check.verification.errors.length * 10;
+            const pass1Score = scoreCompiledNoteHealth(
+              pass1Audit,
+              pass1Compiled.verification.errors.length
+            );
+            const pass2Score = scoreCompiledNoteHealth(
+              pass2Audit,
+              pass2Check.verification.errors.length
+            );
             if (pass2Score <= pass1Score) {
               workingPlx = pass2Cleaned.plxMarkup;
             }

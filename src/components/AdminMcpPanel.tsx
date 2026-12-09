@@ -291,6 +291,10 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
     | undefined
   >(undefined);
   const [readStats, setReadStats] = useState<McpReadStats | null>(null);
+  const [scopeFeedInfo, setScopeFeedInfo] = useState<{
+    campusFeedHash?: string;
+    campusFeedMap?: Record<string, string>;
+  } | null>(null);
   const [backendTransportMode, setBackendTransportMode] = useState<
     'unknown' | 'stateless' | 'legacy'
   >('unknown');
@@ -395,6 +399,12 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
           }
           if (data.readStats) {
             setReadStats(data.readStats);
+          }
+          if (data.scopeFeed) {
+            setScopeFeedInfo({
+              campusFeedHash: data.scopeFeed.campusFeedHash,
+              campusFeedMap: data.scopeFeed.campusFeedMap,
+            });
           }
           setBackendTransportMode(data.transportMode === 'stateless' ? 'stateless' : 'legacy');
         }
@@ -574,6 +584,62 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
     } catch {}
   };
 
+  const syncProposalToScopedFeeds = async (
+    proposal: McpProposal,
+    patchFields: Record<string, any>
+  ) => {
+    const proposalCampus = (proposal.At || userUni || 'futo').toLowerCase().trim() || 'futo';
+    const candidateHashes = new Set<string>();
+    const createdTok = tokens.find((t) => t.tokenId === proposal.createdByTokenId);
+    if (createdTok?.tokenHash) candidateHashes.add(createdTok.tokenHash);
+    const editedTok = proposal.lastEditedByTokenId
+      ? tokens.find((t) => t.tokenId === proposal.lastEditedByTokenId)
+      : undefined;
+    if (editedTok?.tokenHash) candidateHashes.add(editedTok.tokenHash);
+    if (proposal.lastEditedByTokenHash) candidateHashes.add(proposal.lastEditedByTokenHash);
+
+    let campusFeedHash =
+      scopeFeedInfo?.campusFeedMap?.[proposalCampus] ||
+      (proposalCampus === userUni ? scopeFeedInfo?.campusFeedHash : undefined);
+
+    if (!campusFeedHash) {
+      try {
+        const feedSnap = await getDoc(doc(db, 'mcp_scope_feeds', proposalCampus));
+        if (feedSnap.exists()) {
+          const fh = String(feedSnap.data()?.feedHash || '');
+          if (/^[a-f0-9]{64}$/.test(fh)) campusFeedHash = fh;
+        }
+      } catch {}
+    }
+
+    if (campusFeedHash) {
+      candidateHashes.add(campusFeedHash);
+    }
+
+    const fullMirrorDoc = JSON.parse(
+      JSON.stringify({
+        ...proposal,
+        ...patchFields,
+        id: proposal.id,
+        courseId: proposal.courseId,
+        At: proposalCampus,
+      })
+    );
+    delete fullMirrorDoc.lastEditedByTokenHash;
+
+    for (const tHash of candidateHashes) {
+      try {
+        await setDoc(
+          doc(db, 'mcp_token_verifiers', tHash, 'staged', proposal.id),
+          fullMirrorDoc,
+          { merge: true }
+        );
+      } catch {
+        // Best-effort sync; canonical state is in mcp_proposals
+      }
+    }
+  };
+
   const handleHealProposalWithHermes = async () => {
     if (!selectedProposal || !user || !profile) return;
     if (selectedProposal.targetCollection !== 'notes') return;
@@ -621,6 +687,8 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
           lastEditedByAdminName: profile.username || user.email || user.uid,
         };
         await updateDoc(doc(db, 'mcp_proposals', selectedProposal.id), patch);
+        await syncProposalToScopedFeeds(selectedProposal, patch);
+        await invalidateMcpBackendCache(selectedProposal.courseId);
         setSelectedProposal((prev) => (prev ? { ...prev, ...patch } : null));
       }
 
@@ -683,7 +751,19 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
       isRevoked: false,
     };
 
-    const verifierRecord = {
+    let campusFeedHash = scopeFeedInfo?.campusFeedHash;
+    let campusFeedMap = isLevel5 ? scopeFeedInfo?.campusFeedMap : undefined;
+    if (!campusFeedHash) {
+      try {
+        const feedSnap = await getDoc(doc(db, 'mcp_scope_feeds', userUni));
+        if (feedSnap.exists()) {
+          const fh = String(feedSnap.data()?.feedHash || '');
+          if (/^[a-f0-9]{64}$/.test(fh)) campusFeedHash = fh;
+        }
+      } catch {}
+    }
+
+    const verifierRecord: Record<string, any> = {
       tokenId,
       tokenHash,
       label: cleanLabel,
@@ -693,6 +773,8 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
       createdAt: now.toISOString(),
       expiresAt: expires.toISOString(),
       isRevoked: false,
+      ...(campusFeedHash ? { campusFeedHash } : {}),
+      ...(isLevel5 && campusFeedMap ? { campusFeedMap } : {}),
     };
 
     return { rawToken, tokenRecord, verifierRecord };
@@ -985,36 +1067,6 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         await triggerAcademicUpdateStamp();
       }
 
-      const syncStagedMirror = async (
-        proposal: McpProposal,
-        terminalPatch: Record<string, any>
-      ) => {
-        const candidateHashes = new Set<string>();
-        const createdTok = tokens.find((t) => t.tokenId === proposal.createdByTokenId);
-        if (createdTok?.tokenHash) candidateHashes.add(createdTok.tokenHash);
-        const editedTok = proposal.lastEditedByTokenId
-          ? tokens.find((t) => t.tokenId === proposal.lastEditedByTokenId)
-          : undefined;
-        if (editedTok?.tokenHash) candidateHashes.add(editedTok.tokenHash);
-        if (proposal.lastEditedByTokenHash) candidateHashes.add(proposal.lastEditedByTokenHash);
-
-        for (const tHash of candidateHashes) {
-          try {
-            await setDoc(
-              doc(db, 'mcp_token_verifiers', tHash, 'staged', proposal.id),
-              {
-                courseId: proposal.courseId,
-                At: proposal.At,
-                ...terminalPatch,
-              },
-              { merge: true }
-            );
-          } catch {
-            // Best-effort sync; canonical state is in mcp_proposals
-          }
-        }
-      };
-
       const approvalPatch = {
         status: 'approved',
         reviewedByUid: user.uid,
@@ -1024,7 +1076,7 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         appliedTargetId,
       };
       await updateDoc(doc(db, 'mcp_proposals', selectedProposal.id), approvalPatch);
-      await syncStagedMirror(selectedProposal, approvalPatch);
+      await syncProposalToScopedFeeds(selectedProposal, approvalPatch);
 
       await addDoc(collection(db, 'mcp_audit_logs'), {
         eventType: 'proposal_approved',
@@ -1064,30 +1116,7 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         reviewReason: reviewReason.trim() || 'Rejected by administrator',
       };
       await updateDoc(doc(db, 'mcp_proposals', selectedProposal.id), rejectPatch);
-
-      const candidateHashes = new Set<string>();
-      const createdTok = tokens.find((t) => t.tokenId === selectedProposal.createdByTokenId);
-      if (createdTok?.tokenHash) candidateHashes.add(createdTok.tokenHash);
-      const editedTok = selectedProposal.lastEditedByTokenId
-        ? tokens.find((t) => t.tokenId === selectedProposal.lastEditedByTokenId)
-        : undefined;
-      if (editedTok?.tokenHash) candidateHashes.add(editedTok.tokenHash);
-      if (selectedProposal.lastEditedByTokenHash) {
-        candidateHashes.add(selectedProposal.lastEditedByTokenHash);
-      }
-      for (const tHash of candidateHashes) {
-        try {
-          await setDoc(
-            doc(db, 'mcp_token_verifiers', tHash, 'staged', selectedProposal.id),
-            {
-              courseId: selectedProposal.courseId,
-              At: selectedProposal.At,
-              ...rejectPatch,
-            },
-            { merge: true }
-          );
-        } catch {}
-      }
+      await syncProposalToScopedFeeds(selectedProposal, rejectPatch);
 
       await addDoc(collection(db, 'mcp_audit_logs'), {
         eventType: 'proposal_rejected',
@@ -1100,6 +1129,7 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         createdAt: now,
       });
 
+      await invalidateMcpBackendCache(selectedProposal.courseId);
       toast.info('Proposal rejected and archived.');
       setSelectedProposal(null);
       setReviewReason('');

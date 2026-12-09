@@ -269,6 +269,9 @@ export function autoCorrectRoots(str: string): string {
   if (!str) return '';
   let s = str;
 
+  // 0. Normalize parenthesized roots: \sqrt(x+1) or sqrt(9 - x^2 + y^2) -> \sqrt{...}
+  s = s.replace(/\\?sqrt\s*\(([^()\n]+)\)/gi, (_, body) => `\\sqrt{${body.trim()}}`);
+
   // 1. Handle n-th roots: \sqrt[n]{...} or sqrt[n]{...}
   s = s.replace(/\\?sqrt\[([0-9a-zA-Z]+)\]\s*\{/gi, (_, root) => `__NROOT_${root}__{`);
 
@@ -423,8 +426,8 @@ export function autoCorrectMathExpression(math: string): string {
   // Strip outer delimiters if present
   m = m.replace(/^\$\$?/, '').replace(/\$\$?$/, '').trim();
 
-  // 1. Normalize escaped backslashes from JSON stringify
-  m = m.replace(/\\\\([a-zA-Z]+)/g, '\\$1');
+  // 1. Normalize JSON double-escaped commands without corrupting row-break `\\` + `\cmd`
+  m = m.replace(/(?<!\\)\\\\([a-zA-Z]+)/g, '\\$1');
 
   // Strip any accidental internal dollar signs
   m = m.replace(/\$/g, '');
@@ -449,8 +452,12 @@ export function autoCorrectMathExpression(math: string): string {
   // 6. Escape unescaped % signs inside math
   m = m.replace(/(?<!\\)%/g, '\\%');
 
-  // Escape unescaped & unless inside matrix/aligned/cases environments
-  if (!/\\begin\{(matrix|pmatrix|bmatrix|vmatrix|Vmatrix|cases|aligned|align|array)\}/.test(m)) {
+  // Repair & / row breaks depending on environment presence
+  if (/\\begin\{(matrix|pmatrix|bmatrix|vmatrix|Vmatrix|cases|aligned|align|array)\}/.test(m)) {
+    // Repair corrupted single-backslash row separators (`} \ & =` -> `} \\ & =` and single `\` before newline)
+    m = m.replace(/(?<!\\)\\(?=\s+&)/g, '\\\\');
+    m = m.replace(/(?<!\\)\\(?=\s*\n)/g, '\\\\');
+  } else {
     m = m.replace(/(?<!\\)&/g, '\\&');
   }
 
@@ -461,8 +468,8 @@ export function autoCorrectMathExpression(math: string): string {
   // 8. Balance curly braces
   m = balanceCurlyBraces(m);
 
-  // 9. Clean double backslashes that were meant to be single on commands
-  m = m.replace(/\\\\(frac|sqrt|alpha|beta|theta|pi|times|div|pm|leq|geq|neq|approx|infty|sum|int|text)/g, '\\$1');
+  // 9. Clean double backslashes that were meant to be single on commands (avoid corrupting `\\` + `\cmd`)
+  m = m.replace(/(?<!\\)\\\\(frac|sqrt|alpha|beta|theta|pi|times|div|pm|leq|geq|neq|approx|infty|sum|int|text)/g, '\\$1');
 
   // 10. Restore protected \text{...} blocks
   m = restoreLatexTextBlocks(m, textTokens, 'MATHEXPRTXT');
@@ -504,6 +511,11 @@ export function autoRepairLatexEnvironments(text: string): string {
     let cleanedContent = envContent.replace(/\$/g, '');
     cleanedContent = decodeHtmlEntities(cleanedContent);
 
+    if (/^(cases|aligned|align|matrix|pmatrix|bmatrix|vmatrix|Vmatrix|array)$/.test(envName)) {
+      cleanedContent = cleanedContent.replace(/(?<!\\)\\(?=\s+&)/g, '\\\\');
+      cleanedContent = cleanedContent.replace(/(?<!\\)\\(?=\s*\n)/g, '\\\\');
+    }
+
     if (envName === 'cases') {
       cleanedContent = cleanedContent.replace(/([0-9a-zA-Z\)\}])\s*(?<!\\\\)\s+(?=(?:-?\d|[a-zA-Z0-9_\(\)]+)\s*,\s*&)/g, '$1 \\\\ ');
       cleanedContent = cleanedContent.replace(/(?<!\\\\)\s*\n\s*/g, ' \\\\ ');
@@ -512,22 +524,27 @@ export function autoRepairLatexEnvironments(text: string): string {
     const reconstructedEnv = `\\begin{${envName}}${cleanedContent}\\end{${envName}}`;
 
     const beforeText = str.slice(0, beginIndex);
-    const prefixMatch = /(?:[a-zA-Z]\s*\([^)]*\)|[a-zA-Z])\s*=\s*$/.exec(beforeText);
-    let replaceStart = beginIndex;
-    let fullMathBlock = '';
+    const openDisplayCount = (beforeText.match(/(?<!\\)\$\$/g) || []).length;
+    const isInsideDollars =
+      openDisplayCount % 2 === 1 ||
+      /\$\$\s*$/.test(beforeText) ||
+      /(?<!\$)\$\s*$/.test(beforeText);
 
-    if (prefixMatch) {
-      replaceStart = beginIndex - prefixMatch[0].length;
-      fullMathBlock = `$$\n${prefixMatch[0]}${reconstructedEnv}\n$$`;
-    } else {
-      fullMathBlock = `$$\n${reconstructedEnv}\n$$`;
-    }
-
-    const isInsideDollars = beforeText.endsWith('$') || beforeText.endsWith('$$');
     if (isInsideDollars) {
       str = str.slice(0, beginIndex) + reconstructedEnv + str.slice(beginIndex + envFullLength);
       envRegex.lastIndex = beginIndex + reconstructedEnv.length;
     } else {
+      const prefixMatch = /(?:[a-zA-Z]\s*\([^)]*\)|[a-zA-Z])\s*=\s*$/.exec(beforeText);
+      let replaceStart = beginIndex;
+      let fullMathBlock = '';
+
+      if (prefixMatch) {
+        replaceStart = beginIndex - prefixMatch[0].length;
+        fullMathBlock = `$$\n${prefixMatch[0]}${reconstructedEnv}\n$$`;
+      } else {
+        fullMathBlock = `$$\n${reconstructedEnv}\n$$`;
+      }
+
       str = str.slice(0, replaceStart) + fullMathBlock + str.slice(beginIndex + envFullLength);
       envRegex.lastIndex = replaceStart + fullMathBlock.length;
     }
@@ -681,8 +698,8 @@ export function autoCorrectLatexSyntax(input: string): string {
   // 1. Decode entities
   let text = decodeHtmlEntities(input);
 
-  // 2. Normalize JSON escaping backslashes: \\\\frac -> \frac, \\sqrt -> \sqrt
-  text = text.replace(/\\\\([a-zA-Z]+)/g, '\\$1');
+  // 2. Normalize JSON escaping backslashes: \\\\frac -> \frac, \\sqrt -> \sqrt (preserve `\\` + `\cmd`)
+  text = text.replace(/(?<!\\)\\\\([a-zA-Z]+)/g, '\\$1');
 
   // 3. Convert LaTeX standard delimiters \( \) to $ and \[ \] to $$
   text = text.replace(/\\\\\(([\s\S]*?)\\\\\)/g, '$$$1$$');
@@ -690,10 +707,7 @@ export function autoCorrectLatexSyntax(input: string): string {
   text = text.replace(/\\\\\[([\s\S]*?)\\\\\]/g, '$$$$$1$$$$');
   text = text.replace(/\\\[([\s\S]*?)\\\]/g, '$$$$$1$$$$');
 
-  // 4. Repair LaTeX environments (cases, aligned, matrix)
-  text = autoRepairLatexEnvironments(text);
-
-  // 5. MASTER TOKENIZER FOR VALID DELIMITED MATH (<MATH>, $$...$$, currency, and later $...$)
+  // 4. MASTER TOKENIZER FOR VALID DELIMITED MATH (<MATH>, $$...$$, currency, and later $...$)
   const masterMathTokens: string[] = [];
   const createMasterMathToken = (latexContent: string) => {
     const idx = masterMathTokens.length;
@@ -701,7 +715,7 @@ export function autoCorrectLatexSyntax(input: string): string {
     return `___COLEARN_MASTER_MATH_TOKEN_${idx}___`;
   };
 
-  // 5A. Protect <MATH>...</MATH> display blocks and $$...$$
+  // 4A. Protect existing <MATH>...</MATH> display blocks and $$...$$ BEFORE environment repair
   text = text.replace(/<MATH>([\s\S]*?)<\/MATH>/gi, (_, inner) => {
     const cleaned = autoCorrectMathExpression(inner);
     return createMasterMathToken(`<MATH>${cleaned}</MATH>`);
@@ -711,7 +725,14 @@ export function autoCorrectLatexSyntax(input: string): string {
     return createMasterMathToken(`$$\n${cleaned}\n$$`);
   });
 
-  // 5B. Protect standalone currency signs ($50, $1,200.00) so they never pair with later $...$
+  // 4B. Repair bare LaTeX environments (\begin{cases}, \begin{aligned}, etc.) outside $$ and mask them
+  text = autoRepairLatexEnvironments(text);
+  text = text.replace(/\$\$([\s\S]*?)\$\$/g, (_, inner) => {
+    const cleaned = autoCorrectMathExpression(inner);
+    return createMasterMathToken(`$$\n${cleaned}\n$$`);
+  });
+
+  // 5. Protect standalone currency signs ($50, $1,200.00) so they never pair with later $...$
   text = text.replace(STANDALONE_CURRENCY_REGEX, (m) => createMasterMathToken(m));
 
   // 6. Handle any stray unclosed dollar signs in remaining text before expression coalescing

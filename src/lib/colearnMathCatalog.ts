@@ -181,7 +181,8 @@ const KNOWN_TRIG_OR_OP_FUNCTIONS = new Set([
   'sin', 'cos', 'tan', 'cot', 'sec', 'csc',
   'arcsin', 'arccos', 'arctan', 'arccot', 'arcsec', 'arccsc',
   'sinh', 'cosh', 'tanh', 'coth', 'sech', 'csch',
-  'ln', 'log', 'exp', 'det', 'dim', 'ker', 'gcd', 'lcm', 'arg', 'deg', 'lim', 'sup', 'inf', 'max', 'min',
+  'ln', 'log', 'exp', 'det', 'dim', 'ker', 'Ker', 'gcd', 'lcm', 'arg', 'deg', 'lim', 'sup', 'inf', 'max', 'min',
+  'Dom', 'Domain', 'Range', 'Codomain', 'Im', 'Re', 'sgn', 'rank', 'span', 'tr',
 ]);
 
 const SINGLE_LETTER_FN_ALLOWLIST = new Set([
@@ -257,14 +258,16 @@ export function findUnwrappedMathExpressions(rawText: string): UnwrappedMathHit[
   const scriptSuffix = `(?:_${braced}|_[a-zA-Z0-9]+|\\^${braced}|\\^[a-zA-Z0-9-]+|'+)`;
   const numSingleLetter = `(?:\\d+(?:\\.\\d+)?)?(?![a-zA-Z]{2})[a-zA-Z]'*(?:${parenGroup})?${scriptSuffix}*`;
   const greekAtom = `\\\\(?:alpha|beta|gamma|delta|epsilon|varepsilon|zeta|eta|theta|vartheta|iota|kappa|lambda|mu|nu|xi|pi|rho|sigma|tau|phi|varphi|chi|psi|omega|Delta|Theta|Lambda|Pi|Sigma|Phi|Psi|Omega|infty|partial|nabla)${scriptSuffix}*`;
-  const trigAtom = `(?:sin|cos|tan|cot|sec|csc|arcsin|arccos|arctan|sinh|cosh|tanh|ln|log|exp|det|dim|ker)(?:${scriptSuffix})*${parenGroup}`;
-  const parenAtom = `\\d*${parenGroup}${scriptSuffix}*`;
+  const trigAtom = `(?:sin|cos|tan|cot|sec|csc|arcsin|arccos|arctan|sinh|cosh|tanh|ln|log|exp|det|dim|ker|Ker|Dom|Domain|Range|Codomain|Im|Re|sgn|rank|span|tr)(?:${scriptSuffix})*${parenGroup}`;
+  const sqrtAtom = `(?:√|\\\\sqrt)(?:\\s*\\[[0-9a-zA-Z]+\\])?(?:\\s*${braced}|\\s*${parenGroup}|\\s*[a-zA-Z0-9])`;
+  const intervalGroup = '(?:\\[\\s*-?(?:\\\\infty|∞|\\d+(?:\\.\\d+)?|[a-zA-Z])\\s*,\\s*-?(?:\\\\infty|∞|\\d+(?:\\.\\d+)?|[a-zA-Z])\\s*[\\]\\)]|\\(\\s*-?(?:\\\\infty|∞|\\d+(?:\\.\\d+)?|[a-zA-Z])\\s*,\\s*-?(?:\\\\infty|∞|\\d+(?:\\.\\d+)?|[a-zA-Z])\\s*\\])';
+  const parenAtom = `(?:\\d*${parenGroup}${scriptSuffix}*|${intervalGroup})`;
   const numAtom = `\\d+(?:\\.\\d+)?${scriptSuffix}*`;
-  const factorAtom = `(?:${greekAtom}|${trigAtom}|${parenAtom}|${numSingleLetter}|${numAtom})`;
-  const noSpaceRightFactor = `(?:${parenAtom}|${greekAtom}|${trigAtom})`;
+  const factorAtom = `(?:${sqrtAtom}|${greekAtom}|${trigAtom}|${parenAtom}|${numSingleLetter}|${numAtom})`;
+  const noSpaceRightFactor = `(?:${sqrtAtom}|${parenAtom}|${greekAtom}|${trigAtom})`;
   const termPattern = `${factorAtom}(?:\\s*[/*]\\s*${factorAtom}|\\s*${noSpaceRightFactor}|\\s+${factorAtom})*`;
   const exprChain = `(?:${termPattern})(?:\\s*[+\\-*/^]\\s*${termPattern})*`;
-  const relOp = '(?:=|≠|≤|≥|≈|≡|<=|>=|!=|→|⇒|⇔|->|=>)';
+  const relOp = '(?:=|≠|≤|≥|≈|≡|<=|>=|!=|→|⇒|⇔|->|=>|∈|∉|⊂|⊆|∪|∩)';
   const lhsDerivative = `(?:∂(?:\\^\\d+)?[a-zA-Z0-9_]*/∂[a-zA-Z0-9_^]+|\\bd(?:\\^\\d+)?[a-zA-Z]/d[a-zA-Z](?:\\^\\d+)?\\b)`;
   const limitHead = `\\b(?:lim|limsup|liminf|sup|inf|max|min)\\s*(?:_${braced}|_[a-zA-Z0-9]+)`;
 
@@ -543,6 +546,7 @@ export function replaceAllMhchemCommands(input: string): string {
  */
 export function normalizeDetectedMathSegment(segment: string): string {
   let out = replaceAllMhchemCommands(segment.trim());
+  out = out.replace(/(?:√|\\sqrt)\s*\(([^()\n]+)\)/g, (_, body) => `\\sqrt{${body.trim()}}`);
   for (const [re, rep] of UNICODE_TO_LATEX_MAP) {
     out = out.replace(re, rep);
   }
@@ -560,8 +564,8 @@ export function normalizeDetectedMathSegment(segment: string): string {
   });
   // Indexed coordinate variables like x0, y0, x1 -> x_0, y_0, x_1
   out = out.replace(/(?<![a-zA-Z0-9_\\])([a-z])([0-9])(?![0-9a-zA-Z])/g, '$1_$2');
-  // Clean extra spaces before punctuation/commas
-  out = out.replace(/\s{2,}/g, ' ').trim();
+  // Clean extra spaces and spaces before closing brackets/parens/commas
+  out = out.replace(/\s{2,}/g, ' ').replace(/\s+([,)\]}])/g, '$1').trim();
   return out;
 }
 
@@ -645,14 +649,16 @@ export function wrapUnwrappedMathExpressions(rawText: string): string {
   const scriptSuffix = `(?:_${braced}|_[a-zA-Z0-9]+|\\^${braced}|\\^[a-zA-Z0-9-]+|'+)`;
   const numSingleLetter = `(?:\\d+(?:\\.\\d+)?)?(?![a-zA-Z]{2})[a-zA-Z]'*(?:${parenGroup})?${scriptSuffix}*`;
   const greekAtom = `\\\\(?:alpha|beta|gamma|delta|epsilon|varepsilon|zeta|eta|theta|vartheta|iota|kappa|lambda|mu|nu|xi|pi|rho|sigma|tau|phi|varphi|chi|psi|omega|Delta|Theta|Lambda|Pi|Sigma|Phi|Psi|Omega|infty|partial|nabla)${scriptSuffix}*`;
-  const trigAtom = `(?:sin|cos|tan|cot|sec|csc|arcsin|arccos|arctan|sinh|cosh|tanh|ln|log|exp|det|dim|ker)(?:${scriptSuffix})*${parenGroup}`;
-  const parenAtom = `\\d*${parenGroup}${scriptSuffix}*`;
+  const trigAtom = `(?:sin|cos|tan|cot|sec|csc|arcsin|arccos|arctan|sinh|cosh|tanh|ln|log|exp|det|dim|ker|Ker|Dom|Domain|Range|Codomain|Im|Re|sgn|rank|span|tr)(?:${scriptSuffix})*${parenGroup}`;
+  const sqrtAtom = `(?:√|\\\\sqrt)(?:\\s*\\[[0-9a-zA-Z]+\\])?(?:\\s*${braced}|\\s*${parenGroup}|\\s*[a-zA-Z0-9])`;
+  const intervalGroup = '(?:\\[\\s*-?(?:\\\\infty|∞|\\d+(?:\\.\\d+)?|[a-zA-Z])\\s*,\\s*-?(?:\\\\infty|∞|\\d+(?:\\.\\d+)?|[a-zA-Z])\\s*[\\]\\)]|\\(\\s*-?(?:\\\\infty|∞|\\d+(?:\\.\\d+)?|[a-zA-Z])\\s*,\\s*-?(?:\\\\infty|∞|\\d+(?:\\.\\d+)?|[a-zA-Z])\\s*\\])';
+  const parenAtom = `(?:\\d*${parenGroup}${scriptSuffix}*|${intervalGroup})`;
   const numAtom = `\\d+(?:\\.\\d+)?${scriptSuffix}*`;
-  const factorAtom = `(?:CLM\\d+Z|${greekAtom}|${trigAtom}|${parenAtom}|${numSingleLetter}|${numAtom})`;
-  const noSpaceRightFactor = `(?:CLM\\d+Z|${parenAtom}|${greekAtom}|${trigAtom})`;
+  const factorAtom = `(?:CLM\\d+Z|${sqrtAtom}|${greekAtom}|${trigAtom}|${parenAtom}|${numSingleLetter}|${numAtom})`;
+  const noSpaceRightFactor = `(?:CLM\\d+Z|${sqrtAtom}|${parenAtom}|${greekAtom}|${trigAtom})`;
   const termPattern = `${factorAtom}(?:\\s*[/*]\\s*${factorAtom}|\\s*${noSpaceRightFactor}|\\s+${factorAtom})*`;
   const exprChain = `(?:${termPattern})(?:\\s*[+\\-*/^]\\s*${termPattern})*`;
-  const relOp = '(?:=|≠|≤|≥|≈|≡|<=|>=|!=|→|⇒|⇔|->|=>)';
+  const relOp = '(?:=|≠|≤|≥|≈|≡|<=|>=|!=|→|⇒|⇔|->|=>|∈|∉|⊂|⊆|∪|∩)';
   const lhsDerivative = `(?:∂(?:\\^\\d+)?[a-zA-Z0-9_]*/∂[a-zA-Z0-9_^]+|\\bd(?:\\^\\d+)?[a-zA-Z]/d[a-zA-Z](?:\\^\\d+)?\\b)`;
   const limitHead = `\\b(?:lim|limsup|liminf|sup|inf|max|min)\\s*(?:_${braced}|_[a-zA-Z0-9]+)`;
 

@@ -38,6 +38,8 @@ export interface McpSessionContext {
   adminLevel: '4' | '5';
   scopedCampus: string; // normalized lowercase campus e.g. 'futo'
   isOverseer: boolean;
+  campusFeedHash?: string;
+  campusFeedMap?: Record<string, string>;
 }
 
 const RUNTIME_MCP_SECRET =
@@ -76,6 +78,10 @@ export function normalizeCampus(val?: string | null): string {
 
 export function sha256Hex(input: string): string {
   return crypto.createHash('sha256').update(input, 'utf8').digest('hex');
+}
+
+export function isValidSha256Hex(input: unknown): input is string {
+  return typeof input === 'string' && /^[a-f0-9]{64}$/.test(input);
 }
 
 export function signProposalIntegrity(payload: {
@@ -401,6 +407,20 @@ export async function authenticateMcpBearerToken(rawToken: string): Promise<McpS
     throw new Error('Token campus scope no longer matches administrator campus.');
   }
 
+  let campusFeedMap: Record<string, string> | undefined;
+  if (check.isOverseer && v.campusFeedMap && typeof v.campusFeedMap === 'object') {
+    const cleanMap: Record<string, string> = {};
+    for (const [k, val] of Object.entries(v.campusFeedMap)) {
+      if (isValidSha256Hex(val)) {
+        cleanMap[normalizeCampus(k)] = val;
+      }
+    }
+    if (Object.keys(cleanMap).length > 0) {
+      campusFeedMap = cleanMap;
+    }
+  }
+  const campusFeedHash = isValidSha256Hex(v.campusFeedHash) ? v.campusFeedHash : undefined;
+
   const ctx: McpSessionContext = {
     tokenId: String(v.tokenId),
     tokenHash,
@@ -411,12 +431,16 @@ export async function authenticateMcpBearerToken(rawToken: string): Promise<McpS
     adminLevel: check.level,
     scopedCampus: check.isOverseer ? tokenAt : check.campus,
     isOverseer: check.isOverseer,
+    ...(campusFeedHash ? { campusFeedHash } : {}),
+    ...(campusFeedMap ? { campusFeedMap } : {}),
   };
 
+  // Shorter auth cache TTL when campusFeedHash isn't stamped yet so newly synced feeds take effect quickly
+  const authTtl = campusFeedHash ? TOKEN_AUTH_CACHE_TTL_MS : 5_000;
   tokenAuthCache.set(tokenHash, {
     ctx,
     tokenExpiresAtMs,
-    cacheExpiresAt: now + TOKEN_AUTH_CACHE_TTL_MS,
+    cacheExpiresAt: now + authTtl,
   });
 
   return ctx;
@@ -461,13 +485,13 @@ export class McpFirestoreStore {
     };
   }
 
-  invalidateProposalsCache(tokenHash?: string): void {
-    if (!tokenHash) {
+  invalidateProposalsCache(scopeHint?: string): void {
+    if (!scopeHint) {
       this.proposalsCache.clear();
       return;
     }
     for (const key of Array.from(this.proposalsCache.keys())) {
-      if (key.startsWith(`${tokenHash}:`)) {
+      if (key.includes(scopeHint) || key.startsWith('overseer:')) {
         this.proposalsCache.delete(key);
       }
     }
@@ -746,6 +770,64 @@ export class McpFirestoreStore {
     return copy as McpProposal;
   }
 
+  private resolveTargetCampusFeedHash(ctx: McpSessionContext, targetCampus: string): string | undefined {
+    const cleanCampus = normalizeCampus(targetCampus);
+    if (ctx.isOverseer && ctx.campusFeedMap?.[cleanCampus]) {
+      return ctx.campusFeedMap[cleanCampus];
+    }
+    if (cleanCampus === ctx.scopedCampus && isValidSha256Hex(ctx.campusFeedHash)) {
+      return ctx.campusFeedHash;
+    }
+    return undefined;
+  }
+
+  private resolveReadableFeedHashes(
+    ctx: McpSessionContext,
+    requestedUniversity?: string
+  ): { hashes: string[]; targetCampusFilter: string | null } {
+    if (!ctx.isOverseer) {
+      if (requestedUniversity && normalizeCampus(requestedUniversity) !== ctx.scopedCampus) {
+        throw new Error(
+          `Campus scope violation: Your Level 4 token is restricted to "${ctx.scopedCampus.toUpperCase()}".`
+        );
+      }
+      const hashes = Array.from(
+        new Set([ctx.campusFeedHash, ctx.tokenHash].filter((h): h is string => isValidSha256Hex(h)))
+      );
+      return { hashes, targetCampusFilter: ctx.scopedCampus };
+    }
+
+    if (requestedUniversity) {
+      const targetUni = normalizeCampus(requestedUniversity);
+      const specificFeed =
+        ctx.campusFeedMap?.[targetUni] ||
+        (targetUni === ctx.scopedCampus ? ctx.campusFeedHash : undefined);
+      const hashes = Array.from(
+        new Set([specificFeed, ctx.tokenHash].filter((h): h is string => isValidSha256Hex(h)))
+      );
+      return { hashes, targetCampusFilter: targetUni };
+    }
+
+    const mapValues = ctx.campusFeedMap ? Object.values(ctx.campusFeedMap) : [];
+    const hashes = Array.from(
+      new Set(
+        [...mapValues, ctx.campusFeedHash, ctx.tokenHash].filter((h): h is string =>
+          isValidSha256Hex(h)
+        )
+      )
+    );
+    return { hashes, targetCampusFilter: null };
+  }
+
+  private pickNewerProposal(a: McpProposal, b: McpProposal): McpProposal {
+    const revA = Number(a.revisionCount || 0);
+    const revB = Number(b.revisionCount || 0);
+    if (revB !== revA) return revB > revA ? b : a;
+    const timeA = String(a.updatedAt || a.reviewedAt || a.createdAt || '');
+    const timeB = String(b.updatedAt || b.reviewedAt || b.createdAt || '');
+    return timeB > timeA ? b : a;
+  }
+
   async createStagingProposal(
     ctx: McpSessionContext,
     proposal: Omit<McpProposal, 'id'>
@@ -780,16 +862,30 @@ export class McpFirestoreStore {
       throw err;
     }
 
-    try {
-      await setDoc(
-        doc(serverDb, 'mcp_token_verifiers', ctx.tokenHash, 'staged', proposalRef.id),
-        { ...cleanPayload, id: proposalRef.id }
-      );
-    } catch (mirrorErr: any) {
-      console.warn('[MCPStore] Staged mirror write warning:', mirrorErr?.message || mirrorErr);
-    }
+    const targetCampus = normalizeCampus(cleanPayload.At || ctx.scopedCampus);
+    const mirrorPayload = { ...cleanPayload, id: proposalRef.id };
+    delete mirrorPayload.lastEditedByTokenHash;
+    const mirrorHashes = Array.from(
+      new Set(
+        [ctx.tokenHash, this.resolveTargetCampusFeedHash(ctx, targetCampus)].filter(
+          (h): h is string => isValidSha256Hex(h)
+        )
+      )
+    );
+    await Promise.all(
+      mirrorHashes.map((feedHash) =>
+        setDoc(doc(serverDb, 'mcp_token_verifiers', feedHash, 'staged', proposalRef.id), mirrorPayload).catch(
+          (mirrorErr: any) => {
+            console.warn(
+              '[MCPStore] Staged mirror write warning:',
+              mirrorErr?.message || mirrorErr
+            );
+          }
+        )
+      )
+    );
 
-    this.invalidateProposalsCache(ctx.tokenHash);
+    this.invalidateProposalsCache(targetCampus);
     return proposalRef.id;
   }
 
@@ -804,18 +900,43 @@ export class McpFirestoreStore {
     }
 
     let found: McpProposal | null = null;
-    try {
-      const stagedSnap = await getDoc(
-        doc(serverDb, 'mcp_token_verifiers', ctx.tokenHash, 'staged', cleanId)
-      );
-      if (stagedSnap.exists()) {
-        found = { id: stagedSnap.id, ...stagedSnap.data() } as McpProposal;
-      }
-    } catch {}
 
+    // 1. Check warm proposal cache first to save reads
+    const now = Date.now();
+    for (const entry of this.proposalsCache.values()) {
+      if (entry.expiresAt <= now) continue;
+      const hit = entry.value.find((p) => p.id === cleanId);
+      if (hit) {
+        if (ctx.isOverseer || normalizeCampus(hit.At) === ctx.scopedCampus) {
+          found = hit;
+          this.recordCacheHit(1);
+          break;
+        }
+      }
+    }
+
+    // 2. Check shared scope feeds + token staged mirror
+    if (!found) {
+      const { hashes } = this.resolveReadableFeedHashes(ctx);
+      for (const feedHash of hashes) {
+        try {
+          const stagedSnap = await getDoc(
+            doc(serverDb, 'mcp_token_verifiers', feedHash, 'staged', cleanId)
+          );
+          this.recordLiveReads(1);
+          if (stagedSnap.exists()) {
+            const candidate = { id: stagedSnap.id, ...stagedSnap.data() } as McpProposal;
+            found = found ? this.pickNewerProposal(found, candidate) : candidate;
+          }
+        } catch {}
+      }
+    }
+
+    // 3. Direct mcp_proposals fallback
     if (!found) {
       try {
         const directSnap = await getDoc(doc(serverDb, 'mcp_proposals', cleanId));
+        this.recordLiveReads(1);
         if (directSnap.exists()) {
           found = { id: directSnap.id, ...directSnap.data() } as McpProposal;
         }
@@ -837,6 +958,164 @@ export class McpFirestoreStore {
     return this.sanitizeProposalForOutput(found);
   }
 
+  private async loadAllScopedProposals(
+    ctx: McpSessionContext,
+    requestedUniversity?: string
+  ): Promise<McpProposal[]> {
+    const { hashes, targetCampusFilter } = this.resolveReadableFeedHashes(ctx, requestedUniversity);
+    const scopePrefix = ctx.isOverseer
+      ? targetCampusFilter
+        ? `overseer:${targetCampusFilter}`
+        : 'overseer:all'
+      : `campus:${ctx.scopedCampus}`;
+    const cacheKey = `${scopePrefix}:${hashes.join(',')}`;
+
+    const cached = this.proposalsCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      this.recordCacheHit(Math.max(1, cached.value.length));
+      return cached.value;
+    }
+
+    return this.coalesce(`proposals:${cacheKey}`, async () => {
+      await ensureServerFirestoreAuth();
+      const mergedById = new Map<string, McpProposal>();
+
+      await Promise.all(
+        hashes.map(async (feedHash) => {
+          try {
+            const snap = await getDocs(
+              collection(serverDb, 'mcp_token_verifiers', feedHash, 'staged')
+            );
+            this.recordLiveReads(snap.docs.length || 1);
+            for (const d of snap.docs) {
+              const docData = { id: d.id, ...d.data() } as McpProposal;
+              const existing = mergedById.get(docData.id);
+              mergedById.set(
+                docData.id,
+                existing ? this.pickNewerProposal(existing, docData) : docData
+              );
+            }
+          } catch {
+            // Skip unreadable mirror/feed cleanly
+          }
+        })
+      );
+
+      // Direct mcp_proposals fallback only when shared feeds yielded nothing
+      if (mergedById.size === 0) {
+        try {
+          const directQuery = targetCampusFilter
+            ? query(collection(serverDb, 'mcp_proposals'), where('At', '==', targetCampusFilter))
+            : collection(serverDb, 'mcp_proposals');
+          const snap = await getDocs(directQuery);
+          this.recordLiveReads(snap.docs.length || 1);
+          for (const d of snap.docs) {
+            mergedById.set(d.id, { id: d.id, ...d.data() } as McpProposal);
+          }
+        } catch {
+          // Expected under strict rules when using anonymous server session
+        }
+      }
+
+      let items = Array.from(mergedById.values());
+      if (targetCampusFilter) {
+        items = items.filter((p) => normalizeCampus(p.At) === targetCampusFilter);
+      }
+
+      items.sort((a, b) =>
+        (b.updatedAt || b.createdAt || '').localeCompare(a.updatedAt || a.createdAt || '')
+      );
+
+      this.proposalsCache.set(cacheKey, {
+        value: items,
+        expiresAt: Date.now() + 30_000,
+      });
+
+      return items;
+    });
+  }
+
+  async listScopedProposalsPaginated(
+    ctx: McpSessionContext,
+    filters?: {
+      status?: 'pending' | 'approved' | 'rejected';
+      courseId?: string;
+      actionType?: string;
+      targetDocId?: string;
+      university?: string;
+      limit?: number;
+      offset?: number;
+    }
+  ): Promise<{
+    scope: {
+      adminLevel: '4' | '5';
+      isOverseer: boolean;
+      effectiveCampus: string;
+    };
+    totalMatching: number;
+    returnedCount: number;
+    offset: number;
+    limit: number;
+    hasMore: boolean;
+    nextOffset: number | null;
+    statusBreakdown: {
+      pending: number;
+      approved: number;
+      rejected: number;
+    };
+    proposals: McpProposal[];
+  }> {
+    const allScoped = await this.loadAllScopedProposals(ctx, filters?.university);
+
+    // Filter by courseId/actionType/targetDocId first so statusBreakdown matches the filtered target
+    let preStatus = allScoped;
+    if (filters?.courseId) {
+      preStatus = preStatus.filter((p) => p.courseId === filters.courseId);
+    }
+    if (filters?.actionType) {
+      preStatus = preStatus.filter((p) => p.actionType === filters.actionType);
+    }
+    if (filters?.targetDocId) {
+      preStatus = preStatus.filter((p) => p.targetDocId === filters.targetDocId);
+    }
+
+    const statusBreakdown = {
+      pending: preStatus.filter((p) => p.status === 'pending').length,
+      approved: preStatus.filter((p) => p.status === 'approved').length,
+      rejected: preStatus.filter((p) => p.status === 'rejected').length,
+    };
+
+    const matched = filters?.status
+      ? preStatus.filter((p) => p.status === filters.status)
+      : preStatus;
+
+    const totalMatching = matched.length;
+    const offset = Math.max(Math.floor(Number(filters?.offset) || 0), 0);
+    const limit = Math.min(Math.max(Math.floor(Number(filters?.limit) || 25), 1), 100);
+    const slice = matched.slice(offset, offset + limit).map((p) => this.sanitizeProposalForOutput(p));
+    const hasMore = offset + slice.length < totalMatching;
+
+    return {
+      scope: {
+        adminLevel: ctx.adminLevel,
+        isOverseer: ctx.isOverseer,
+        effectiveCampus: ctx.isOverseer
+          ? filters?.university
+            ? normalizeCampus(filters.university)
+            : 'ALL'
+          : ctx.scopedCampus,
+      },
+      totalMatching,
+      returnedCount: slice.length,
+      offset,
+      limit,
+      hasMore,
+      nextOffset: hasMore ? offset + slice.length : null,
+      statusBreakdown,
+      proposals: slice,
+    };
+  }
+
   async listScopedProposals(
     ctx: McpSessionContext,
     filters?: {
@@ -844,66 +1123,13 @@ export class McpFirestoreStore {
       courseId?: string;
       actionType?: string;
       targetDocId?: string;
+      university?: string;
       limit?: number;
+      offset?: number;
     }
   ): Promise<McpProposal[]> {
-    const cacheKey = `${ctx.tokenHash}:${filters?.status || 'all'}`;
-    const cached = this.proposalsCache.get(cacheKey);
-    let items: McpProposal[] = [];
-
-    if (cached && cached.expiresAt > Date.now()) {
-      this.recordCacheHit(Math.max(1, cached.value.length));
-      items = cached.value;
-    } else {
-      await ensureServerFirestoreAuth();
-      try {
-        const stagedCol = collection(serverDb, 'mcp_token_verifiers', ctx.tokenHash, 'staged');
-        const stagedQuery = filters?.status
-          ? query(stagedCol, where('status', '==', filters.status))
-          : stagedCol;
-        const stagedSnap = await getDocs(stagedQuery);
-        items = stagedSnap.docs.map((d) => ({ id: d.id, ...d.data() } as McpProposal));
-        this.recordLiveReads(items.length || 1);
-      } catch {
-        // Fallback to direct mcp_proposals query if server auth ever has elevated privileges
-        const constraints: any[] = [];
-        if (!ctx.isOverseer) {
-          constraints.push(where('At', '==', ctx.scopedCampus));
-        }
-        if (filters?.status) {
-          constraints.push(where('status', '==', filters.status));
-        }
-        const q = constraints.length
-          ? query(collection(serverDb, 'mcp_proposals'), ...constraints)
-          : collection(serverDb, 'mcp_proposals');
-        const snap = await getDocs(q);
-        items = snap.docs.map((d) => ({ id: d.id, ...d.data() } as McpProposal));
-        this.recordLiveReads(items.length || 1);
-      }
-      this.proposalsCache.set(cacheKey, {
-        value: items,
-        expiresAt: Date.now() + PROPOSALS_CACHE_TTL_MS,
-      });
-    }
-
-    if (!ctx.isOverseer) {
-      items = items.filter((p) => normalizeCampus(p.At) === ctx.scopedCampus);
-    }
-    if (filters?.courseId) {
-      items = items.filter((p) => p.courseId === filters.courseId);
-    }
-    if (filters?.actionType) {
-      items = items.filter((p) => p.actionType === filters.actionType);
-    }
-    if (filters?.targetDocId) {
-      items = items.filter((p) => p.targetDocId === filters.targetDocId);
-    }
-
-    items.sort((a, b) =>
-      (b.updatedAt || b.createdAt || '').localeCompare(a.updatedAt || a.createdAt || '')
-    );
-    const max = Math.min(Math.max(filters?.limit ?? 25, 1), 100);
-    return items.slice(0, max).map((p) => this.sanitizeProposalForOutput(p));
+    const res = await this.listScopedProposalsPaginated(ctx, filters);
+    return res.proposals;
   }
 
   async findPendingProposalForTarget(
@@ -918,12 +1144,13 @@ export class McpFirestoreStore {
       academicLevel?: string;
     }
   ): Promise<McpProposal | null> {
-    const pending = await this.listScopedProposals(ctx, {
-      status: 'pending',
-      courseId: criteria.courseId,
-      actionType: criteria.actionType,
-      limit: 100,
-    });
+    const allScoped = await this.loadAllScopedProposals(ctx);
+    const pending = allScoped.filter(
+      (p) =>
+        p.status === 'pending' &&
+        (!criteria.courseId || p.courseId === criteria.courseId) &&
+        p.actionType === criteria.actionType
+    );
 
     if (criteria.actionType === 'update_note') {
       return pending.find((p) => p.targetDocId === criteria.targetDocId) || null;
@@ -1018,43 +1245,59 @@ export class McpFirestoreStore {
       throw err;
     }
 
-    try {
-      const stagedRef = doc(serverDb, 'mcp_token_verifiers', ctx.tokenHash, 'staged', proposalId);
-      let baseMirror = existingForMirror;
-      if (!baseMirror) {
-        try {
-          baseMirror = await this.getScopedProposalOrThrow(ctx, proposalId);
-        } catch {}
-      }
-      if (baseMirror) {
-        const mergedMirror = JSON.parse(
+    let baseMirror = existingForMirror;
+    if (!baseMirror) {
+      try {
+        baseMirror = await this.getScopedProposalOrThrow(ctx, proposalId);
+      } catch {}
+    }
+    const targetCampus = normalizeCampus(baseMirror?.At || ctx.scopedCampus);
+    const mirrorHashes = Array.from(
+      new Set(
+        [ctx.tokenHash, this.resolveTargetCampusFeedHash(ctx, targetCampus)].filter(
+          (h): h is string => isValidSha256Hex(h)
+        )
+      )
+    );
+
+    const mirrorDocPayload = baseMirror
+      ? JSON.parse(
           JSON.stringify({
             ...baseMirror,
             ...cleanPatch,
             id: proposalId,
             courseId: baseMirror.courseId,
-            At: normalizeCampus(baseMirror.At),
+            At: targetCampus,
             status: 'pending',
           })
+        )
+      : JSON.parse(
+          JSON.stringify({
+            ...cleanPatch,
+            At: targetCampus,
+            status: 'pending',
+            ...(cleanPatch?.proposedPayload?.courseId
+              ? { courseId: cleanPatch.proposedPayload.courseId }
+              : {}),
+          })
         );
-        delete mergedMirror.lastEditedByTokenHash;
-        await setDoc(stagedRef, mergedMirror, { merge: true });
-      } else {
-        const mirrorPatch: Record<string, any> = {
-          ...cleanPatch,
-          At: ctx.scopedCampus,
-          status: 'pending',
-        };
-        if (cleanPatch?.proposedPayload?.courseId) {
-          mirrorPatch.courseId = cleanPatch.proposedPayload.courseId;
-        }
-        delete mirrorPatch.lastEditedByTokenHash;
-        await setDoc(stagedRef, mirrorPatch, { merge: true });
-      }
-    } catch (mirrorErr: any) {
-      console.warn('[MCPStore] Staged mirror update warning:', mirrorErr?.message || mirrorErr);
-    }
-    this.invalidateProposalsCache(ctx.tokenHash);
+    delete mirrorDocPayload.lastEditedByTokenHash;
+
+    await Promise.all(
+      mirrorHashes.map((feedHash) =>
+        setDoc(
+          doc(serverDb, 'mcp_token_verifiers', feedHash, 'staged', proposalId),
+          mirrorDocPayload,
+          { merge: true }
+        ).catch((mirrorErr: any) => {
+          console.warn(
+            '[MCPStore] Staged mirror update warning:',
+            mirrorErr?.message || mirrorErr
+          );
+        })
+      )
+    );
+    this.invalidateProposalsCache(targetCampus);
   }
 
   async deletePendingStagingProposal(
@@ -1066,9 +1309,16 @@ export class McpFirestoreStore {
     if (!cleanId) {
       throw new Error('proposalId is required.');
     }
-    if (!/^[a-f0-9]{64}$/.test(ctx.tokenHash)) {
+    if (!isValidSha256Hex(ctx.tokenHash)) {
       throw new Error('Invalid MCP token verifier context.');
     }
+
+    // Resolve target campus before deletion so we also remove from shared campus feed mirror
+    let targetCampus = ctx.scopedCampus;
+    try {
+      const existing = await this.getScopedProposalOrThrow(ctx, cleanId);
+      if (existing?.At) targetCampus = normalizeCampus(existing.At);
+    } catch {}
 
     const proposalRef = doc(serverDb, 'mcp_proposals', cleanId);
     // Step 1: Stamp short-lived delete intent verified against mcp_token_verifiers & campus scope.
@@ -1080,13 +1330,22 @@ export class McpFirestoreStore {
     // Step 2: Delete the pending proposal document from mcp_proposals.
     await deleteDoc(proposalRef);
 
-    // Step 3: Best-effort cleanup of the token-scoped staged mirror document.
-    try {
-      await deleteDoc(doc(serverDb, 'mcp_token_verifiers', ctx.tokenHash, 'staged', cleanId));
-    } catch (mirrorErr: any) {
-      console.warn('[MCPStore] Staged mirror delete warning:', mirrorErr?.message || mirrorErr);
-    }
-    this.invalidateProposalsCache(ctx.tokenHash);
+    // Step 3: Best-effort cleanup of token-scoped & shared campus feed staged mirrors.
+    const mirrorHashes = Array.from(
+      new Set(
+        [
+          ctx.tokenHash,
+          this.resolveTargetCampusFeedHash(ctx, targetCampus),
+          ...(ctx.isOverseer && ctx.campusFeedMap ? Object.values(ctx.campusFeedMap) : []),
+        ].filter((h): h is string => isValidSha256Hex(h))
+      )
+    );
+    await Promise.all(
+      mirrorHashes.map((feedHash) =>
+        deleteDoc(doc(serverDb, 'mcp_token_verifiers', feedHash, 'staged', cleanId)).catch(() => {})
+      )
+    );
+    this.invalidateProposalsCache(targetCampus);
   }
 
   async appendAuditLog(entry: Omit<McpAuditLog, 'id'>): Promise<void> {

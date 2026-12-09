@@ -3,9 +3,14 @@ import type { Express, Request, Response } from 'express';
 import { doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
 import {
   ensureServerFirestoreAuth,
-  getFirebaseProjectConfig,
   serverDb,
 } from './firebaseServer.js';
+import {
+  ensureScopeFeedsSyncedForAdmin,
+  firestoreRestDeleteDoc,
+  firestoreRestRunQuery,
+  firestoreRestSetDoc,
+} from './mcpFeedSync.js';
 import {
   generateScopedMcpTokenPayload,
   invalidateMcpTokenAuthCache,
@@ -99,154 +104,7 @@ function isValidRedirectUri(rawUri: string): boolean {
   }
 }
 
-function toFirestoreValue(val: any): any {
-  if (val === null || val === undefined) return { nullValue: null };
-  if (typeof val === 'string') return { stringValue: val };
-  if (typeof val === 'boolean') return { booleanValue: val };
-  if (typeof val === 'number') {
-    if (Number.isInteger(val)) return { integerValue: String(val) };
-    return { doubleValue: val };
-  }
-  if (Array.isArray(val)) {
-    return { arrayValue: { values: val.map((item) => toFirestoreValue(item)) } };
-  }
-  if (typeof val === 'object') {
-    const fields: Record<string, any> = {};
-    for (const [k, v] of Object.entries(val)) {
-      if (v !== undefined) {
-        fields[k] = toFirestoreValue(v);
-      }
-    }
-    return { mapValue: { fields } };
-  }
-  return { stringValue: String(val) };
-}
 
-function fromFirestoreValue(v: any): any {
-  if (!v || typeof v !== 'object') return undefined;
-  if ('stringValue' in v) return v.stringValue;
-  if ('booleanValue' in v) return Boolean(v.booleanValue);
-  if ('integerValue' in v) return Number(v.integerValue);
-  if ('doubleValue' in v) return Number(v.doubleValue);
-  if ('nullValue' in v) return null;
-  if ('timestampValue' in v) return v.timestampValue;
-  if ('arrayValue' in v) {
-    return Array.isArray(v.arrayValue?.values)
-      ? v.arrayValue.values.map((item: any) => fromFirestoreValue(item))
-      : [];
-  }
-  if ('mapValue' in v) {
-    return fromFirestoreFields(v.mapValue?.fields || {});
-  }
-  return undefined;
-}
-
-function fromFirestoreFields(fields: Record<string, any>): Record<string, any> {
-  const out: Record<string, any> = {};
-  for (const [k, v] of Object.entries(fields || {})) {
-    out[k] = fromFirestoreValue(v);
-  }
-  return out;
-}
-
-function getFirestoreRestBase(): string {
-  const cfg = getFirebaseProjectConfig();
-  const projectId = cfg.projectId || 'pantheon-study';
-  const dbId = cfg.firestoreDatabaseId || '(default)';
-  return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(dbId)}/documents`;
-}
-
-async function firestoreRestSetDoc(
-  collectionName: string,
-  docId: string,
-  data: Record<string, any>,
-  firebaseIdToken: string
-): Promise<void> {
-  const base = getFirestoreRestBase();
-  const url = `${base}/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`;
-  const fields: Record<string, any> = {};
-  for (const [k, v] of Object.entries(data)) {
-    if (v !== undefined) {
-      fields[k] = toFirestoreValue(v);
-    }
-  }
-  const resp = await fetch(url, {
-    method: 'PATCH',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${firebaseIdToken}`,
-    },
-    body: JSON.stringify({ fields }),
-  });
-  if (!resp.ok) {
-    const errBody = await resp.text().catch(() => '');
-    throw new Error(`Firestore write failed (${collectionName}/${docId}): ${resp.status} ${errBody.slice(0, 180)}`);
-  }
-}
-
-async function firestoreRestRunQuery(
-  collectionId: string,
-  firebaseIdToken: string,
-  campusFilter?: string
-): Promise<Array<Record<string, any> & { id: string }>> {
-  const base = getFirestoreRestBase();
-  const structuredQuery: Record<string, any> = {
-    from: [{ collectionId }],
-    limit: 100,
-  };
-  if (campusFilter) {
-    structuredQuery.where = {
-      fieldFilter: {
-        field: { fieldPath: 'At' },
-        op: 'EQUAL',
-        value: { stringValue: campusFilter },
-      },
-    };
-  }
-  const resp = await fetch(`${base}:runQuery`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${firebaseIdToken}`,
-    },
-    body: JSON.stringify({ structuredQuery }),
-  });
-  if (!resp.ok) {
-    const errBody = await resp.text().catch(() => '');
-    throw new Error(`Firestore query failed (${collectionId}): ${resp.status} ${errBody.slice(0, 180)}`);
-  }
-  const rows: any[] = await resp.json();
-  const docs: Array<Record<string, any> & { id: string }> = [];
-  for (const row of rows) {
-    if (!row?.document?.name) continue;
-    const nameParts = String(row.document.name).split('/');
-    const id = nameParts[nameParts.length - 1] || '';
-    docs.push({
-      id,
-      ...fromFirestoreFields(row.document.fields || {}),
-    });
-  }
-  return docs;
-}
-
-async function firestoreRestDeleteDoc(
-  collectionName: string,
-  docId: string,
-  firebaseIdToken: string
-): Promise<void> {
-  const base = getFirestoreRestBase();
-  const url = `${base}/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`;
-  const resp = await fetch(url, {
-    method: 'DELETE',
-    headers: {
-      Authorization: `Bearer ${firebaseIdToken}`,
-    },
-  });
-  if (!resp.ok && resp.status !== 404) {
-    const errBody = await resp.text().catch(() => '');
-    throw new Error(`Firestore delete failed (${collectionName}/${docId}): ${resp.status} ${errBody.slice(0, 180)}`);
-  }
-}
 
 function setDiscoveryCors(res: Response) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -555,10 +413,26 @@ export function mountMcpOAuthRoutes(
         expiresAt: refreshExpiresAt,
       });
 
+      // Ensure shared campus/overseer proposal feed is synced before issuing OAuth token
+      const feedSync = await ensureScopeFeedsSyncedForAdmin(admin, idToken, {
+        newlyMintedTokenHash: generated.tokenRecord.tokenHash,
+      }).catch((syncErr: any) => {
+        console.warn('[MCPOAuth] Scope feed sync warning during approval:', syncErr?.message || syncErr);
+        return null;
+      });
+
+      const verifierToPersist: Record<string, any> = {
+        ...generated.verifierRecord,
+        ...(feedSync?.campusFeedHash ? { campusFeedHash: feedSync.campusFeedHash } : {}),
+        ...(admin.isOverseer && feedSync?.campusFeedMap
+          ? { campusFeedMap: feedSync.campusFeedMap }
+          : {}),
+      };
+
       // Persist all records using admin's Firebase ID token to satisfy zero-trust Firestore rules
       await Promise.all([
         firestoreRestSetDoc('mcp_tokens', generated.tokenRecord.tokenId, generated.tokenRecord, idToken),
-        firestoreRestSetDoc('mcp_token_verifiers', generated.tokenRecord.tokenHash, generated.verifierRecord, idToken),
+        firestoreRestSetDoc('mcp_token_verifiers', generated.tokenRecord.tokenHash, verifierToPersist, idToken),
         firestoreRestSetDoc(
           'mcp_oauth_codes',
           codeHash,
@@ -594,6 +468,9 @@ export function mountMcpOAuthRoutes(
           idToken
         ),
       ]);
+
+      invalidateMcpTokenAuthCache();
+      mcpStore.invalidateProposalsCache();
 
       await mcpStore.appendAuditLog({
         eventType: 'token_minted',

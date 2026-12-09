@@ -458,8 +458,8 @@ function validateMathExpression(
   }
 
   // 2. Check for `\\` immediately followed by a letter (e.g. `\\c` in a matrix)
-  // because autoCorrectMathExpression runs `m.replace(/\\\\([a-zA-Z]+)/g, '\\$1')`!
-  const doubleSlashLetterMatch = /\\\\([a-zA-Z]+)/.exec(expr);
+  // because autoCorrectMathExpression runs `m.replace(/(?<!\\)\\\\([a-zA-Z]+)/g, '\\$1')`!
+  const doubleSlashLetterMatch = /(?<!\\)\\\\([a-zA-Z]+)/.exec(expr);
   if (doubleSlashLetterMatch) {
     issues.push({
       severity: 'warning',

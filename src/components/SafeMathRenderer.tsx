@@ -114,6 +114,11 @@ export function repairAndWrapLatexEnvironments(text: string): string {
     let cleanedContent = envContent.replace(/\$/g, '');
     // 2. Decode entities
     cleanedContent = decodeHtmlEntities(cleanedContent);
+    // Repair single-backslash row separators inside matrix/aligned/cases
+    if (/^(cases|aligned|align|matrix|pmatrix|bmatrix|vmatrix|Vmatrix|array)$/.test(envName)) {
+      cleanedContent = cleanedContent.replace(/(?<!\\)\\(?=\s+&)/g, '\\\\');
+      cleanedContent = cleanedContent.replace(/(?<!\\)\\(?=\s*\n)/g, '\\\\');
+    }
     // 3. For 'cases', ensure line breaks between branches:
     if (envName === 'cases') {
       cleanedContent = cleanedContent.replace(/([0-9a-zA-Z\)\}])\s*(?<!\\\\)\s+(?=(?:-?\d|[a-zA-Z0-9_\(\)]+)\s*,\s*&)/g, '$1 \\\\ ');
@@ -122,25 +127,28 @@ export function repairAndWrapLatexEnvironments(text: string): string {
 
     const reconstructedEnv = `\\begin{${envName}}${cleanedContent}\\end{${envName}}`;
 
-    // Check if there is an equation prefix right before \begin{...}
-    // e.g. "f(x) = " or "y = "
     const beforeText = str.slice(0, beginIndex);
-    const prefixMatch = /(?:[a-zA-Z]\s*\([^)]*\)|[a-zA-Z])\s*=\s*$/.exec(beforeText);
-    let replaceStart = beginIndex;
-    let fullMathBlock = '';
+    const openDisplayCount = (beforeText.match(/(?<!\\)\$\$/g) || []).length;
+    const isInsideDollars =
+      openDisplayCount % 2 === 1 ||
+      /\$\$\s*$/.test(beforeText) ||
+      /(?<!\$)\$\s*$/.test(beforeText);
 
-    if (prefixMatch) {
-      replaceStart = beginIndex - prefixMatch[0].length;
-      fullMathBlock = `$$\n${prefixMatch[0]}${reconstructedEnv}\n$$`;
-    } else {
-      fullMathBlock = `$$\n${reconstructedEnv}\n$$`;
-    }
-
-    const isInsideDollars = beforeText.endsWith('$') || beforeText.endsWith('$$');
     if (isInsideDollars) {
       str = str.slice(0, beginIndex) + reconstructedEnv + str.slice(beginIndex + envFullLength);
       envRegex.lastIndex = beginIndex + reconstructedEnv.length;
     } else {
+      const prefixMatch = /(?:[a-zA-Z]\s*\([^)]*\)|[a-zA-Z])\s*=\s*$/.exec(beforeText);
+      let replaceStart = beginIndex;
+      let fullMathBlock = '';
+
+      if (prefixMatch) {
+        replaceStart = beginIndex - prefixMatch[0].length;
+        fullMathBlock = `$$\n${prefixMatch[0]}${reconstructedEnv}\n$$`;
+      } else {
+        fullMathBlock = `$$\n${reconstructedEnv}\n$$`;
+      }
+
       str = str.slice(0, replaceStart) + fullMathBlock + str.slice(beginIndex + envFullLength);
       envRegex.lastIndex = replaceStart + fullMathBlock.length;
     }
