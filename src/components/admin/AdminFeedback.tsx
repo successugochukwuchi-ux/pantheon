@@ -12,6 +12,11 @@ import {
   onSnapshot,
   orderBy 
 } from 'firebase/firestore';
+import {
+  subscribeProxiedResource,
+  notifyProxiedMutation,
+  ProxyBackendUnavailableError,
+} from '../../lib/adminProxyClient';
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '../ui/card';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
@@ -94,45 +99,68 @@ export function AdminFeedback() {
   const isLevel5 = profile?.level === '5' || profile?.email === 'successugochukwuchi@gmail.com' || user?.email === 'successugochukwuchi@gmail.com';
   const adminUni = profile?.At || 'futo';
 
-  // Fetch feedback scoped to the university for Level 4 admins, or all for Level 5
+  // Fetch feedback scoped to the university for Level 4 admins, or all for Level 5 via Render proxy + SSE
   useEffect(() => {
     if (!user) return;
     setLoading(true);
+    let cancelled = false;
+    let activeUnsub: () => void = () => {};
 
-    try {
-      let q;
-      if (isLevel5) {
-        // Level 5 can see everything or all feedback
-        q = query(collection(db, 'feedback'));
-      } else {
-        // Level 4 Admin: Scoped strictly to their university
-        q = query(
-          collection(db, 'feedback'),
-          where('At', '==', adminUni)
-        );
+    const startDirectListener = () => {
+      if (cancelled) return;
+      activeUnsub();
+      try {
+        const q = isLevel5
+          ? query(collection(db, 'feedback'))
+          : query(collection(db, 'feedback'), where('At', '==', adminUni));
+
+        activeUnsub = onSnapshot(q, (snapshot) => {
+          const items = snapshot.docs.map(d => ({
+            id: d.id,
+            ...d.data()
+          })) as FeedbackItem[];
+          items.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+          setFeedbackList(items);
+          setLoading(false);
+        }, (err) => {
+          console.error("Error subscribing to admin feedback:", err);
+          toast.error("Failed to load feedback messages");
+          setLoading(false);
+        });
+      } catch (err) {
+        console.error("Failed to initialize admin feedback listener:", err);
+        setLoading(false);
       }
+    };
 
-      const unsubscribe = onSnapshot(q, (snapshot) => {
-        const items = snapshot.docs.map(doc => ({
-          id: doc.id,
-          ...doc.data()
-        })) as FeedbackItem[];
-        
-        // Sort newest first
-        items.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-        setFeedbackList(items);
+    activeUnsub = subscribeProxiedResource<FeedbackItem[]>(
+      user,
+      'feedback',
+      (items) => {
+        if (cancelled) return;
+        const sorted = [...(Array.isArray(items) ? items : [])].sort(
+          (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
+        setFeedbackList(sorted);
         setLoading(false);
-      }, (err) => {
-        console.error("Error subscribing to admin feedback:", err);
-        toast.error("Failed to load feedback messages");
-        setLoading(false);
-      });
+      },
+      {
+        onError: (err) => {
+          if (err instanceof ProxyBackendUnavailableError) {
+            startDirectListener();
+          } else {
+            console.error("Error loading proxied feedback:", err);
+            toast.error("Failed to load feedback messages");
+            setLoading(false);
+          }
+        },
+      }
+    );
 
-      return () => unsubscribe();
-    } catch (err) {
-      console.error("Failed to initialize admin feedback listener:", err);
-      setLoading(false);
-    }
+    return () => {
+      cancelled = true;
+      activeUnsub();
+    };
   }, [user, isLevel5, adminUni]);
 
   // Push Feedback to Level 5 Overseer
@@ -143,14 +171,20 @@ export function AdminFeedback() {
 
     try {
       const feedbackRef = doc(db, 'feedback', selectedFeedback.id);
-      await updateDoc(feedbackRef, {
+      const pushPayload = {
         pushedToLevel5: true,
         status: 'pushed_to_level5',
         pushedAt: new Date().toISOString(),
         pushedBy: profile?.username || profile?.email || user?.uid,
         pushedByAdminLevel: profile?.level || '4',
         ...(escalateNote.trim() ? { escalationNote: escalateNote.trim() } : {})
-      });
+      };
+      await updateDoc(feedbackRef, pushPayload);
+      if (user) {
+        void notifyProxiedMutation(user, [
+          { key: 'feedback', op: 'upsert', docId: selectedFeedback.id, docData: { ...selectedFeedback, ...pushPayload } }
+        ]);
+      }
 
       toast.success("Feedback successfully pushed to Level 5 Overseers!", { id: toastId });
       setEscalateModalOpen(false);
@@ -183,6 +217,11 @@ export function AdminFeedback() {
       }
 
       await updateDoc(feedbackRef, updatePayload);
+      if (user) {
+        void notifyProxiedMutation(user, [
+          { key: 'feedback', op: 'upsert', docId: selectedFeedback.id, docData: { ...selectedFeedback, ...updatePayload } }
+        ]);
+      }
 
       toast.success("Feedback updated and response recorded!", { id: toastId });
       setResponseModalOpen(false);
@@ -204,6 +243,9 @@ export function AdminFeedback() {
 
     try {
       await deleteDoc(doc(db, 'feedback', deleteConfirmItem.id));
+      if (user) {
+        void notifyProxiedMutation(user, [{ key: 'feedback', op: 'remove', docId: deleteConfirmItem.id }]);
+      }
       toast.success("Feedback deleted successfully", { id: toastId });
       setDeleteConfirmItem(null);
     } catch (error: any) {

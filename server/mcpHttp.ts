@@ -12,6 +12,7 @@ import { takanoStore } from './takanoStore.js';
 import { healNoteWithHermesModel, invalidateHermesConfigCache } from './hermesNoteHealer.js';
 import { ensureScopeFeedsSyncedForAdmin } from './mcpFeedSync.js';
 import { mountMcpOAuthRoutes, resolvePublicOrigin } from './mcpOAuth.js';
+import { adminReadProxy } from './adminReadProxy.js';
 
 const DEFAULT_RENDER_BACKEND_URL = 'https://colearn-backend-tzo9.onrender.com';
 
@@ -54,7 +55,7 @@ function extractBearerToken(req: Request): string {
   return '';
 }
 
-function resolveRequestOriginRestriction(req: Request, res: Response): boolean {
+export function resolveRequestOriginRestriction(req: Request, res: Response): boolean {
   const origin = req.headers.origin;
   if (!origin) return true; // Non-browser MCP clients (Claude Desktop, Cursor, curl) have no Origin header
   const allowedOrigins = new Set<string>();
@@ -206,6 +207,7 @@ export function mountMcpRoutes(app: Express): void {
             }
           : {}),
         readStats: mcpStore.getReadStats(),
+        proxyMetrics: adminReadProxy.getMetrics(),
         activeHttpSessionsCount: getInFlightCount(),
       });
     } catch (err: any) {
@@ -261,6 +263,13 @@ export function mountMcpRoutes(app: Express): void {
         createdAt: generated.tokenRecord.createdAt,
       });
 
+      void adminReadProxy.notifyMutation({
+        key: 'mcp_tokens',
+        op: 'upsert',
+        docId: generated.tokenRecord.tokenId,
+        docData: generated.tokenRecord,
+      });
+
       return res.json({
         success: true,
         rawToken: generated.rawToken,
@@ -293,6 +302,13 @@ export function mountMcpRoutes(app: Express): void {
         createdAt: new Date().toISOString(),
       });
 
+      void adminReadProxy.notifyMutation({
+        key: 'mcp_tokens',
+        op: 'upsert',
+        docId: tokenId,
+        docData: { isRevoked: true, revokedAt: new Date().toISOString(), revokedBy: admin.uid },
+      });
+
       return res.json({ success: true, closedSessions: closedCount });
     } catch (err: any) {
       return res.status(401).json({ success: false, error: err?.message || 'Unauthorized' });
@@ -309,7 +325,11 @@ export function mountMcpRoutes(app: Express): void {
       if (resetAuthCache) {
         invalidateMcpTokenAuthCache();
       }
-      return res.json({ success: true, readStats: mcpStore.getReadStats() });
+      return res.json({
+        success: true,
+        readStats: mcpStore.getReadStats(),
+        proxyMetrics: adminReadProxy.getMetrics(),
+      });
     } catch (err: any) {
       return res.status(401).json({ success: false, error: err?.message || 'Unauthorized' });
     }

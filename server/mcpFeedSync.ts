@@ -558,15 +558,9 @@ export async function ensureScopeFeedsSyncedForAdmin(
     const anyFeedNeedsInitialBackfill =
       homeFeed.createdNow ||
       Array.from(existingFeedsByCampus.values()).some((f) => !f.lastBackfilledAt);
-    const oldestBackfillMs = Array.from(existingFeedsByCampus.values()).reduce((min, f) => {
-      const t = f.lastBackfilledAt ? Date.parse(String(f.lastBackfilledAt)) : 0;
-      return Math.min(min, Number.isFinite(t) ? t : 0);
-    }, Infinity);
 
-    const shouldRunBackfill =
-      Boolean(options?.forceBackfill) ||
-      anyFeedNeedsInitialBackfill ||
-      (nowMs - lastMemorySync > freshnessMs && nowMs - oldestBackfillMs > freshnessMs);
+    // Only run full proposal scan on initial setup or explicit admin forceBackfill
+    const shouldRunBackfill = Boolean(options?.forceBackfill) || anyFeedNeedsInitialBackfill;
 
     let backfilledProposalsCount = 0;
 
@@ -623,7 +617,14 @@ export async function ensureScopeFeedsSyncedForAdmin(
     }
 
     let updatedTokenVerifiersCount = 0;
-    if (!options?.skipTokenBackfill) {
+    const shouldCheckTokens =
+      !options?.skipTokenBackfill &&
+      (Boolean(options?.forceBackfill) ||
+        Boolean(options?.newlyMintedTokenHash) ||
+        nowMs - lastMemorySync > freshnessMs);
+
+    if (shouldCheckTokens) {
+      recentFeedSyncAtByScope.set(scopeKey, nowMs);
       const tokens = await firestoreRestRunQuery(
         'mcp_tokens',
         idToken,

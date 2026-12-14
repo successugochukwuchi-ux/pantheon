@@ -7,10 +7,16 @@ import { Smartphone, Search, Trash2, ShieldAlert } from 'lucide-react';
 import { collection, query, where, getDocs, updateDoc, doc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
+import {
+  lookupProxiedUser,
+  notifyProxiedMutation,
+  ProxyAccessDeniedError,
+  ProxyBackendUnavailableError,
+} from '../lib/adminProxyClient';
 import { toast } from 'sonner';
 
 export default function AdminDevices() {
-  const { systemConfig } = useAuth();
+  const { user, systemConfig } = useAuth();
   const [emailOrStudentId, setEmailOrStudentId] = useState('');
   const [loading, setLoading] = useState(false);
   const [userDoc, setUserDoc] = useState<any>(null);
@@ -41,19 +47,53 @@ export default function AdminDevices() {
     setUserDoc(null);
     setConfirmingDeviceId(null);
     try {
-      let q = query(collection(db, 'users'), where('email', '==', emailOrStudentId.trim()));
-      let snapshot = await getDocs(q);
-      
-      if (snapshot.empty) {
-        q = query(collection(db, 'users'), where('studentId', '==', emailOrStudentId.trim()));
-        snapshot = await getDocs(q);
+      const searchVal = emailOrStudentId.trim();
+      let resolved: any = null;
+
+      if (user) {
+        try {
+          if (searchVal.includes('@')) {
+            resolved = await lookupProxiedUser(user, { email: searchVal });
+          } else {
+            resolved = await lookupProxiedUser(user, { studentId: searchVal });
+            if (!resolved) {
+              resolved = await lookupProxiedUser(user, { email: searchVal });
+            }
+          }
+        } catch (proxyErr: any) {
+          if (proxyErr instanceof ProxyAccessDeniedError) {
+            toast.error(proxyErr.message || 'User is outside your campus scope');
+            return;
+          }
+          if (!(proxyErr instanceof ProxyBackendUnavailableError)) throw proxyErr;
+          let q = query(collection(db, 'users'), where('email', '==', searchVal));
+          let snapshot = await getDocs(q);
+          if (snapshot.empty) {
+            q = query(collection(db, 'users'), where('studentId', '==', searchVal));
+            snapshot = await getDocs(q);
+          }
+          if (!snapshot.empty) {
+            const docSnap = snapshot.docs[0];
+            resolved = { id: docSnap.id, ...docSnap.data() };
+          }
+        }
+      } else {
+        let q = query(collection(db, 'users'), where('email', '==', searchVal));
+        let snapshot = await getDocs(q);
+        if (snapshot.empty) {
+          q = query(collection(db, 'users'), where('studentId', '==', searchVal));
+          snapshot = await getDocs(q);
+        }
+        if (!snapshot.empty) {
+          const docSnap = snapshot.docs[0];
+          resolved = { id: docSnap.id, ...docSnap.data() };
+        }
       }
-      
-      if (snapshot.empty) {
+
+      if (!resolved) {
         toast.error("User not found");
       } else {
-        const docSnap = snapshot.docs[0];
-        setUserDoc({ id: docSnap.id, ...docSnap.data() });
+        setUserDoc(resolved);
       }
     } catch (err) {
       console.error(err);
@@ -72,7 +112,11 @@ export default function AdminDevices() {
       await updateDoc(doc(db, 'users', userDoc.id), {
         devices: updatedDevices
       });
-      setUserDoc({ ...userDoc, devices: updatedDevices });
+      const updatedUser = { ...userDoc, devices: updatedDevices };
+      if (user) {
+        void notifyProxiedMutation(user, [{ key: 'users', op: 'upsert', docId: userDoc.id, docData: updatedUser }]);
+      }
+      setUserDoc(updatedUser);
       toast.success("Device disconnected successfully");
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `users/${userDoc.id}`);

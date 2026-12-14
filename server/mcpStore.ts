@@ -15,6 +15,8 @@ import {
   serverTimestamp,
 } from 'firebase/firestore';
 import { serverDb, ensureServerFirestoreAuth as ensureFirebaseServerAuth } from './firebaseServer.js';
+import { getAdminAuth, markAdminAuthFailure } from './firebaseAdmin.js';
+import { adminReadProxy } from './adminReadProxy.js';
 import type {
   Course,
   Discipline,
@@ -140,6 +142,25 @@ export async function verifyFirebaseIdToken(
   const cleanToken = String(idToken || '').trim();
   if (!cleanToken) {
     throw new Error('Missing Firebase ID token.');
+  }
+
+  const adminAuth = getAdminAuth();
+  if (adminAuth) {
+    try {
+      const decoded = await adminAuth.verifyIdToken(cleanToken, false);
+      return {
+        uid: String(decoded.uid),
+        email: decoded.email ? String(decoded.email) : undefined,
+        emailVerified: Boolean(decoded.email_verified),
+      };
+    } catch (err: any) {
+      markAdminAuthFailure(err);
+      const code = String(err?.code || '');
+      if (code.startsWith('auth/id-token-expired') || code.startsWith('auth/argument-error')) {
+        throw new Error(err?.message || 'Invalid or expired Firebase ID token.');
+      }
+      // Fall through to Identity Toolkit REST if Admin Auth cannot run cleanly
+    }
   }
 
   const config = getFirebaseWebConfig();
@@ -526,6 +547,11 @@ export class McpFirestoreStore {
 
   async listAllCourses(): Promise<Course[]> {
     const now = Date.now();
+    const proxyWarm = adminReadProxy.getWarmAllCollection('courses');
+    if (proxyWarm) {
+      this.recordCacheHit(Math.max(1, proxyWarm.length));
+      return proxyWarm as Course[];
+    }
     if (this.coursesCache && this.coursesCache.expiresAt > now) {
       this.recordCacheHit(Math.max(1, this.coursesCache.value.length));
       return this.coursesCache.value;
@@ -540,6 +566,7 @@ export class McpFirestoreStore {
       for (const c of list) {
         this.courseByIdCache.set(c.id, { value: c, expiresAt: exp });
       }
+      adminReadProxy.seedFallbackCollection('courses', 'ALL', list);
       return list;
     });
   }
@@ -558,6 +585,12 @@ export class McpFirestoreStore {
 
   private async getCourseByIdCached(courseId: string): Promise<Course | null> {
     const now = Date.now();
+    const proxyWarm = adminReadProxy.getWarmAllCollection('courses');
+    if (proxyWarm) {
+      const hit = (proxyWarm as Course[]).find((c) => c.id === courseId) || null;
+      this.recordCacheHit(1);
+      return hit;
+    }
     if (this.coursesCache && this.coursesCache.expiresAt > now) {
       const hit = this.coursesCache.value.find((c) => c.id === courseId) || null;
       this.recordCacheHit(1);
@@ -596,6 +629,11 @@ export class McpFirestoreStore {
 
   async listDisciplines(): Promise<Discipline[]> {
     const now = Date.now();
+    const proxyWarm = adminReadProxy.getWarmAllCollection('disciplines');
+    if (proxyWarm) {
+      this.recordCacheHit(Math.max(1, proxyWarm.length));
+      return proxyWarm as Discipline[];
+    }
     if (this.disciplinesCache && this.disciplinesCache.expiresAt > now) {
       this.recordCacheHit(Math.max(1, this.disciplinesCache.value.length));
       return this.disciplinesCache.value;
@@ -609,12 +647,18 @@ export class McpFirestoreStore {
         value: list,
         expiresAt: Date.now() + DISCIPLINES_CACHE_TTL_MS,
       };
+      adminReadProxy.seedFallbackCollection('disciplines', 'ALL', list);
       return list;
     });
   }
 
   async listAllNotes(): Promise<Note[]> {
     const now = Date.now();
+    const proxyWarm = adminReadProxy.getWarmAllCollection('notes');
+    if (proxyWarm) {
+      this.recordCacheHit(Math.max(1, proxyWarm.length));
+      return proxyWarm as Note[];
+    }
     if (this.notesCache && this.notesCache.expiresAt > now) {
       this.recordCacheHit(Math.max(1, this.notesCache.value.length));
       return this.notesCache.value;
@@ -625,12 +669,19 @@ export class McpFirestoreStore {
       const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as Note));
       this.recordLiveReads(list.length || 1);
       this.notesCache = { value: list, expiresAt: Date.now() + NOTES_CACHE_TTL_MS };
+      adminReadProxy.seedFallbackCollection('notes', 'ALL', list);
       return list;
     });
   }
 
   async listNotesForCourse(courseId: string): Promise<Note[]> {
     const now = Date.now();
+    const proxyWarm = adminReadProxy.getWarmAllCollection('notes');
+    if (proxyWarm) {
+      const filtered = (proxyWarm as Note[]).filter((n) => n.courseId === courseId);
+      this.recordCacheHit(Math.max(1, filtered.length));
+      return filtered;
+    }
     if (this.notesCache && this.notesCache.expiresAt > now) {
       const filtered = this.notesCache.value.filter((n) => n.courseId === courseId);
       this.recordCacheHit(Math.max(1, filtered.length));
@@ -659,14 +710,21 @@ export class McpFirestoreStore {
     ctx: McpSessionContext,
     noteId: string
   ): Promise<{ note: Note; course: Course | null; effectiveCampus: string }> {
-    // Always fetch live single note doc (1 read) so baseHash optimistic locking is exact
-    await ensureServerFirestoreAuth();
-    const snap = await getDoc(doc(serverDb, 'notes', noteId));
-    this.recordLiveReads(1);
-    if (!snap.exists()) {
-      throw new Error(`Note "${noteId}" not found.`);
+    let note: Note | null = null;
+    const proxyWarm = adminReadProxy.getWarmAllCollection('notes');
+    if (proxyWarm) {
+      note = (proxyWarm as Note[]).find((n) => n.id === noteId) || null;
+      if (note) this.recordCacheHit(1);
     }
-    const note = { id: snap.id, ...snap.data() } as Note;
+    if (!note) {
+      await ensureServerFirestoreAuth();
+      const snap = await getDoc(doc(serverDb, 'notes', noteId));
+      this.recordLiveReads(1);
+      if (!snap.exists()) {
+        throw new Error(`Note "${noteId}" not found.`);
+      }
+      note = { id: snap.id, ...snap.data() } as Note;
+    }
     const course = note.courseId ? await this.getCourseByIdCached(note.courseId) : null;
     const effectiveCampus = normalizeCampus(note.At || course?.At);
     if (!ctx.isOverseer && effectiveCampus !== ctx.scopedCampus) {
@@ -687,6 +745,11 @@ export class McpFirestoreStore {
 
   async listAllQuestionSheets(): Promise<QuestionSheet[]> {
     const now = Date.now();
+    const proxyWarm = adminReadProxy.getWarmAllCollection('questionSheets');
+    if (proxyWarm) {
+      this.recordCacheHit(Math.max(1, proxyWarm.length));
+      return proxyWarm as QuestionSheet[];
+    }
     if (this.sheetsCache && this.sheetsCache.expiresAt > now) {
       this.recordCacheHit(Math.max(1, this.sheetsCache.value.length));
       return this.sheetsCache.value;
@@ -697,6 +760,7 @@ export class McpFirestoreStore {
       const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as QuestionSheet));
       this.recordLiveReads(list.length || 1);
       this.sheetsCache = { value: list, expiresAt: Date.now() + SHEETS_CACHE_TTL_MS };
+      adminReadProxy.seedFallbackCollection('questionSheets', 'ALL', list);
       return list;
     });
   }
@@ -886,6 +950,12 @@ export class McpFirestoreStore {
     );
 
     this.invalidateProposalsCache(targetCampus);
+    void adminReadProxy.notifyMutation({
+      key: 'mcp_proposals',
+      op: 'upsert',
+      docId: proposalRef.id,
+      docData: mirrorPayload,
+    });
     return proposalRef.id;
   }
 
@@ -901,16 +971,30 @@ export class McpFirestoreStore {
 
     let found: McpProposal | null = null;
 
+    // 0. Check shared Admin Read-Proxy warm store first (0 reads)
+    const proxyProposals = adminReadProxy.getWarmScopedProposals(
+      ctx.isOverseer ? null : ctx.scopedCampus
+    );
+    if (proxyProposals) {
+      const hit = proxyProposals.find((p) => p.id === cleanId) as McpProposal | undefined;
+      if (hit && (ctx.isOverseer || normalizeCampus(hit.At) === ctx.scopedCampus)) {
+        found = hit;
+        this.recordCacheHit(1);
+      }
+    }
+
     // 1. Check warm proposal cache first to save reads
     const now = Date.now();
-    for (const entry of this.proposalsCache.values()) {
-      if (entry.expiresAt <= now) continue;
-      const hit = entry.value.find((p) => p.id === cleanId);
-      if (hit) {
-        if (ctx.isOverseer || normalizeCampus(hit.At) === ctx.scopedCampus) {
-          found = hit;
-          this.recordCacheHit(1);
-          break;
+    if (!found) {
+      for (const entry of this.proposalsCache.values()) {
+        if (entry.expiresAt <= now) continue;
+        const hit = entry.value.find((p) => p.id === cleanId);
+        if (hit) {
+          if (ctx.isOverseer || normalizeCampus(hit.At) === ctx.scopedCampus) {
+            found = hit;
+            this.recordCacheHit(1);
+            break;
+          }
         }
       }
     }
@@ -963,6 +1047,12 @@ export class McpFirestoreStore {
     requestedUniversity?: string
   ): Promise<McpProposal[]> {
     const { hashes, targetCampusFilter } = this.resolveReadableFeedHashes(ctx, requestedUniversity);
+    const proxyWarm = adminReadProxy.getWarmScopedProposals(targetCampusFilter);
+    if (proxyWarm && proxyWarm.length > 0) {
+      this.recordCacheHit(Math.max(1, proxyWarm.length));
+      return proxyWarm as McpProposal[];
+    }
+
     const scopePrefix = ctx.isOverseer
       ? targetCampusFilter
         ? `overseer:${targetCampusFilter}`
@@ -1298,6 +1388,12 @@ export class McpFirestoreStore {
       )
     );
     this.invalidateProposalsCache(targetCampus);
+    void adminReadProxy.notifyMutation({
+      key: 'mcp_proposals',
+      op: 'upsert',
+      docId: proposalId,
+      docData: mirrorDocPayload,
+    });
   }
 
   async deletePendingStagingProposal(
@@ -1346,12 +1442,23 @@ export class McpFirestoreStore {
       )
     );
     this.invalidateProposalsCache(targetCampus);
+    void adminReadProxy.notifyMutation({
+      key: 'mcp_proposals',
+      op: 'remove',
+      docId: cleanId,
+    });
   }
 
   async appendAuditLog(entry: Omit<McpAuditLog, 'id'>): Promise<void> {
     try {
       await ensureServerFirestoreAuth();
-      await addDoc(collection(serverDb, 'mcp_audit_logs'), entry);
+      const added = await addDoc(collection(serverDb, 'mcp_audit_logs'), entry);
+      void adminReadProxy.notifyMutation({
+        key: 'mcp_audit_logs',
+        op: 'upsert',
+        docId: added.id,
+        docData: { id: added.id, ...entry },
+      });
     } catch (err: any) {
       console.warn('[MCPAuditLog] Could not persist audit log:', err?.message || err);
     }

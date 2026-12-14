@@ -2,6 +2,15 @@ import React, { useState, useEffect, useRef } from 'react';
 import { collection, query, where, getDocs, doc, updateDoc, setDoc, addDoc, getDoc, orderBy } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
+import {
+  bootstrapAdminResources,
+  fetchProxiedResource,
+  fetchProxiedVideoQuestions,
+  lookupProxiedUser,
+  notifyProxiedMutation,
+  ProxyAccessDeniedError,
+  ProxyBackendUnavailableError,
+} from '../lib/adminProxyClient';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
@@ -267,6 +276,9 @@ export default function OverseerControl() {
         },
         { merge: true }
       );
+      if (user) {
+        void notifyProxiedMutation(user, [{ key: 'system:config', op: 'invalidate' }]);
+      }
       setStudentDeviceLimit(parsedLimit);
       toast.success(`Student device limit updated to ${parsedLimit} ${parsedLimit === 1 ? 'device' : 'devices'} per semester.`);
     } catch (err: any) {
@@ -299,6 +311,9 @@ export default function OverseerControl() {
         },
         { merge: true }
       );
+      if (user) {
+        void notifyProxiedMutation(user, [{ key: 'system:config', op: 'invalidate' }]);
+      }
       setReferralThreshold(parsedThreshold);
       toast.success(`Referral threshold updated: ${parsedThreshold} activated ${parsedThreshold === 1 ? 'referral' : 'referrals'} required for Level 2.`);
     } catch (err: any) {
@@ -332,6 +347,9 @@ export default function OverseerControl() {
         updateData,
         { merge: true }
       );
+      if (user) {
+        void notifyProxiedMutation(user, [{ key: 'system:webrtc', op: 'invalidate' }]);
+      }
       if (turnPassword.trim()) {
         setTurnHasSavedPassword(true);
         setTurnPassword('');
@@ -433,6 +451,9 @@ export default function OverseerControl() {
 
       await setDoc(doc(db, 'system', 'takano_pay'), payload, { merge: true });
       await TakanoPayService.saveConfig(payload).catch(() => {});
+      if (user) {
+        void notifyProxiedMutation(user, [{ key: 'system:takano_pay', op: 'invalidate' }]);
+      }
 
       if (cleanedImapPass) {
         setTakanoHasImapPassword(true);
@@ -487,88 +508,123 @@ export default function OverseerControl() {
     }
   };
 
-  // Fetch initial data
-  const fetchData = async () => {
+  const applyOverseerConfigState = (configData: any, tData: any, wData: any) => {
+    if (configData) {
+      setStandardPrice(configData.standardPrice ?? 1000);
+      setPlusPrice(configData.plusPrice ?? 2000);
+      setBulkStandardPrice(configData.bulkStandardPrice ?? configData.standardWholesalePrice ?? 800);
+      setBulkPlusPrice(configData.bulkPlusPrice ?? configData.plusWholesalePrice ?? 1500);
+      setVendorCommissionPercentage(configData.vendorCommissionPercentage ?? 15);
+      const parsedLimit = Number(configData.deviceLimit);
+      setStudentDeviceLimit(Number.isFinite(parsedLimit) && parsedLimit >= 1 ? Math.floor(parsedLimit) : 2);
+      const parsedReferralThreshold = Number(configData.referralThresholdForLevel2);
+      setReferralThreshold(Number.isFinite(parsedReferralThreshold) && parsedReferralThreshold >= 1 ? Math.floor(parsedReferralThreshold) : 5);
+    }
+    if (tData) {
+      if (tData.bankName) setTakanoBankName(tData.bankName);
+      if (tData.accountNumber) setTakanoAccountNumber(tData.accountNumber);
+      if (tData.accountName) setTakanoAccountName(tData.accountName);
+      if (tData.imapHost) setTakanoImapHost(tData.imapHost);
+      if (tData.imapPort) setTakanoImapPort(tData.imapPort);
+      if (tData.imapUser) setTakanoImapUser(tData.imapUser);
+      if (tData.imapPassword) setTakanoHasImapPassword(true);
+      if (tData.targetSender) setTakanoTargetSender(tData.targetSender);
+      if (tData.llmBaseUrl) setTakanoLlmBaseUrl(tData.llmBaseUrl);
+      if (tData.llmApiKey) setTakanoHasLlmApiKey(true);
+      if (tData.llmModel) setTakanoLlmModel(tData.llmModel);
+      if (tData.renderBackendUrl) setTakanoRenderBackendUrl(tData.renderBackendUrl);
+      if (typeof tData.scannerEnabled === 'boolean') setTakanoScannerEnabled(tData.scannerEnabled);
+    }
+    if (wData) {
+      if (typeof wData.enabled === 'boolean') setTurnEnabled(wData.enabled);
+      if (wData.turnUrl) setTurnUrl(wData.turnUrl);
+      if (wData.username) setTurnUsername(wData.username);
+      if (wData.password) setTurnHasSavedPassword(true);
+    }
+  };
+
+  // Fetch initial data via Render proxy bootstrap (1 HTTP call, 0 redundant Firestore reads)
+  const fetchData = async (forceRefresh = false) => {
     try {
-      // Fetch Universities
+      if (user) {
+        try {
+          const resMap = await bootstrapAdminResources(
+            user,
+            [
+              'universities',
+              'disciplines',
+              'system:config',
+              'system:takano_pay',
+              'system:webrtc',
+              'priceHistory',
+              'users_screenshot',
+            ],
+            { refresh: forceRefresh, bypassBrowserCache: forceRefresh }
+          );
+          const uniList = (Array.isArray(resMap.universities) ? resMap.universities : []) as UniversityItem[];
+          setUniversities(uniList);
+          if (uniList.length > 0 && !revUni) {
+            setRevUni(uniList[0].id);
+          }
+          const discList = (Array.isArray(resMap.disciplines) ? resMap.disciplines : []) as DisciplineItem[];
+          setDisciplines(discList);
+          applyOverseerConfigState(resMap['system:config'], resMap['system:takano_pay'], resMap['system:webrtc']);
+          const historyList = (Array.isArray(resMap.priceHistory) ? resMap.priceHistory : []) as PriceHistoryRecord[];
+          setPriceHistory(historyList);
+          setScreenshotAllowedUsers(Array.isArray(resMap.users_screenshot) ? resMap.users_screenshot : []);
+          return;
+        } catch (proxyErr) {
+          if (!(proxyErr instanceof ProxyBackendUnavailableError)) throw proxyErr;
+        }
+      }
+
+      // Fallback when backend proxy is unavailable
       const uniSnap = await getDocs(collection(db, 'universities'));
       const uniList = uniSnap.docs.map(d => ({ id: d.id, ...d.data() } as UniversityItem));
       setUniversities(uniList);
-      if (uniList.length > 0) {
+      if (uniList.length > 0 && !revUni) {
         setRevUni(uniList[0].id);
       }
 
-      // Fetch Disciplines
       const discSnap = await getDocs(collection(db, 'disciplines'));
       const discList = discSnap.docs.map(d => ({ id: d.id, ...d.data() } as DisciplineItem));
       setDisciplines(discList);
 
-      // Fetch Pricing & System Policy Config
-      const configDoc = await getDoc(doc(db, 'system', 'config'));
-      if (configDoc.exists()) {
-        const data = configDoc.data();
-        setStandardPrice(data.standardPrice ?? 1000);
-        setPlusPrice(data.plusPrice ?? 2000);
-        setBulkStandardPrice(data.bulkStandardPrice ?? data.standardWholesalePrice ?? 800);
-        setBulkPlusPrice(data.bulkPlusPrice ?? data.plusWholesalePrice ?? 1500);
-        setVendorCommissionPercentage(data.vendorCommissionPercentage ?? 15);
-        const parsedLimit = Number(data.deviceLimit);
-        setStudentDeviceLimit(Number.isFinite(parsedLimit) && parsedLimit >= 1 ? Math.floor(parsedLimit) : 2);
-        const parsedReferralThreshold = Number(data.referralThresholdForLevel2);
-        setReferralThreshold(Number.isFinite(parsedReferralThreshold) && parsedReferralThreshold >= 1 ? Math.floor(parsedReferralThreshold) : 5);
-      }
+      const [configDoc, takanoDoc, webrtcDoc] = await Promise.all([
+        getDoc(doc(db, 'system', 'config')),
+        getDoc(doc(db, 'system', 'takano_pay')).catch(() => null),
+        getDoc(doc(db, 'system', 'webrtc')).catch(() => null),
+      ]);
+      applyOverseerConfigState(
+        configDoc.exists() ? configDoc.data() : null,
+        takanoDoc && takanoDoc.exists() ? takanoDoc.data() : null,
+        webrtcDoc && webrtcDoc.exists() ? webrtcDoc.data() : null
+      );
 
-      // Fetch Takano Pay Config
-      try {
-        const takanoDoc = await getDoc(doc(db, 'system', 'takano_pay'));
-        if (takanoDoc.exists()) {
-          const tData = takanoDoc.data();
-          if (tData.bankName) setTakanoBankName(tData.bankName);
-          if (tData.accountNumber) setTakanoAccountNumber(tData.accountNumber);
-          if (tData.accountName) setTakanoAccountName(tData.accountName);
-          if (tData.imapHost) setTakanoImapHost(tData.imapHost);
-          if (tData.imapPort) setTakanoImapPort(tData.imapPort);
-          if (tData.imapUser) setTakanoImapUser(tData.imapUser);
-          if (tData.imapPassword) setTakanoHasImapPassword(true);
-          if (tData.targetSender) setTakanoTargetSender(tData.targetSender);
-          if (tData.llmBaseUrl) setTakanoLlmBaseUrl(tData.llmBaseUrl);
-          if (tData.llmApiKey) setTakanoHasLlmApiKey(true);
-          if (tData.llmModel) setTakanoLlmModel(tData.llmModel);
-          if (tData.renderBackendUrl) setTakanoRenderBackendUrl(tData.renderBackendUrl);
-          if (typeof tData.scannerEnabled === 'boolean') setTakanoScannerEnabled(tData.scannerEnabled);
-        }
-      } catch (tErr) {
-        console.warn("Could not fetch system/takano_pay:", tErr);
-      }
-
-      // Fetch WebRTC TURN Relay Config (system/webrtc)
-      try {
-        const webrtcDoc = await getDoc(doc(db, 'system', 'webrtc'));
-        if (webrtcDoc.exists()) {
-          const wData = webrtcDoc.data();
-          if (typeof wData.enabled === 'boolean') setTurnEnabled(wData.enabled);
-          if (wData.turnUrl) setTurnUrl(wData.turnUrl);
-          if (wData.username) setTurnUsername(wData.username);
-          if (wData.password) setTurnHasSavedPassword(true);
-        }
-      } catch (wErr) {
-        console.warn("Could not fetch system/webrtc:", wErr);
-      }
-
-      // Fetch Price History
       const historySnap = await getDocs(query(collection(db, 'priceHistory'), orderBy('updatedAt', 'desc')));
       const historyList = historySnap.docs.map(d => ({ id: d.id, ...d.data() } as PriceHistoryRecord));
       setPriceHistory(historyList);
 
-      // Fetch screenshot permitted users
-      fetchScreenshotUsers();
+      await fetchScreenshotUsers(forceRefresh);
     } catch (err) {
       console.error("Error loading overseer data:", err);
     }
   };
 
-  const fetchScreenshotUsers = async () => {
+  const fetchScreenshotUsers = async (forceRefresh = false) => {
     try {
+      if (user) {
+        try {
+          const list = await fetchProxiedResource<any[]>(user, 'users_screenshot', {
+            refresh: forceRefresh,
+            bypassBrowserCache: forceRefresh,
+          });
+          setScreenshotAllowedUsers(Array.isArray(list) ? list : []);
+          return;
+        } catch (proxyErr) {
+          if (!(proxyErr instanceof ProxyBackendUnavailableError)) throw proxyErr;
+        }
+      }
       const q = query(collection(db, 'users'), where('canTakeScreenshots', '==', true));
       const snap = await getDocs(q);
       const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
@@ -580,7 +636,7 @@ export default function OverseerControl() {
 
   useEffect(() => {
     fetchData();
-  }, []);
+  }, [user?.uid]);
 
   // 1. Elevate user to Level 4
   const handleElevate = async (e?: React.FormEvent) => {
@@ -589,17 +645,44 @@ export default function OverseerControl() {
 
     setElevateLoading(true);
     try {
-      const q = query(collection(db, 'users'), where('studentId', '==', elevateStudentId.trim()));
-      const snap = await getDocs(q);
+      const targetSid = elevateStudentId.trim();
+      let userData: any = null;
+      let targetUid = '';
 
-      if (snap.empty) {
+      if (user) {
+        try {
+          const proxied = await lookupProxiedUser(user, { studentId: targetSid });
+          if (proxied) {
+            targetUid = proxied.id;
+            userData = proxied;
+          }
+        } catch (proxyErr) {
+          if (proxyErr instanceof ProxyAccessDeniedError) {
+            toast.error(proxyErr.message);
+            return;
+          }
+          if (!(proxyErr instanceof ProxyBackendUnavailableError)) throw proxyErr;
+          const q = query(collection(db, 'users'), where('studentId', '==', targetSid));
+          const snap = await getDocs(q);
+          if (!snap.empty) {
+            targetUid = snap.docs[0].id;
+            userData = snap.docs[0].data();
+          }
+        }
+      } else {
+        const q = query(collection(db, 'users'), where('studentId', '==', targetSid));
+        const snap = await getDocs(q);
+        if (!snap.empty) {
+          targetUid = snap.docs[0].id;
+          userData = snap.docs[0].data();
+        }
+      }
+
+      if (!targetUid || !userData) {
         toast.error("User with this School ID / Student ID was not found!");
         setElevateLoading(false);
         return;
       }
-
-      const userDoc = snap.docs[0];
-      const userData = userDoc.data();
 
       if (userData.level === '4' || userData.level === '5') {
         toast.error(`User is already an Admin/Overseer (Level ${userData.level})`);
@@ -609,9 +692,14 @@ export default function OverseerControl() {
 
       const targetAt = userData.At || 'futo';
 
-      await updateDoc(doc(db, 'users', userDoc.id), {
+      await updateDoc(doc(db, 'users', targetUid), {
         level: '4'
       });
+      if (user) {
+        void notifyProxiedMutation(user, [
+          { key: 'users', op: 'upsert', docId: targetUid, docData: { ...userData, level: '4' } }
+        ]);
+      }
 
       toast.success(`Success! Elevated ${userData.username || 'User'} to Level 4 Admin for university: ${targetAt.toUpperCase()}`);
       setElevateStudentId('');
@@ -632,21 +720,53 @@ export default function OverseerControl() {
 
     setElevateLoading(true);
     try {
-      const q = query(collection(db, 'users'), where('studentId', '==', elevateStudentId.trim()));
-      const snap = await getDocs(q);
+      const targetSid = elevateStudentId.trim();
+      let userData: any = null;
+      let targetUid = '';
 
-      if (snap.empty) {
+      if (user) {
+        try {
+          const proxied = await lookupProxiedUser(user, { studentId: targetSid });
+          if (proxied) {
+            targetUid = proxied.id;
+            userData = proxied;
+          }
+        } catch (proxyErr) {
+          if (proxyErr instanceof ProxyAccessDeniedError) {
+            toast.error(proxyErr.message);
+            return;
+          }
+          if (!(proxyErr instanceof ProxyBackendUnavailableError)) throw proxyErr;
+          const q = query(collection(db, 'users'), where('studentId', '==', targetSid));
+          const snap = await getDocs(q);
+          if (!snap.empty) {
+            targetUid = snap.docs[0].id;
+            userData = snap.docs[0].data();
+          }
+        }
+      } else {
+        const q = query(collection(db, 'users'), where('studentId', '==', targetSid));
+        const snap = await getDocs(q);
+        if (!snap.empty) {
+          targetUid = snap.docs[0].id;
+          userData = snap.docs[0].data();
+        }
+      }
+
+      if (!targetUid || !userData) {
         toast.error("User with this School ID / Student ID was not found!");
         setElevateLoading(false);
         return;
       }
 
-      const userDoc = snap.docs[0];
-      const userData = userDoc.data();
-
-      await updateDoc(doc(db, 'users', userDoc.id), {
+      await updateDoc(doc(db, 'users', targetUid), {
         At: 'futo'
       });
+      if (user) {
+        void notifyProxiedMutation(user, [
+          { key: 'users', op: 'upsert', docId: targetUid, docData: { ...userData, At: 'futo' } }
+        ]);
+      }
 
       toast.success(`Success! Set university (At) to FUTO for user: ${userData.username || 'User'}`);
     } catch (err: any) {
@@ -669,6 +789,7 @@ export default function OverseerControl() {
       await updateDoc(doc(db, 'users', user.uid), {
         At: 'futo'
       });
+      void notifyProxiedMutation(user, [{ key: 'users', op: 'invalidate' }]);
       toast.success("Success! Set your own university (At) to FUTO. Please reload the panel to see changes.");
     } catch (err: any) {
       console.error("Error setting own At to FUTO:", err);
@@ -684,14 +805,49 @@ export default function OverseerControl() {
     const toastId = toast.loading("Starting database migration to FUTO...");
     try {
       const { deleteField, writeBatch } = await import('firebase/firestore');
+
+      let rawCourses: Array<Record<string, any>> = [];
+      let rawNotes: Array<Record<string, any>> = [];
+      let rawSheets: Array<Record<string, any>> = [];
+
+      if (user) {
+        try {
+          const resMap = await bootstrapAdminResources(
+            user,
+            ['courses', 'notes', 'questionSheets'],
+            { summaryNotes: false }
+          );
+          rawCourses = Array.isArray(resMap.courses) ? resMap.courses : [];
+          rawNotes = Array.isArray(resMap.notes) ? resMap.notes : [];
+          rawSheets = Array.isArray(resMap.questionSheets) ? resMap.questionSheets : [];
+        } catch (proxyErr) {
+          if (!(proxyErr instanceof ProxyBackendUnavailableError)) throw proxyErr;
+          const [coursesSnap, notesSnap, sheetsSnap] = await Promise.all([
+            getDocs(collection(db, 'courses')),
+            getDocs(collection(db, 'notes')),
+            getDocs(collection(db, 'questionSheets')),
+          ]);
+          rawCourses = coursesSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+          rawNotes = notesSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+          rawSheets = sheetsSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+        }
+      } else {
+        const [coursesSnap, notesSnap, sheetsSnap] = await Promise.all([
+          getDocs(collection(db, 'courses')),
+          getDocs(collection(db, 'notes')),
+          getDocs(collection(db, 'questionSheets')),
+        ]);
+        rawCourses = coursesSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+        rawNotes = notesSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+        rawSheets = sheetsSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+      }
       
       // 1. Migrate courses
-      const coursesSnap = await getDocs(collection(db, 'courses'));
       let coursesUpdated = 0;
       let courseBatch = writeBatch(db);
       let opCount = 0;
 
-      for (const courseDoc of coursesSnap.docs) {
+      for (const courseDoc of rawCourses) {
         courseBatch.update(doc(db, 'courses', courseDoc.id), {
           At: 'futo'
         });
@@ -709,14 +865,12 @@ export default function OverseerControl() {
       }
 
       // 2. Clean notes (remove At field)
-      const notesSnap = await getDocs(collection(db, 'notes'));
       let notesCleaned = 0;
       let notesBatch = writeBatch(db);
       opCount = 0;
 
-      for (const noteDoc of notesSnap.docs) {
-        const data = noteDoc.data();
-        if (data.At !== undefined) {
+      for (const noteDoc of rawNotes) {
+        if (noteDoc.At !== undefined) {
           notesBatch.update(doc(db, 'notes', noteDoc.id), {
             At: deleteField()
           });
@@ -735,14 +889,12 @@ export default function OverseerControl() {
       }
 
       // 3. Clean questionSheets (remove At field)
-      const sheetsSnap = await getDocs(collection(db, 'questionSheets'));
       let sheetsCleaned = 0;
       let sheetsBatch = writeBatch(db);
       opCount = 0;
 
-      for (const sheetDoc of sheetsSnap.docs) {
-        const data = sheetDoc.data();
-        if (data.At !== undefined) {
+      for (const sheetDoc of rawSheets) {
+        if (sheetDoc.At !== undefined) {
           sheetsBatch.update(doc(db, 'questionSheets', sheetDoc.id), {
             At: deleteField()
           });
@@ -758,6 +910,14 @@ export default function OverseerControl() {
       }
       if (opCount > 0) {
         await sheetsBatch.commit();
+      }
+
+      if (user) {
+        void notifyProxiedMutation(user, [
+          { key: 'courses', op: 'invalidate' },
+          { key: 'notes', op: 'invalidate' },
+          { key: 'questionSheets', op: 'invalidate' },
+        ]);
       }
 
       toast.success(
@@ -801,24 +961,39 @@ export default function OverseerControl() {
     try {
       const { writeBatch } = await import('firebase/firestore');
 
-      // 1. Fetch all question sheets
-      const sheetsSnap = await getDocs(collection(db, 'questionSheets'));
-      const totalSheets = sheetsSnap.docs.length;
-      
+      let rawSheets: Array<Record<string, any>> = [];
+      let rawQuestions: Array<Record<string, any>> = [];
+
+      if (user) {
+        try {
+          const resMap = await bootstrapAdminResources(user, ['questionSheets', 'questions']);
+          rawSheets = Array.isArray(resMap.questionSheets) ? resMap.questionSheets : [];
+          rawQuestions = Array.isArray(resMap.questions) ? resMap.questions : [];
+        } catch (proxyErr) {
+          if (!(proxyErr instanceof ProxyBackendUnavailableError)) throw proxyErr;
+          const sheetsSnap = await getDocs(collection(db, 'questionSheets'));
+          rawSheets = sheetsSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+          const questionsSnap = await getDocs(collection(db, 'questions'));
+          rawQuestions = questionsSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+        }
+      } else {
+        const sheetsSnap = await getDocs(collection(db, 'questionSheets'));
+        rawSheets = sheetsSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+        const questionsSnap = await getDocs(collection(db, 'questions'));
+        rawQuestions = questionsSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+      }
+
+      const totalSheets = rawSheets.length;
       setMergeStats(prev => ({
         ...prev,
         stage: 'Fetching Questions Collection',
         progressPercent: 20,
         totalSheets,
         currentStep: 2,
-        message: `Discovered ${totalSheets} question sheets. Reading questions collection from Firestore...`
+        message: `Discovered ${totalSheets} question sheets. Preparing questions consolidation...`
       }));
 
-      // 2. Fetch all questions
-      toast.loading(`Found ${totalSheets} sheets. Fetching questions collection...`, { id: toastId });
-      const questionsSnap = await getDocs(collection(db, 'questions'));
-      const totalQuestions = questionsSnap.docs.length;
-
+      const totalQuestions = rawQuestions.length;
       setMergeStats(prev => ({
         ...prev,
         stage: 'Mapping & Ordering Questions',
@@ -830,15 +1005,14 @@ export default function OverseerControl() {
 
       // 3. Map questions by sheetId
       const questionsBySheet = new Map<string, any[]>();
-      for (const qDoc of questionsSnap.docs) {
-        const qData = qDoc.data();
+      for (const qData of rawQuestions) {
         const sheetId = qData.sheetId;
         if (!sheetId) continue;
         if (!questionsBySheet.has(sheetId)) {
           questionsBySheet.set(sheetId, []);
         }
         questionsBySheet.get(sheetId)!.push({
-          id: qDoc.id,
+          id: qData.id,
           sheetId: sheetId,
           courseId: qData.courseId || '',
           text: qData.text || qData.q || qData.question || '',
@@ -867,14 +1041,13 @@ export default function OverseerControl() {
       let opCount = 0;
 
       for (let i = 0; i < totalSheets; i++) {
-        const sheetDoc = sheetsSnap.docs[i];
-        const existingData = sheetDoc.data();
-        const sheetQs = questionsBySheet.get(sheetDoc.id) || existingData.questions || [];
+        const existingData = rawSheets[i];
+        const sheetQs = questionsBySheet.get(existingData.id) || existingData.questions || [];
         
         // Sort questions by order ascending
         sheetQs.sort((a: any, b: any) => (a.order || 0) - (b.order || 0));
 
-        currentBatch.update(doc(db, 'questionSheets', sheetDoc.id), {
+        currentBatch.update(doc(db, 'questionSheets', existingData.id), {
           questions: sheetQs
         });
 
@@ -931,6 +1104,12 @@ export default function OverseerControl() {
         });
       } catch (e) {
         console.error("Failed to update lastAcademicUpdate timestamp:", e);
+      }
+      if (user) {
+        void notifyProxiedMutation(user, [
+          { key: 'questionSheets', op: 'invalidate' },
+          { key: 'system:config', op: 'invalidate' },
+        ]);
       }
 
       const completedTime = new Date().toLocaleTimeString();
@@ -1023,37 +1202,69 @@ export default function OverseerControl() {
     try {
       const { writeBatch } = await import('firebase/firestore');
 
-      // 0. Load Hermes Chat Configuration from Firestore if in AI mode
+      // 0. Load Hermes Chat Configuration + Notes + Questions via Render Proxy
       let hermesConfig: any = null;
-      if (healingEngine === 'hermes') {
+      let rawNotes: Array<Record<string, any>> = [];
+      let rawQuestions: Array<Record<string, any>> = [];
+
+      if (user) {
         try {
-          addLog("Connecting to Firebase to fetch Hermes AI Chat configuration (system/hermes)...");
-          const hermesSnap = await getDoc(doc(db, 'system', 'hermes'));
-          if (hermesSnap.exists()) {
-            hermesConfig = hermesSnap.data();
-            const prov = (hermesConfig.provider || 'gemini').toUpperCase();
-            const mod = hermesConfig.model || 'gemini-4-hydrogen';
-            setActiveModelName(`Hermes AI (${prov}: ${mod})`);
-            addLog(`[Hermes Engine] Loaded active configuration from Firebase: Provider=${prov}, Model=${mod}`);
-          } else {
-            setActiveModelName('Hermes AI (Server Gemini 4 Hydrogen)');
-            addLog("[Hermes Engine] No custom document at 'system/hermes'. Using server-side default Gemini 4 Hydrogen engine.");
+          addLog("Loading Hermes config, notes, and past questions from Render proxy cache...");
+          const resMap = await bootstrapAdminResources(
+            user,
+            ['system:hermes', 'notes', 'questions'],
+            { summaryNotes: false }
+          );
+          if (resMap['system:hermes']) hermesConfig = resMap['system:hermes'];
+          rawNotes = Array.isArray(resMap.notes) ? resMap.notes : [];
+          rawQuestions = Array.isArray(resMap.questions) ? resMap.questions : [];
+        } catch (proxyErr) {
+          if (!(proxyErr instanceof ProxyBackendUnavailableError)) throw proxyErr;
+          if (healingEngine === 'hermes') {
+            try {
+              const hermesSnap = await getDoc(doc(db, 'system', 'hermes'));
+              if (hermesSnap.exists()) hermesConfig = hermesSnap.data();
+            } catch {}
           }
-        } catch (confErr: any) {
-          addLog(`[Hermes Engine] Notice: Could not read 'system/hermes' (${confErr.message}), will use server fallback AI.`);
+          const [notesSnap, questionsSnap] = await Promise.all([
+            getDocs(collection(db, 'notes')),
+            getDocs(collection(db, 'questions')),
+          ]);
+          rawNotes = notesSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+          rawQuestions = questionsSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+        }
+      } else {
+        if (healingEngine === 'hermes') {
+          try {
+            const hermesSnap = await getDoc(doc(db, 'system', 'hermes'));
+            if (hermesSnap.exists()) hermesConfig = hermesSnap.data();
+          } catch {}
+        }
+        const [notesSnap, questionsSnap] = await Promise.all([
+          getDocs(collection(db, 'notes')),
+          getDocs(collection(db, 'questions')),
+        ]);
+        rawNotes = notesSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+        rawQuestions = questionsSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+      }
+
+      if (healingEngine === 'hermes') {
+        if (hermesConfig) {
+          const prov = (hermesConfig.provider || 'gemini').toUpperCase();
+          const mod = hermesConfig.model || 'gemini-4-hydrogen';
+          setActiveModelName(`Hermes AI (${prov}: ${mod})`);
+          addLog(`[Hermes Engine] Loaded active configuration: Provider=${prov}, Model=${mod}`);
+        } else {
+          setActiveModelName('Hermes AI (Server Gemini 4 Hydrogen)');
+          addLog("[Hermes Engine] No custom document at 'system/hermes'. Using server-side default Gemini 4 Hydrogen engine.");
         }
       }
 
-      // 1. Fetch note and question snapshots
-      addLog("Fetching published notes from 'notes' collection...");
-      const notesSnap = await getDocs(collection(db, 'notes'));
-      const totalNotes = notesSnap.docs.length;
-      addLog(`Found ${totalNotes} published notes in Firestore.`);
+      const totalNotes = rawNotes.length;
+      addLog(`Loaded ${totalNotes} published notes.`);
 
-      addLog("Fetching past questions from 'questions' collection...");
-      const questionsSnap = await getDocs(collection(db, 'questions'));
-      const totalQuestions = questionsSnap.docs.length;
-      addLog(`Found ${totalQuestions} past questions in Firestore.`);
+      const totalQuestions = rawQuestions.length;
+      addLog(`Loaded ${totalQuestions} past questions.`);
 
       const totalItems = totalNotes + totalQuestions || 1;
 
@@ -1074,9 +1285,8 @@ export default function OverseerControl() {
       for (let i = 0; i < totalNotes; i++) {
         if (!isCorrectingRef.current) break;
 
-        const noteDoc = notesSnap.docs[i];
-        const data = noteDoc.data();
-        const noteTitle = data.title || `Note #${noteDoc.id.slice(0, 8)}`;
+        const data = rawNotes[i];
+        const noteTitle = data.title || `Note #${String(data.id).slice(0, 8)}`;
         
         let changed = false;
         const updates: Record<string, any> = {};
@@ -1098,7 +1308,7 @@ export default function OverseerControl() {
         }
 
         if (changed) {
-          noteBatch.update(doc(db, 'notes', noteDoc.id), updates);
+          noteBatch.update(doc(db, 'notes', data.id), updates);
           notesFixed++;
           opCount++;
           addLog(`Healed LaTeX syntax in note: "${noteTitle}"`);
@@ -1113,9 +1323,21 @@ export default function OverseerControl() {
 
         // Check any videoQuestions subcollection under notes
         try {
-          const vqSnap = await getDocs(collection(db, `notes/${noteDoc.id}/videoQuestions`));
-          for (const vqDoc of vqSnap.docs) {
-            const vqData = vqDoc.data();
+          let vqItems: Array<Record<string, any>> = [];
+          if (user) {
+            try {
+              vqItems = await fetchProxiedVideoQuestions(user, data.id);
+            } catch (vqProxyErr) {
+              if (!(vqProxyErr instanceof ProxyBackendUnavailableError)) throw vqProxyErr;
+              const vqSnap = await getDocs(collection(db, `notes/${data.id}/videoQuestions`));
+              vqItems = vqSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+            }
+          } else {
+            const vqSnap = await getDocs(collection(db, `notes/${data.id}/videoQuestions`));
+            vqItems = vqSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+          }
+
+          for (const vqData of vqItems) {
             const vqRes = autoCorrectQuestionData(vqData);
             if (vqRes.changed) {
               const cleanFields: Record<string, any> = {};
@@ -1124,7 +1346,7 @@ export default function OverseerControl() {
               if (vqRes.data.incorrectAnswers !== undefined) cleanFields.incorrectAnswers = vqRes.data.incorrectAnswers;
               if (vqRes.data.explanation !== undefined) cleanFields.explanation = vqRes.data.explanation;
 
-              noteBatch.update(doc(db, `notes/${noteDoc.id}/videoQuestions`, vqDoc.id), cleanFields);
+              noteBatch.update(doc(db, `notes/${data.id}/videoQuestions`, vqData.id), cleanFields);
               opCount++;
               addLog(`Healed LaTeX in video question for note: "${noteTitle}"`);
 
@@ -1184,9 +1406,8 @@ export default function OverseerControl() {
           break;
         }
 
-        const chunkDocs = questionsSnap.docs.slice(bIdx, bIdx + BATCH_SIZE_1000);
+        const questionsInBatch = rawQuestions.slice(bIdx, bIdx + BATCH_SIZE_1000);
         const batchNum = Math.floor(bIdx / BATCH_SIZE_1000) + 1;
-        const questionsInBatch = chunkDocs.map(d => ({ id: d.id, ...d.data() } as any));
         const firstQId = questionsInBatch[0]?.id?.slice(0, 8) || '';
         const lastQId = questionsInBatch[questionsInBatch.length - 1]?.id?.slice(0, 8) || '';
 
@@ -1249,9 +1470,8 @@ export default function OverseerControl() {
 
         const healedMap = new Map(healedQuestionsFromBatch.map(q => [q.id, q]));
 
-        for (const origDoc of chunkDocs) {
-          const origData = origDoc.data();
-          const healed = healedMap.get(origDoc.id);
+        for (const origData of questionsInBatch) {
+          const healed = healedMap.get(origData.id);
           if (!healed) continue;
 
           const updates: Record<string, any> = {};
@@ -1283,7 +1503,7 @@ export default function OverseerControl() {
           }
 
           if (changed) {
-            qBatch.update(doc(db, 'questions', origDoc.id), updates);
+            qBatch.update(doc(db, 'questions', origData.id), updates);
             opCount++;
             batchUpdatedCount++;
             questionsFixed++;
@@ -1314,6 +1534,13 @@ export default function OverseerControl() {
         }));
 
         await new Promise(r => setTimeout(r, 20));
+      }
+
+      if (user) {
+        void notifyProxiedMutation(user, [
+          { key: 'notes', op: 'invalidate' },
+          { key: 'questions', op: 'invalidate' },
+        ]);
       }
 
       addLog(`Completed question healing. ${questionsFixed} questions healed across ${total1000Batches} batches of 1,000.`);
@@ -1372,6 +1599,9 @@ export default function OverseerControl() {
       };
 
       await setDoc(doc(db, 'universities', uId), uniDocData);
+      if (user) {
+        await notifyProxiedMutation(user, [{ key: 'universities', op: 'upsert', docId: uId, docData: uniDocData }]);
+      }
       toast.success(`University ${uniShortName.toUpperCase()} created successfully with ${departmentsArray.length} departments!`);
       
       setUniName('');
@@ -1394,9 +1624,11 @@ export default function OverseerControl() {
     setDisciplineLoading(true);
     try {
       const dId = disciplineName.trim().toLowerCase().replace(/\s+/g, '_');
-      await setDoc(doc(db, 'disciplines', dId), {
-        name: disciplineName.trim()
-      });
+      const dPayload = { name: disciplineName.trim() };
+      await setDoc(doc(db, 'disciplines', dId), dPayload);
+      if (user) {
+        await notifyProxiedMutation(user, [{ key: 'disciplines', op: 'upsert', docId: dId, docData: dPayload }]);
+      }
       toast.success(`Discipline "${disciplineName.trim()}" created successfully!`);
       setDisciplineName('');
       fetchData();
@@ -1418,14 +1650,31 @@ export default function OverseerControl() {
     setScreenshotLoading(true);
     setSearchedScreenshotUser(null);
     try {
-      const q = query(collection(db, 'users'), where('studentId', '==', screenshotTargetStudentId.trim()));
-      const snap = await getDocs(q);
-      if (snap.empty) {
-        toast.error(`No student found with ID: "${screenshotTargetStudentId.trim()}"`);
+      const sid = screenshotTargetStudentId.trim();
+      let foundUser: any = null;
+      if (user) {
+        try {
+          foundUser = await lookupProxiedUser(user, { studentId: sid });
+        } catch (proxyErr) {
+          if (!(proxyErr instanceof ProxyBackendUnavailableError)) throw proxyErr;
+          const q = query(collection(db, 'users'), where('studentId', '==', sid));
+          const snap = await getDocs(q);
+          if (!snap.empty) {
+            foundUser = { id: snap.docs[0].id, ...snap.docs[0].data() };
+          }
+        }
+      } else {
+        const q = query(collection(db, 'users'), where('studentId', '==', sid));
+        const snap = await getDocs(q);
+        if (!snap.empty) {
+          foundUser = { id: snap.docs[0].id, ...snap.docs[0].data() };
+        }
+      }
+      if (!foundUser) {
+        toast.error(`No student found with ID: "${sid}"`);
         return;
       }
-      const uDoc = snap.docs[0];
-      setSearchedScreenshotUser({ id: uDoc.id, ...uDoc.data() });
+      setSearchedScreenshotUser(foundUser);
     } catch (err: any) {
       console.error("Screenshot user lookup error:", err);
       toast.error(err.message || "Failed to search student");
@@ -1448,6 +1697,12 @@ export default function OverseerControl() {
         canTakeScreenshots: newStatus,
         screenshotAllowed: newStatus
       });
+      if (user) {
+        await notifyProxiedMutation(user, [
+          { key: 'users_screenshot', op: 'invalidate' },
+          { key: 'users', op: 'invalidate' },
+        ]);
+      }
 
       toast.success(
         newStatus
@@ -1462,7 +1717,7 @@ export default function OverseerControl() {
           screenshotAllowed: newStatus
         });
       }
-      fetchScreenshotUsers();
+      fetchScreenshotUsers(true);
     } catch (err: any) {
       console.error("Error toggling screenshot permission:", err);
       toast.error(err.message || "Failed to update screenshot permission");
@@ -1487,15 +1742,26 @@ export default function OverseerControl() {
         pricesUpdatedAt: nowStr
       }, { merge: true });
 
+      let historyDocId: string | undefined;
+      const historyPayload = {
+        standardPrice,
+        plusPrice,
+        updatedAt: nowStr
+      };
       // Save to price history
       try {
-        await addDoc(collection(db, 'priceHistory'), {
-          standardPrice,
-          plusPrice,
-          updatedAt: nowStr
-        });
+        const ref = await addDoc(collection(db, 'priceHistory'), historyPayload);
+        historyDocId = ref.id;
       } catch (histErr) {
         console.warn("Could not append to priceHistory:", histErr);
+      }
+
+      if (user) {
+        const ops: any[] = [{ key: 'system:config', op: 'invalidate' }];
+        if (historyDocId) {
+          ops.push({ key: 'priceHistory', op: 'upsert', docId: historyDocId, docData: historyPayload });
+        }
+        void notifyProxiedMutation(user, ops);
       }
 
       toast.success("Retail prices saved successfully!");
@@ -1522,31 +1788,61 @@ export default function OverseerControl() {
       // Start and end of the chosen month
       const startOfChosenMonth = new Date(targetYear, targetMonth - 1, 1);
       const endOfChosenMonth = new Date(targetYear, targetMonth, 0, 23, 59, 59, 999);
+      const normalizedRevUni = revUni.toLowerCase().trim();
 
-      // Fetch all pins for this university
-      const pinsQ = query(collection(db, 'activationCodes'), where('At', '==', revUni));
-      const pinsSnap = await getDocs(pinsQ);
+      let allPins: any[] = [];
+      let rawOrders: any[] = [];
+      let rawPriceHistory: PriceHistoryRecord[] = [];
+      let rawColodgeWithdrawals: any[] = [];
+      let loadedViaProxy = false;
 
-      const allPins = pinsSnap.docs.map(d => ({ id: d.id, ...d.data() } as any));
-
-      // Fetch Takano Pay orders from payment_orders collection for this university
-      let takanoOrders: any[] = [];
-      try {
-        const ordersQ = query(collection(db, 'payment_orders'), where('status', '==', 'PAID'));
-        const ordersSnap = await getDocs(ordersQ);
-        takanoOrders = ordersSnap.docs
-          .map(d => ({ id: d.id, ...d.data() } as any))
-          .filter(ord => {
-            const ordUni = (ord.university || 'futo').toLowerCase().trim();
-            if (ordUni !== revUni.toLowerCase().trim()) return false;
-            const dateStr = ord.paidAt || ord.createdAt;
-            if (!dateStr) return false;
-            const ordDate = new Date(dateStr);
-            return ordDate >= startOfChosenMonth && ordDate <= endOfChosenMonth;
-          });
-      } catch (ordErr) {
-        console.warn("Could not query payment_orders for revenue report:", ordErr);
+      if (user) {
+        try {
+          const resMap = await bootstrapAdminResources(user, [
+            'activationCodes',
+            'payment_orders',
+            'priceHistory',
+            'colodge_withdrawal_requests',
+          ]);
+          allPins = (Array.isArray(resMap.activationCodes) ? resMap.activationCodes : []).filter(
+            (p: any) => String(p.At || 'futo').toLowerCase().trim() === normalizedRevUni
+          );
+          rawOrders = Array.isArray(resMap.payment_orders) ? resMap.payment_orders : [];
+          rawPriceHistory = Array.isArray(resMap.priceHistory) ? resMap.priceHistory : [];
+          rawColodgeWithdrawals = (Array.isArray(resMap.colodge_withdrawal_requests)
+            ? resMap.colodge_withdrawal_requests
+            : []
+          ).filter((w: any) => String(w.At || '').toLowerCase().trim() === normalizedRevUni);
+          loadedViaProxy = true;
+        } catch (proxyErr) {
+          if (!(proxyErr instanceof ProxyBackendUnavailableError)) throw proxyErr;
+        }
       }
+
+      if (!loadedViaProxy) {
+        // Fallback: Fetch directly from Firestore
+        const pinsQ = query(collection(db, 'activationCodes'), where('At', '==', revUni));
+        const pinsSnap = await getDocs(pinsQ);
+        allPins = pinsSnap.docs.map(d => ({ id: d.id, ...d.data() } as any));
+
+        try {
+          const ordersQ = query(collection(db, 'payment_orders'), where('status', '==', 'PAID'));
+          const ordersSnap = await getDocs(ordersQ);
+          rawOrders = ordersSnap.docs.map(d => ({ id: d.id, ...d.data() } as any));
+        } catch (ordErr) {
+          console.warn("Could not query payment_orders for revenue report:", ordErr);
+        }
+      }
+
+      const takanoOrders = rawOrders.filter(ord => {
+        if (ord.status && ord.status !== 'PAID') return false;
+        const ordUni = (ord.university || 'futo').toLowerCase().trim();
+        if (ordUni !== normalizedRevUni) return false;
+        const dateStr = ord.paidAt || ord.createdAt;
+        if (!dateStr) return false;
+        const ordDate = new Date(dateStr);
+        return ordDate >= startOfChosenMonth && ordDate <= endOfChosenMonth;
+      });
 
       // Filter pins transferred, used directly, or settled via lending in the selected month:
       // - Standard / Plus upfront transferred: has a vendor (assignedTo is set), isLent != true. Transfer date = createdAt.
@@ -1644,9 +1940,16 @@ export default function OverseerControl() {
       });
 
       // Get Price history sorted chronologically to trace mid-month price changes
-      const priceHistoryQ = query(collection(db, 'priceHistory'), orderBy('updatedAt', 'asc'));
-      const pHSnap = await getDocs(priceHistoryQ);
-      const historyPoints = pHSnap.docs.map(d => d.data() as PriceHistoryRecord);
+      let historyPoints: PriceHistoryRecord[] = [];
+      if (loadedViaProxy) {
+        historyPoints = [...rawPriceHistory].sort(
+          (a, b) => new Date(a.updatedAt).getTime() - new Date(b.updatedAt).getTime()
+        );
+      } else {
+        const priceHistoryQ = query(collection(db, 'priceHistory'), orderBy('updatedAt', 'asc'));
+        const pHSnap = await getDocs(priceHistoryQ);
+        historyPoints = pHSnap.docs.map(d => d.data() as PriceHistoryRecord);
+      }
 
       // Helper function to get applicable prices at any given timestamp
       const getPricesAtDate = (dateIso: string): { standard: number; plus: number; standardWholesale: number; plusWholesale: number } => {
@@ -2003,9 +2306,14 @@ export default function OverseerControl() {
       // Fetch CoLodge commissions from approved withdrawals for this university in the selected month
       let colodgeCommissionRevenue = 0;
       try {
-        const colodgeQ = query(collection(db, 'colodge_withdrawal_requests'), where('At', '==', revUni));
-        const colodgeSnap = await getDocs(colodgeQ);
-        const colodgeWithdrawals = colodgeSnap.docs.map(d => d.data() as any);
+        let colodgeWithdrawals: any[] = [];
+        if (loadedViaProxy) {
+          colodgeWithdrawals = rawColodgeWithdrawals;
+        } else {
+          const colodgeQ = query(collection(db, 'colodge_withdrawal_requests'), where('At', '==', revUni));
+          const colodgeSnap = await getDocs(colodgeQ);
+          colodgeWithdrawals = colodgeSnap.docs.map(d => d.data() as any);
+        }
 
         const filteredWithdrawals = colodgeWithdrawals.filter(w => {
           if (w.status !== 'approved') return false;
@@ -2596,7 +2904,7 @@ export default function OverseerControl() {
             <Button
               variant="outline"
               size="sm"
-              onClick={fetchData}
+              onClick={() => fetchData(true)}
               className="text-xs h-8 gap-1.5"
             >
               <RefreshCw className="h-3.5 w-3.5" /> Refresh Data
@@ -3006,7 +3314,7 @@ export default function OverseerControl() {
                 type="button"
                 variant="ghost"
                 size="sm"
-                onClick={fetchScreenshotUsers}
+                onClick={() => fetchScreenshotUsers(true)}
                 className="text-xs h-7 text-muted-foreground hover:text-foreground"
               >
                 <RefreshCw className="h-3 w-3 mr-1" /> Refresh List

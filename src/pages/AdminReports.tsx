@@ -11,6 +11,11 @@ import { useNavigate } from 'react-router-dom';
 import { Report, UserProfile } from '../types';
 import { cn } from '../lib/utils';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../components/ui/dialog';
+import {
+  fetchProxiedResource,
+  notifyProxiedMutation,
+  ProxyBackendUnavailableError,
+} from '../lib/adminProxyClient';
 
 export default function AdminReports() {
   const { user, profile, loading: authLoading } = useAuth();
@@ -32,23 +37,50 @@ export default function AdminReports() {
 
     const isLevel4Only = profile?.level === '4' && !isLevel5;
 
-    const q = query(collection(db, 'reports'), orderBy('createdAt', 'desc'));
-    getDocs(q).then((snapshot) => {
-      let fetchedReports = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as any));
+    const loadDirectReports = async () => {
+      const q = query(collection(db, 'reports'), orderBy('createdAt', 'desc'));
+      const snapshot = await getDocs(q);
+      let fetchedReports = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as any));
       if (isLevel4Only && profile?.At) {
         fetchedReports = fetchedReports.filter((r: any) => r.At === profile.At);
       }
       setReports(fetchedReports);
-      setLoading(false);
-    }).catch((err) => {
-      setLoading(false);
-      console.error("Reports fetch failed:", err);
-    });
+    };
+
+    void fetchProxiedResource<any[]>(user, 'reports')
+      .then((items) => {
+        let fetchedReports = Array.isArray(items) ? items : [];
+        if (isLevel4Only && profile?.At) {
+          fetchedReports = fetchedReports.filter((r: any) => r.At === profile.At);
+        }
+        setReports(fetchedReports);
+        setLoading(false);
+      })
+      .catch(async (err) => {
+        if (err instanceof ProxyBackendUnavailableError) {
+          try {
+            await loadDirectReports();
+          } catch (directErr) {
+            console.error("Reports fetch failed:", directErr);
+          } finally {
+            setLoading(false);
+          }
+        } else {
+          setLoading(false);
+          console.error("Reports fetch failed:", err);
+        }
+      });
   }, [user, profile, navigate, authLoading]);
 
   const handleUpdateStatus = async (reportId: string, status: 'resolved' | 'dismissed') => {
     try {
       await updateDoc(doc(db, 'reports', reportId), { status });
+      if (user) {
+        const target = reports.find(r => r.id === reportId);
+        void notifyProxiedMutation(user, [
+          { key: 'reports', op: 'upsert', docId: reportId, docData: { ...(target || {}), status } }
+        ]);
+      }
       setReports(prev => prev.map(r => r.id === reportId ? { ...r, status } : r));
       toast.success(`Report ${status}`);
     } catch (err) {

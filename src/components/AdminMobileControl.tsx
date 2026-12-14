@@ -10,6 +10,13 @@ import {
   updateDoc
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
+import { useAuth } from '../contexts/AuthContext';
+import {
+  bootstrapAdminResources,
+  subscribeProxiedResource,
+  notifyProxiedMutation,
+  ProxyBackendUnavailableError,
+} from '../lib/adminProxyClient';
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from './ui/card';
 import { Button } from './ui/button';
 import { Badge } from './ui/badge';
@@ -121,6 +128,7 @@ async function savePatToIDB(pat: string): Promise<void> {
 }
 
 export default function AdminMobileControl() {
+  const { user } = useAuth();
   const [versions, setVersions] = useState<AppVersionRecord[]>([]);
   const [loading, setLoading] = useState(false);
   const [activeDoc, setActiveDoc] = useState<any | null>(null);
@@ -209,27 +217,70 @@ export default function AdminMobileControl() {
     return () => { isMounted = false; };
   }, [editSecretPhrase]);
 
-  // Real-time listener for app_versions and system/mobile
+  // Real-time listener for app_versions and system/mobile via Render proxy + SSE
   useEffect(() => {
-    const q = query(collection(db, 'app_versions'), orderBy('createdAt', 'desc'));
-    const unsub = onSnapshot(q, (snapshot) => {
-      const docs = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as AppVersionRecord));
-      setVersions(docs);
-    }, (err) => {
-      handleFirestoreError(err, OperationType.LIST, 'app_versions');
-    });
+    let cancelled = false;
+    let unsubVersions: () => void = () => {};
+    let unsubSystem: () => void = () => {};
 
-    const unsubSystem = onSnapshot(doc(db, 'system', 'mobile'), (snap) => {
-      if (snap.exists()) {
-        setActiveDoc(snap.data());
-      }
-    });
+    const sortVersionsDesc = (list: AppVersionRecord[]) =>
+      [...list].sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+
+    const startDirectListeners = () => {
+      if (cancelled) return;
+      unsubVersions();
+      unsubSystem();
+      const q = query(collection(db, 'app_versions'), orderBy('createdAt', 'desc'));
+      unsubVersions = onSnapshot(q, (snapshot) => {
+        const docs = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as AppVersionRecord));
+        setVersions(docs);
+      }, (err) => {
+        handleFirestoreError(err, OperationType.LIST, 'app_versions');
+      });
+
+      unsubSystem = onSnapshot(doc(db, 'system', 'mobile'), (snap) => {
+        if (snap.exists()) {
+          setActiveDoc(snap.data());
+        }
+      });
+    };
+
+    if (!user) {
+      startDirectListeners();
+    } else {
+      void bootstrapAdminResources(user, ['app_versions', 'system:mobile'])
+        .then((resMap) => {
+          if (cancelled) return;
+          if (Array.isArray(resMap.app_versions)) {
+            setVersions(sortVersionsDesc(resMap.app_versions as AppVersionRecord[]));
+          }
+          if (resMap['system:mobile']) {
+            setActiveDoc(resMap['system:mobile']);
+          }
+
+          unsubVersions = subscribeProxiedResource<AppVersionRecord[]>(user, 'app_versions', (docs) => {
+            if (Array.isArray(docs)) setVersions(sortVersionsDesc(docs));
+          });
+          unsubSystem = subscribeProxiedResource<any>(user, 'system:mobile', (docData) => {
+            setActiveDoc(docData || null);
+          });
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          if (err instanceof ProxyBackendUnavailableError) {
+            startDirectListeners();
+          } else {
+            console.error('Failed to load mobile control data via proxy:', err);
+          }
+        });
+    }
 
     return () => {
-      unsub();
+      cancelled = true;
+      unsubVersions();
       unsubSystem();
     };
-  }, []);
+  }, [user?.uid]);
 
   const handleCopyHash = (hash: string, id: string) => {
     navigator.clipboard.writeText(hash);
@@ -479,8 +530,9 @@ export default function AdminMobileControl() {
 
       batch.set(versionRef, versionData);
 
+      let mobilePayload: Record<string, any> | null = null;
       if (setActiveImmediately) {
-        batch.set(doc(db, 'system', 'mobile'), {
+        mobilePayload = {
           activeVersionId: versionRef.id,
           versionNumber: versionNumber.trim(),
           secretPhrase: secretPhrase.trim(),
@@ -494,10 +546,20 @@ export default function AdminMobileControl() {
           playStoreUrl: playStoreUrl.trim(),
           appStoreUrl: appStoreUrl.trim(),
           updatedAt: nowIso,
-        });
+        };
+        batch.set(doc(db, 'system', 'mobile'), mobilePayload);
       }
 
       await batch.commit();
+      if (user) {
+        const ops: any[] = [
+          { key: 'app_versions', op: setActiveImmediately ? 'invalidate' : 'upsert', docId: versionRef.id, docData: versionData },
+        ];
+        if (mobilePayload) {
+          ops.push({ key: 'system:mobile', op: 'upsert', docData: mobilePayload });
+        }
+        void notifyProxiedMutation(user, ops);
+      }
 
       toast.success(`Version ${versionNumber} created and published!`, { id: toastId });
 
@@ -528,7 +590,7 @@ export default function AdminMobileControl() {
         batch.update(doc(db, 'app_versions', v.id), { isActive: v.id === version.id });
       });
 
-      batch.set(doc(db, 'system', 'mobile'), {
+      const mobilePayload = {
         activeVersionId: version.id,
         versionNumber: version.versionNumber,
         secretPhrase: version.secretPhrase,
@@ -542,9 +604,16 @@ export default function AdminMobileControl() {
         playStoreUrl: version.playStoreUrl,
         appStoreUrl: version.appStoreUrl,
         updatedAt: new Date().toISOString(),
-      });
+      };
+      batch.set(doc(db, 'system', 'mobile'), mobilePayload);
 
       await batch.commit();
+      if (user) {
+        void notifyProxiedMutation(user, [
+          { key: 'app_versions', op: 'invalidate' },
+          { key: 'system:mobile', op: 'upsert', docData: mobilePayload },
+        ]);
+      }
       toast.success(`Active version updated to v${version.versionNumber}`, { id: toastId });
     } catch (err: any) {
       toast.error(`Failed to switch active version: ${err.message}`, { id: toastId });
@@ -567,6 +636,9 @@ export default function AdminMobileControl() {
 
     try {
       await deleteDoc(doc(db, 'app_versions', version.id));
+      if (user) {
+        void notifyProxiedMutation(user, [{ key: 'app_versions', op: 'remove', docId: version.id }]);
+      }
       toast.success(`Version v${version.versionNumber} deleted.`);
 
       if (version.isActive) {
@@ -576,6 +648,9 @@ export default function AdminMobileControl() {
           await handleSetActive(remaining[0]);
         } else {
           await deleteDoc(doc(db, 'system', 'mobile')).catch(() => {});
+          if (user) {
+            void notifyProxiedMutation(user, [{ key: 'system:mobile', op: 'invalidate' }]);
+          }
         }
       }
     } catch (err: any) {
@@ -650,14 +725,28 @@ export default function AdminMobileControl() {
 
       batch.update(versionRef, updatePayload);
 
-      if (editIsActive) {
-        batch.set(doc(db, 'system', 'mobile'), {
-          activeVersionId: editingVersion.id,
-          ...updatePayload,
-        });
+      const mobilePayload = editIsActive
+        ? { activeVersionId: editingVersion.id, ...updatePayload }
+        : null;
+      if (mobilePayload) {
+        batch.set(doc(db, 'system', 'mobile'), mobilePayload);
       }
 
       await batch.commit();
+      if (user) {
+        const ops: any[] = [
+          {
+            key: 'app_versions',
+            op: editIsActive && !editingVersion.isActive ? 'invalidate' : 'upsert',
+            docId: editingVersion.id,
+            docData: updatePayload,
+          },
+        ];
+        if (mobilePayload) {
+          ops.push({ key: 'system:mobile', op: 'upsert', docData: mobilePayload });
+        }
+        void notifyProxiedMutation(user, ops);
+      }
 
       toast.success(`Version v${editVersionNumber} updated successfully!`, { id: toastId });
       setEditingVersion(null);

@@ -1,6 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { collection, getDocs, doc, getDoc } from 'firebase/firestore';
+import { useAuth } from '../contexts/AuthContext';
+import {
+  bootstrapAdminResources,
+  ProxyBackendUnavailableError,
+} from '../lib/adminProxyClient';
 import { Course, Note, QuestionSheet, Question, University } from '../types';
 import JSZip from 'jszip';
 import { toast } from 'sonner';
@@ -147,6 +152,7 @@ export function convertSheetToPLX(questions: Question[]): string {
 }
 
 export function AdminBackup() {
+  const { user } = useAuth();
   const [universities, setUniversities] = useState<Array<{ id: string; name: string; shortName?: string }>>([]);
   const [selectedUniId, setSelectedUniId] = useState<string>('futo');
   const [loadingUnis, setLoadingUnis] = useState<boolean>(true);
@@ -165,35 +171,56 @@ export function AdminBackup() {
 
   useEffect(() => {
     fetchUniversities();
-  }, []);
+  }, [user?.uid]);
 
   useEffect(() => {
     if (selectedUniId) {
       analyzeUniversityContent(selectedUniId);
     }
-  }, [selectedUniId]);
+  }, [selectedUniId, user?.uid]);
 
   const fetchUniversities = async () => {
     setLoadingUnis(true);
     try {
-      const uniSnap = await getDocs(collection(db, 'universities'));
       const fetchedMap = new Map<string, { id: string; name: string; shortName?: string }>();
-
       DEFAULT_UNIVERSITIES.forEach(u => fetchedMap.set(u.id, u));
 
-      uniSnap.docs.forEach(d => {
-        const data = d.data();
-        fetchedMap.set(d.id, {
-          id: d.id,
-          name: data.name || data.shortName || d.id.toUpperCase(),
-          shortName: data.shortName || d.id.toUpperCase()
+      let uniListRaw: any[] = [];
+      let courseListRaw: any[] = [];
+
+      if (user) {
+        try {
+          const resMap = await bootstrapAdminResources(user, ['universities', 'courses']);
+          uniListRaw = Array.isArray(resMap.universities) ? resMap.universities : [];
+          courseListRaw = Array.isArray(resMap.courses) ? resMap.courses : [];
+        } catch (proxyErr) {
+          if (!(proxyErr instanceof ProxyBackendUnavailableError)) throw proxyErr;
+          const [uniSnap, courseSnap] = await Promise.all([
+            getDocs(collection(db, 'universities')),
+            getDocs(collection(db, 'courses')),
+          ]);
+          uniListRaw = uniSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+          courseListRaw = courseSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+        }
+      } else {
+        const [uniSnap, courseSnap] = await Promise.all([
+          getDocs(collection(db, 'universities')),
+          getDocs(collection(db, 'courses')),
+        ]);
+        uniListRaw = uniSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+        courseListRaw = courseSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+      }
+
+      uniListRaw.forEach(data => {
+        fetchedMap.set(data.id, {
+          id: data.id,
+          name: data.name || data.shortName || data.id.toUpperCase(),
+          shortName: data.shortName || data.id.toUpperCase()
         });
       });
 
-      // Also scan courses for any other At values
-      const courseSnap = await getDocs(collection(db, 'courses'));
-      courseSnap.docs.forEach(d => {
-        const cAt = d.data().At;
+      courseListRaw.forEach(data => {
+        const cAt = data.At;
         if (cAt && !fetchedMap.has(cAt)) {
           fetchedMap.set(cAt, {
             id: cAt,
@@ -219,14 +246,52 @@ export function AdminBackup() {
   const analyzeUniversityContent = async (uniId: string) => {
     setAnalyzing(true);
     try {
-      // 1. Fetch courses
-      const courseSnap = await getDocs(collection(db, 'courses'));
-      const matchedCourses = courseSnap.docs
-        .map(d => ({ id: d.id, ...d.data() } as Course))
-        .filter(c => {
-          if (c.At) return c.At.toLowerCase() === uniId.toLowerCase();
-          return uniId.toLowerCase() === 'futo';
-        });
+      let allCourses: Course[] = [];
+      let allNotes: Note[] = [];
+      let allSheets: QuestionSheet[] = [];
+      let allQuestions: Question[] = [];
+
+      if (user) {
+        try {
+          const resMap = await bootstrapAdminResources(
+            user,
+            ['courses', 'notes', 'questionSheets', 'questions'],
+            { summaryNotes: false }
+          );
+          allCourses = (resMap.courses || []) as Course[];
+          allNotes = (resMap.notes || []) as Note[];
+          allSheets = (resMap.questionSheets || []) as QuestionSheet[];
+          allQuestions = (resMap.questions || []) as Question[];
+        } catch (proxyErr) {
+          if (!(proxyErr instanceof ProxyBackendUnavailableError)) throw proxyErr;
+          const [courseSnap, notesSnap, sheetsSnap, questionsSnap] = await Promise.all([
+            getDocs(collection(db, 'courses')),
+            getDocs(collection(db, 'notes')),
+            getDocs(collection(db, 'questionSheets')),
+            getDocs(collection(db, 'questions')),
+          ]);
+          allCourses = courseSnap.docs.map(d => ({ id: d.id, ...d.data() } as Course));
+          allNotes = notesSnap.docs.map(d => ({ id: d.id, ...d.data() } as Note));
+          allSheets = sheetsSnap.docs.map(d => ({ id: d.id, ...d.data() } as QuestionSheet));
+          allQuestions = questionsSnap.docs.map(d => ({ id: d.id, ...d.data() } as Question));
+        }
+      } else {
+        const [courseSnap, notesSnap, sheetsSnap, questionsSnap] = await Promise.all([
+          getDocs(collection(db, 'courses')),
+          getDocs(collection(db, 'notes')),
+          getDocs(collection(db, 'questionSheets')),
+          getDocs(collection(db, 'questions')),
+        ]);
+        allCourses = courseSnap.docs.map(d => ({ id: d.id, ...d.data() } as Course));
+        allNotes = notesSnap.docs.map(d => ({ id: d.id, ...d.data() } as Note));
+        allSheets = sheetsSnap.docs.map(d => ({ id: d.id, ...d.data() } as QuestionSheet));
+        allQuestions = questionsSnap.docs.map(d => ({ id: d.id, ...d.data() } as Question));
+      }
+
+      const matchedCourses = allCourses.filter(c => {
+        if (c.At) return c.At.toLowerCase() === uniId.toLowerCase();
+        return uniId.toLowerCase() === 'futo';
+      });
 
       const courseIds = new Set(matchedCourses.map(c => c.id));
 
@@ -242,25 +307,10 @@ export function AdminBackup() {
         return;
       }
 
-      // 2. Fetch notes
-      const notesSnap = await getDocs(collection(db, 'notes'));
-      const matchedNotes = notesSnap.docs
-        .map(d => ({ id: d.id, ...d.data() } as Note))
-        .filter(n => courseIds.has(n.courseId));
-
-      // 3. Fetch sheets
-      const sheetsSnap = await getDocs(collection(db, 'questionSheets'));
-      const matchedSheets = sheetsSnap.docs
-        .map(d => ({ id: d.id, ...d.data() } as QuestionSheet))
-        .filter(s => courseIds.has(s.courseId));
-
+      const matchedNotes = allNotes.filter(n => courseIds.has(n.courseId));
+      const matchedSheets = allSheets.filter(s => courseIds.has(s.courseId));
       const sheetIds = new Set(matchedSheets.map(s => s.id));
-
-      // 4. Fetch questions from both embedded sheet.questions and legacy questions collection
-      const questionsSnap = await getDocs(collection(db, 'questions'));
-      const legacyQuestions = questionsSnap.docs
-        .map(d => ({ id: d.id, ...d.data() } as Question))
-        .filter(q => sheetIds.has(q.sheetId));
+      const legacyQuestions = allQuestions.filter(q => sheetIds.has(q.sheetId));
 
       let totalQuestionsCount = 0;
       const seenQuestionKeys = new Set<string>();
@@ -310,14 +360,55 @@ export function AdminBackup() {
     const toastId = toast.loading(`Preparing academic backup for ${uniName}...`);
 
     try {
-      // Step 1: Fetch Courses
-      const courseSnap = await getDocs(collection(db, 'courses'));
-      const matchedCourses = courseSnap.docs
-        .map(d => ({ id: d.id, ...d.data() } as Course))
-        .filter(c => {
-          if (c.At) return c.At.toLowerCase() === selectedUniId.toLowerCase();
-          return selectedUniId.toLowerCase() === 'futo';
-        });
+      let allCourses: Course[] = [];
+      let allNotes: Note[] = [];
+      let allSheets: QuestionSheet[] = [];
+      let allQuestions: Question[] = [];
+
+      if (user) {
+        try {
+          setProgressStatus('Loading academic archive from shared proxy cache...');
+          const resMap = await bootstrapAdminResources(
+            user,
+            ['courses', 'notes', 'questionSheets', 'questions'],
+            { summaryNotes: false }
+          );
+          allCourses = (resMap.courses || []) as Course[];
+          allNotes = (resMap.notes || []) as Note[];
+          allSheets = (resMap.questionSheets || []) as QuestionSheet[];
+          allQuestions = (resMap.questions || []) as Question[];
+        } catch (proxyErr) {
+          if (!(proxyErr instanceof ProxyBackendUnavailableError)) throw proxyErr;
+          const courseSnap = await getDocs(collection(db, 'courses'));
+          allCourses = courseSnap.docs.map(d => ({ id: d.id, ...d.data() } as Course));
+          setProgressStatus(`Fetching notes...`);
+          const notesSnap = await getDocs(collection(db, 'notes'));
+          allNotes = notesSnap.docs.map(d => ({ id: d.id, ...d.data() } as Note));
+          setProgressStatus(`Fetching past question sheets...`);
+          const sheetsSnap = await getDocs(collection(db, 'questionSheets'));
+          allSheets = sheetsSnap.docs.map(d => ({ id: d.id, ...d.data() } as QuestionSheet));
+          setProgressStatus(`Fetching questions...`);
+          const questionsSnap = await getDocs(collection(db, 'questions'));
+          allQuestions = questionsSnap.docs.map(d => ({ id: d.id, ...d.data() } as Question));
+        }
+      } else {
+        const courseSnap = await getDocs(collection(db, 'courses'));
+        allCourses = courseSnap.docs.map(d => ({ id: d.id, ...d.data() } as Course));
+        setProgressStatus(`Fetching notes...`);
+        const notesSnap = await getDocs(collection(db, 'notes'));
+        allNotes = notesSnap.docs.map(d => ({ id: d.id, ...d.data() } as Note));
+        setProgressStatus(`Fetching past question sheets...`);
+        const sheetsSnap = await getDocs(collection(db, 'questionSheets'));
+        allSheets = sheetsSnap.docs.map(d => ({ id: d.id, ...d.data() } as QuestionSheet));
+        setProgressStatus(`Fetching questions...`);
+        const questionsSnap = await getDocs(collection(db, 'questions'));
+        allQuestions = questionsSnap.docs.map(d => ({ id: d.id, ...d.data() } as Question));
+      }
+
+      const matchedCourses = allCourses.filter(c => {
+        if (c.At) return c.At.toLowerCase() === selectedUniId.toLowerCase();
+        return selectedUniId.toLowerCase() === 'futo';
+      });
 
       if (matchedCourses.length === 0) {
         toast.error(`No courses found for ${uniName}`, { id: toastId });
@@ -329,28 +420,16 @@ export function AdminBackup() {
       matchedCourses.forEach(c => courseMap.set(c.id, c));
       const courseIds = new Set(courseMap.keys());
 
-      // Step 2: Fetch Notes
-      setProgressStatus(`Fetching notes for ${matchedCourses.length} courses...`);
-      const notesSnap = await getDocs(collection(db, 'notes'));
-      const matchedNotes = notesSnap.docs
-        .map(d => ({ id: d.id, ...d.data() } as Note))
-        .filter(n => courseIds.has(n.courseId));
+      setProgressStatus(`Preparing notes for ${matchedCourses.length} courses...`);
+      const matchedNotes = allNotes.filter(n => courseIds.has(n.courseId));
 
-      // Step 3: Fetch Question Sheets
-      setProgressStatus(`Fetching past question sheets...`);
-      const sheetsSnap = await getDocs(collection(db, 'questionSheets'));
-      const matchedSheets = sheetsSnap.docs
-        .map(d => ({ id: d.id, ...d.data() } as QuestionSheet))
-        .filter(s => courseIds.has(s.courseId));
+      setProgressStatus(`Preparing past question sheets...`);
+      const matchedSheets = allSheets.filter(s => courseIds.has(s.courseId));
 
       const sheetIds = new Set(matchedSheets.map(s => s.id));
 
-      // Step 4: Fetch Questions from both embedded sheet.questions and legacy questions collection
-      setProgressStatus(`Fetching questions...`);
-      const questionsSnap = await getDocs(collection(db, 'questions'));
-      const matchedQuestions = questionsSnap.docs
-        .map(d => ({ id: d.id, ...d.data() } as Question))
-        .filter(q => sheetIds.has(q.sheetId));
+      setProgressStatus(`Preparing questions...`);
+      const matchedQuestions = allQuestions.filter(q => sheetIds.has(q.sheetId));
 
       // Group questions by sheetId, merging embedded sheet.questions and legacy questions without duplicates
       const questionsBySheet = new Map<string, Question[]>();

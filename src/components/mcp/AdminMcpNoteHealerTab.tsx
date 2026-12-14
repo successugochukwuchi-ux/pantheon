@@ -15,6 +15,8 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { db } from '../../firebase';
+import { useAuth } from '../../contexts/AuthContext';
+import { fetchProxiedResource, notifyProxiedMutation } from '../../lib/adminProxyClient';
 import { blocksToPlx, parseStoredNoteContent } from '../../lib/plxSerializer';
 import type { Course, McpVerificationSummary, Note, NoteBlock } from '../../types';
 import { Button } from '../ui/button';
@@ -108,6 +110,31 @@ export const AdminMcpNoteHealerTab: React.FC<AdminMcpNoteHealerTabProps> = ({
 
   const previewContainerRef = useRef<HTMLDivElement | null>(null);
 
+  const { user } = useAuth();
+  const [lazyNotes, setLazyNotes] = useState<Note[]>([]);
+  const [loadingLazyNotes, setLoadingLazyNotes] = useState(false);
+
+  React.useEffect(() => {
+    if (notes.length > 0 || !user || lazyNotes.length > 0) return;
+    let cancelled = false;
+    setLoadingLazyNotes(true);
+    fetchProxiedResource<Note[]>(user, 'notes')
+      .then((list) => {
+        if (!cancelled && Array.isArray(list)) {
+          setLazyNotes(list);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoadingLazyNotes(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [notes.length, user]);
+
+  const effectiveNotes = notes.length > 0 ? notes : lazyNotes;
+
   const scopedCourses = useMemo(() => {
     return courses
       .filter((c) => isLevel5 || (c.At || 'futo').toLowerCase().trim() === userUni)
@@ -121,7 +148,7 @@ export const AdminMcpNoteHealerTab: React.FC<AdminMcpNoteHealerTabProps> = ({
   }, [scopedCourses]);
 
   const scopedNotes = useMemo(() => {
-    return notes.filter((n) => {
+    return effectiveNotes.filter((n) => {
       if (!isLevel5) {
         const noteAt = (n.At || courseById.get(n.courseId)?.At || 'futo').toLowerCase().trim();
         if (noteAt !== userUni) return false;
@@ -135,7 +162,7 @@ export const AdminMcpNoteHealerTab: React.FC<AdminMcpNoteHealerTabProps> = ({
       }
       return true;
     });
-  }, [notes, isLevel5, userUni, selectedCourseFilter, searchQuery, courseById]);
+  }, [effectiveNotes, isLevel5, userUni, selectedCourseFilter, searchQuery, courseById]);
 
   const auditedNotes = useMemo(() => {
     return scopedNotes.slice(0, 120).map((note) => {
@@ -217,10 +244,32 @@ export const AdminMcpNoteHealerTab: React.FC<AdminMcpNoteHealerTabProps> = ({
     setSaving(true);
     const toastId = toast.loading('Saving healed note content live...');
     try {
+      const updatedAt = new Date().toISOString();
       await updateDoc(doc(db, 'notes', selectedNote.id), {
         content: healResult.healedContentJson,
-        updatedAt: new Date().toISOString(),
+        updatedAt,
       });
+      if (user) {
+        await notifyProxiedMutation(user, [
+          {
+            key: 'notes',
+            op: 'upsert',
+            docId: selectedNote.id,
+            docData: {
+              ...selectedNote,
+              content: healResult.healedContentJson,
+              updatedAt,
+            },
+          },
+        ]);
+      }
+      setLazyNotes((prev) =>
+        prev.map((n) =>
+          n.id === selectedNote.id
+            ? { ...n, content: healResult.healedContentJson, updatedAt }
+            : n
+        )
+      );
       await onAfterSaveLiveNote(selectedNote.courseId);
       toast.success(`Saved healed "${selectedNote.title}" live.`, { id: toastId });
     } catch (err: any) {

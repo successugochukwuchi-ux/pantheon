@@ -33,6 +33,17 @@ import {
 import { toast } from 'sonner';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
+import {
+  bootstrapAdminResources,
+  fetchProxiedDoc,
+  fetchProxiedResource,
+  notifyProxiedMutation,
+  ProxyBackendUnavailableError,
+  setProxyPreferredBaseUrl,
+  subscribeProxiedResource,
+  subscribeProxyStatus,
+  type ProxyMetricsSnapshot,
+} from '../lib/adminProxyClient';
 import { getBackendCandidates, RENDER_BACKEND_URL } from '../lib/backendConfig';
 import { sha256 } from '../lib/crypto';
 import { computeContentHash, parseStoredNoteContent } from '../lib/plxSerializer';
@@ -298,9 +309,17 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
   const [backendTransportMode, setBackendTransportMode] = useState<
     'unknown' | 'stateless' | 'legacy'
   >('unknown');
+  const [proxyMetrics, setProxyMetrics] = useState<ProxyMetricsSnapshot | null>(null);
+  const [proxySseMode, setProxySseMode] = useState<string>('offline');
 
   // Proposal inspector state
   const [selectedProposal, setSelectedProposal] = useState<McpProposal | null>(null);
+  const [loadingProposalDetail, setLoadingProposalDetail] = useState(false);
+  const [targetLiveDoc, setTargetLiveDoc] = useState<{
+    collection: string;
+    id: string;
+    data: any;
+  } | null>(null);
   const [inspectorView, setInspectorView] = useState<'preview' | 'math' | 'diff' | 'diagnostics'>(
     'preview'
   );
@@ -367,20 +386,46 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
   };
 
   useEffect(() => {
+    return subscribeProxyStatus(({ sseMode, metrics }) => {
+      setProxySseMode(sseMode);
+      if (metrics) setProxyMetrics(metrics);
+    });
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
     (async () => {
       let effectiveBase = RENDER_BACKEND_URL;
-      try {
-        const snap = await getDoc(doc(db, 'system', 'takano_pay'));
-        if (!cancelled && snap.exists()) {
-          const rUrl = String(snap.data()?.renderBackendUrl || '').trim().replace(/\/+$/, '');
-          if (rUrl) {
+      if (user) {
+        try {
+          const bootstrapped = await bootstrapAdminResources(
+            user,
+            ['system:takano_pay', 'mcp_proposals', 'mcp_tokens', 'mcp_audit_logs'],
+            { summaryProposals: true }
+          );
+          const takanoPayDoc = bootstrapped['system:takano_pay'];
+          const rUrl = String(takanoPayDoc?.renderBackendUrl || '').trim().replace(/\/+$/, '');
+          if (rUrl && !cancelled) {
             effectiveBase = rUrl;
+            setProxyPreferredBaseUrl(rUrl);
             setResolvedRenderBase(rUrl);
             setMcpEndpoint(`${rUrl}/mcp`);
           }
+        } catch {
+          try {
+            const snap = await getDoc(doc(db, 'system', 'takano_pay'));
+            if (!cancelled && snap.exists()) {
+              const rUrl = String(snap.data()?.renderBackendUrl || '').trim().replace(/\/+$/, '');
+              if (rUrl) {
+                effectiveBase = rUrl;
+                setProxyPreferredBaseUrl(rUrl);
+                setResolvedRenderBase(rUrl);
+                setMcpEndpoint(`${rUrl}/mcp`);
+              }
+            }
+          } catch {}
         }
-      } catch {}
+      }
 
       if (!user || cancelled) return;
       try {
@@ -399,6 +444,9 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
           }
           if (data.readStats) {
             setReadStats(data.readStats);
+          }
+          if (data.proxyMetrics) {
+            setProxyMetrics(data.proxyMetrics);
           }
           if (data.scopeFeed) {
             setScopeFeedInfo({
@@ -419,63 +467,190 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
   }, [user]);
 
   useEffect(() => {
-    if (!profile) return;
-    const ref = collection(db, 'mcp_proposals');
-    const q = isLevel5 ? ref : query(ref, where('At', '==', userUni));
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        const list = snap.docs
-          .map((d) => ({ id: d.id, ...d.data() } as McpProposal))
-          .sort((a, b) =>
-            (b.updatedAt || b.createdAt || '').localeCompare(a.updatedAt || a.createdAt || '')
+    if (!profile || !user) return;
+    let unsubFallback: (() => void) | null = null;
+    let disposed = false;
+
+    const applyProposalList = (rawList: McpProposal[]) => {
+      const list = [...rawList].sort((a, b) =>
+        (b.updatedAt || b.createdAt || '').localeCompare(a.updatedAt || a.createdAt || '')
+      );
+      setProposals(list);
+      setSelectedProposal((prev) => {
+        if (!prev) return null;
+        const fresh = list.find((item) => item.id === prev.id);
+        if (!fresh) return null;
+        if ((fresh as any)._summaryOnly && !(prev as any)._summaryOnly) {
+          if (
+            fresh.updatedAt !== prev.updatedAt ||
+            (fresh.revisionCount || 0) !== (prev.revisionCount || 0)
+          ) {
+            void fetchProxiedDoc<McpProposal>(user, 'mcp_proposals', prev.id)
+              .then((full) => {
+                if (!disposed && full) setSelectedProposal(full);
+              })
+              .catch(() => {});
+          }
+          return {
+            ...prev,
+            ...fresh,
+            proposedPayload: prev.proposedPayload,
+            beforeSnapshot: prev.beforeSnapshot,
+            diffSummary: { ...fresh.diffSummary, ...prev.diffSummary },
+          };
+        }
+        return fresh;
+      });
+    };
+
+    const unsubProxy = subscribeProxiedResource<McpProposal[]>(
+      user,
+      'mcp_proposals',
+      applyProposalList,
+      {
+        summary: true,
+        onError: (err) => {
+          if (disposed || unsubFallback || !(err instanceof ProxyBackendUnavailableError)) return;
+          const ref = collection(db, 'mcp_proposals');
+          const q = isLevel5 ? ref : query(ref, where('At', '==', userUni));
+          unsubFallback = onSnapshot(
+            q,
+            (snap) => {
+              applyProposalList(snap.docs.map((d) => ({ id: d.id, ...d.data() } as McpProposal)));
+            },
+            (fsErr) => handleFirestoreError(fsErr, OperationType.LIST, 'mcp_proposals')
           );
-        setProposals(list);
-        setSelectedProposal((prev) => {
-          if (!prev) return null;
-          const fresh = list.find((item) => item.id === prev.id);
-          return fresh || null;
-        });
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'mcp_proposals')
+        },
+      }
     );
-    return () => unsub();
-  }, [profile, isLevel5, userUni]);
+
+    return () => {
+      disposed = true;
+      unsubProxy();
+      if (unsubFallback) unsubFallback();
+    };
+  }, [profile, user, isLevel5, userUni]);
 
   useEffect(() => {
-    if (!profile) return;
-    const ref = collection(db, 'mcp_tokens');
-    const q = isLevel5 ? ref : query(ref, where('At', '==', userUni));
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        const list = snap.docs
-          .map((d) => ({ id: d.id, ...d.data() } as McpTokenRecord))
-          .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-        setTokens(list);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'mcp_tokens')
+    if (!profile || !user) return;
+    let unsubFallback: (() => void) | null = null;
+    let disposed = false;
+
+    const applyTokenList = (rawList: McpTokenRecord[]) => {
+      const list = [...rawList].sort((a, b) =>
+        (b.createdAt || '').localeCompare(a.createdAt || '')
+      );
+      setTokens(list);
+    };
+
+    const unsubProxy = subscribeProxiedResource<McpTokenRecord[]>(
+      user,
+      'mcp_tokens',
+      applyTokenList,
+      {
+        onError: (err) => {
+          if (disposed || unsubFallback || !(err instanceof ProxyBackendUnavailableError)) return;
+          const ref = collection(db, 'mcp_tokens');
+          const q = isLevel5 ? ref : query(ref, where('At', '==', userUni));
+          unsubFallback = onSnapshot(
+            q,
+            (snap) => {
+              applyTokenList(snap.docs.map((d) => ({ id: d.id, ...d.data() } as McpTokenRecord)));
+            },
+            (fsErr) => handleFirestoreError(fsErr, OperationType.LIST, 'mcp_tokens')
+          );
+        },
+      }
     );
-    return () => unsub();
-  }, [profile, isLevel5, userUni]);
+
+    return () => {
+      disposed = true;
+      unsubProxy();
+      if (unsubFallback) unsubFallback();
+    };
+  }, [profile, user, isLevel5, userUni]);
 
   useEffect(() => {
-    if (!profile) return;
-    const ref = collection(db, 'mcp_audit_logs');
-    const q = isLevel5 ? ref : query(ref, where('At', '==', userUni));
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        const list = snap.docs
-          .map((d) => ({ id: d.id, ...d.data() } as McpAuditLog))
-          .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
-          .slice(0, 100);
-        setAuditLogs(list);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'mcp_audit_logs')
+    if (!profile || !user) return;
+    let unsubFallback: (() => void) | null = null;
+    let disposed = false;
+
+    const applyAuditList = (rawList: McpAuditLog[]) => {
+      const list = [...rawList]
+        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+        .slice(0, 100);
+      setAuditLogs(list);
+    };
+
+    const unsubProxy = subscribeProxiedResource<McpAuditLog[]>(
+      user,
+      'mcp_audit_logs',
+      applyAuditList,
+      {
+        onError: (err) => {
+          if (disposed || unsubFallback || !(err instanceof ProxyBackendUnavailableError)) return;
+          const ref = collection(db, 'mcp_audit_logs');
+          const q = isLevel5 ? ref : query(ref, where('At', '==', userUni));
+          unsubFallback = onSnapshot(
+            q,
+            (snap) => {
+              applyAuditList(snap.docs.map((d) => ({ id: d.id, ...d.data() } as McpAuditLog)));
+            },
+            (fsErr) => handleFirestoreError(fsErr, OperationType.LIST, 'mcp_audit_logs')
+          );
+        },
+      }
     );
-    return () => unsub();
-  }, [profile, isLevel5, userUni]);
+
+    return () => {
+      disposed = true;
+      unsubProxy();
+      if (unsubFallback) unsubFallback();
+    };
+  }, [profile, user, isLevel5, userUni]);
+
+  const handleInspectProposal = async (p: McpProposal) => {
+    setSelectedProposal(p);
+    setInspectorView('preview');
+    setLastHealNoteSummary(null);
+    setReviewReason('');
+    setTargetLiveDoc(null);
+
+    if (!user) return;
+
+    if ((p as any)._summaryOnly) {
+      setLoadingProposalDetail(true);
+      try {
+        const full = await fetchProxiedDoc<McpProposal>(user, 'mcp_proposals', p.id);
+        if (full) {
+          setSelectedProposal((prev) => (prev && prev.id === p.id ? full : prev));
+        }
+      } catch {
+        // Keep summary if fetch failed transiently
+      } finally {
+        setLoadingProposalDetail(false);
+      }
+    }
+
+    if (p.status === 'pending' && p.targetDocId && p.targetCollection) {
+      const hasInProps =
+        p.targetCollection === 'notes'
+          ? notes.some((n) => n.id === p.targetDocId)
+          : questionSheets.some((s) => s.id === p.targetDocId);
+      if (!hasInProps) {
+        try {
+          const liveTarget = await fetchProxiedDoc<any>(user, p.targetCollection, p.targetDocId);
+          if (liveTarget) {
+            setTargetLiveDoc({
+              collection: p.targetCollection,
+              id: p.targetDocId,
+              data: liveTarget,
+            });
+          }
+        } catch {}
+      }
+    }
+  };
 
   const pendingCount = useMemo(
     () => proposals.filter((p) => p.status === 'pending').length,
@@ -500,7 +675,11 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
     if (!selectedProposal.targetDocId) return null;
 
     if (selectedProposal.targetCollection === 'notes') {
-      const liveNote = notes.find((n) => n.id === selectedProposal.targetDocId);
+      const liveNote =
+        notes.find((n) => n.id === selectedProposal.targetDocId) ||
+        (targetLiveDoc?.collection === 'notes' && targetLiveDoc.id === selectedProposal.targetDocId
+          ? (targetLiveDoc.data as Note)
+          : undefined);
       if (!liveNote) {
         return notes.length > 0
           ? 'Target note was not found in local cache; live hash will be checked on approval.'
@@ -511,7 +690,12 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         return 'The live note has changed since the MCP client staged this proposal. Review the diff carefully before publishing.';
       }
     } else if (selectedProposal.targetCollection === 'questionSheets') {
-      const liveSheet = questionSheets.find((s) => s.id === selectedProposal.targetDocId);
+      const liveSheet =
+        questionSheets.find((s) => s.id === selectedProposal.targetDocId) ||
+        (targetLiveDoc?.collection === 'questionSheets' &&
+        targetLiveDoc.id === selectedProposal.targetDocId
+          ? (targetLiveDoc.data as QuestionSheet)
+          : undefined);
       if (!liveSheet) return null;
       const liveHash = computeContentHash(
         Array.isArray(liveSheet.questions) ? liveSheet.questions : []
@@ -521,7 +705,7 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
       }
     }
     return null;
-  }, [selectedProposal, notes, questionSheets]);
+  }, [selectedProposal, notes, questionSheets, targetLiveDoc]);
 
   const parsedProposalBlocks = useMemo<NoteBlock[]>(() => {
     if (!selectedProposal) return [];
@@ -688,6 +872,14 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         };
         await updateDoc(doc(db, 'mcp_proposals', selectedProposal.id), patch);
         await syncProposalToScopedFeeds(selectedProposal, patch);
+        await notifyProxiedMutation(user, [
+          {
+            key: 'mcp_proposals',
+            op: 'upsert',
+            docId: selectedProposal.id,
+            docData: { ...selectedProposal, ...patch },
+          },
+        ]);
         await invalidateMcpBackendCache(selectedProposal.courseId);
         setSelectedProposal((prev) => (prev ? { ...prev, ...patch } : null));
       }
@@ -825,8 +1017,9 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
       batch.set(doc(db, 'mcp_token_verifiers', tokenRecord.tokenHash), verifierRecord);
       await batch.commit();
 
+      let mintedAuditDocId = '';
       if (usedClientFallback) {
-        await addDoc(collection(db, 'mcp_audit_logs'), {
+        const auditRef = await addDoc(collection(db, 'mcp_audit_logs'), {
           eventType: 'token_minted',
           tokenId: tokenRecord.tokenId,
           adminUid: user.uid,
@@ -834,8 +1027,37 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
           targetSummary: `Minted Level ${tokenRecord.adminLevel} MCP token "${tokenRecord.label}" (${isLevel5 ? 'ALL' : tokenRecord.At})`,
           status: 'ok',
           createdAt: tokenRecord.createdAt,
-        }).catch(() => {});
+        }).catch(() => null);
+        mintedAuditDocId = auditRef?.id || '';
       }
+
+      await notifyProxiedMutation(user, [
+        {
+          key: 'mcp_tokens',
+          op: 'upsert',
+          docId: tokenRecord.tokenId,
+          docData: { id: tokenRecord.tokenId, ...tokenRecord },
+        },
+        ...(mintedAuditDocId
+          ? [
+              {
+                key: 'mcp_audit_logs' as const,
+                op: 'upsert' as const,
+                docId: mintedAuditDocId,
+                docData: {
+                  id: mintedAuditDocId,
+                  eventType: 'token_minted',
+                  tokenId: tokenRecord.tokenId,
+                  adminUid: user.uid,
+                  At: tokenRecord.At,
+                  targetSummary: `Minted Level ${tokenRecord.adminLevel} MCP token "${tokenRecord.label}" (${isLevel5 ? 'ALL' : tokenRecord.At})`,
+                  status: 'ok',
+                  createdAt: tokenRecord.createdAt,
+                },
+              },
+            ]
+          : []),
+      ]);
 
       setRevealedToken({
         rawToken,
@@ -874,6 +1096,16 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         headers: { Authorization: `Bearer ${idToken}` },
       }).catch(() => {});
 
+      await notifyProxiedMutation(user, [
+        {
+          key: 'mcp_tokens',
+          op: 'upsert',
+          docId: tok.tokenId,
+          docData: { ...tok, isRevoked: true, revokedAt: now, revokedBy: user.uid },
+        },
+        { key: 'mcp_audit_logs', op: 'invalidate' },
+      ]);
+
       toast.success(`Revoked token "${tok.label}"`);
     } catch (err: any) {
       toast.error(err?.message || 'Failed to revoke token');
@@ -901,6 +1133,13 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
       const payload = selectedProposal.proposedPayload || {};
       let appliedTargetId = selectedProposal.targetDocId || '';
 
+      const mutationOps: Array<{
+        key: any;
+        op: 'upsert' | 'remove' | 'invalidate';
+        docId?: string;
+        docData?: Record<string, any> | null;
+      }> = [];
+
       if (selectedProposal.actionType === 'create_note') {
         if (!payload.content || !payload.title) {
           throw new Error('Proposal is missing proposed note title or content.');
@@ -918,24 +1157,47 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         };
         const createdRef = await addDoc(collection(db, 'notes'), notePayload);
         appliedTargetId = createdRef.id;
+        mutationOps.push(
+          { key: 'notes', op: 'upsert', docId: createdRef.id, docData: { id: createdRef.id, ...notePayload } },
+          { key: 'system:stats', op: 'invalidate' }
+        );
         await updateStatCount('totalNotes', 1);
         await triggerAcademicUpdateStamp();
       } else if (selectedProposal.actionType === 'update_note') {
         if (!payload.content || !selectedProposal.targetDocId) {
           throw new Error('Proposal is missing target note ID or updated content.');
         }
-        const liveSnap = await getDoc(doc(db, 'notes', selectedProposal.targetDocId));
-        if (!liveSnap.exists()) {
+        let existingNoteData: any =
+          notes.find((n) => n.id === selectedProposal.targetDocId) ||
+          (targetLiveDoc?.collection === 'notes' && targetLiveDoc.id === selectedProposal.targetDocId
+            ? targetLiveDoc.data
+            : null);
+        if (!existingNoteData) {
+          try {
+            existingNoteData = await fetchProxiedDoc<Note>(user, 'notes', selectedProposal.targetDocId);
+          } catch {
+            const liveSnap = await getDoc(doc(db, 'notes', selectedProposal.targetDocId));
+            existingNoteData = liveSnap.exists() ? { id: liveSnap.id, ...liveSnap.data() } : null;
+          }
+        }
+        if (!existingNoteData) {
           throw new Error(`Target note "${selectedProposal.targetDocId}" no longer exists.`);
         }
-        await updateDoc(doc(db, 'notes', selectedProposal.targetDocId), {
-          title: payload.title || liveSnap.data().title,
-          type: payload.type || liveSnap.data().type || 'lecture',
+        const updateFields = {
+          title: payload.title || existingNoteData.title,
+          type: payload.type || existingNoteData.type || 'lecture',
           content: payload.content,
           updatedAt: now,
           ...(payload.videoUrl !== undefined ? { videoUrl: payload.videoUrl } : {}),
-        });
+        };
+        await updateDoc(doc(db, 'notes', selectedProposal.targetDocId), updateFields);
         appliedTargetId = selectedProposal.targetDocId;
+        mutationOps.push({
+          key: 'notes',
+          op: 'upsert',
+          docId: appliedTargetId,
+          docData: { ...existingNoteData, ...updateFields, id: appliedTargetId },
+        });
         await triggerAcademicUpdateStamp();
       } else if (selectedProposal.actionType === 'create_question_sheet') {
         const incomingQuestions: Question[] = Array.isArray(payload.questions)
@@ -944,17 +1206,18 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         if (incomingQuestions.length === 0) {
           throw new Error('Proposal is missing questions for the new sheet.');
         }
-        const sheetRef = await addDoc(collection(db, 'questionSheets'), {
+        const baseSheetPayload = {
           courseId: selectedProposal.courseId,
           semester: payload.semester || '1st',
           academicLevel: payload.academicLevel || '100',
           year: payload.year || String(new Date().getFullYear()),
           isAvailable: payload.isAvailable ?? true,
-          questions: [],
+          questions: [] as Question[],
           authorId: user.uid,
           At: selectedProposal.At,
           createdAt: now,
-        });
+        };
+        const sheetRef = await addDoc(collection(db, 'questionSheets'), baseSheetPayload);
         appliedTargetId = sheetRef.id;
 
         const finalizedQuestions: Question[] = incomingQuestions.map((q, idx) => ({
@@ -980,6 +1243,17 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         });
         await qBatch.commit();
 
+        mutationOps.push(
+          {
+            key: 'questionSheets',
+            op: 'upsert',
+            docId: sheetRef.id,
+            docData: { id: sheetRef.id, ...baseSheetPayload, questions: finalizedQuestions },
+          },
+          { key: 'questions', op: 'invalidate' },
+          { key: 'system:stats', op: 'invalidate' }
+        );
+
         await updateStatCount('totalQuestionSheets', 1);
         await triggerAcademicUpdateStamp();
       } else if (
@@ -992,24 +1266,49 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         if (!selectedProposal.targetDocId || changedQuestions.length === 0) {
           throw new Error('Proposal is missing targetDocId or changedQuestions.');
         }
-        const sheetSnap = await getDoc(doc(db, 'questionSheets', selectedProposal.targetDocId));
-        if (!sheetSnap.exists()) {
+        let sheetData: QuestionSheet | null =
+          questionSheets.find((s) => s.id === selectedProposal.targetDocId) ||
+          (targetLiveDoc?.collection === 'questionSheets' &&
+          targetLiveDoc.id === selectedProposal.targetDocId
+            ? (targetLiveDoc.data as QuestionSheet)
+            : null);
+        if (!sheetData) {
+          try {
+            sheetData = await fetchProxiedDoc<QuestionSheet>(
+              user,
+              'questionSheets',
+              selectedProposal.targetDocId
+            );
+          } catch {
+            const sheetSnap = await getDoc(doc(db, 'questionSheets', selectedProposal.targetDocId));
+            sheetData = sheetSnap.exists()
+              ? ({ id: sheetSnap.id, ...sheetSnap.data() } as QuestionSheet)
+              : null;
+          }
+        }
+        if (!sheetData) {
           throw new Error(`Target question sheet "${selectedProposal.targetDocId}" no longer exists.`);
         }
-        const sheetData = sheetSnap.data() as QuestionSheet;
         let existingQuestions: Question[] = Array.isArray(sheetData.questions)
           ? [...sheetData.questions]
           : [];
         if (existingQuestions.length === 0) {
-          const legacySnap = await getDocs(
-            query(
-              collection(db, 'questions'),
-              where('sheetId', '==', selectedProposal.targetDocId)
-            )
-          );
-          existingQuestions = legacySnap.docs
-            .map((d) => ({ id: d.id, ...d.data() } as Question))
-            .sort((a, b) => (a.order || 0) - (b.order || 0));
+          try {
+            const proxiedQs = await fetchProxiedResource<Question[]>(user, 'questions', {
+              sheetId: selectedProposal.targetDocId,
+            });
+            existingQuestions = [...proxiedQs].sort((a, b) => (a.order || 0) - (b.order || 0));
+          } catch {
+            const legacySnap = await getDocs(
+              query(
+                collection(db, 'questions'),
+                where('sheetId', '==', selectedProposal.targetDocId)
+              )
+            );
+            existingQuestions = legacySnap.docs
+              .map((d) => ({ id: d.id, ...d.data() } as Question))
+              .sort((a, b) => (a.order || 0) - (b.order || 0));
+          }
         }
 
         const qBatch = writeBatch(db);
@@ -1064,6 +1363,15 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         await qBatch.commit();
 
         appliedTargetId = selectedProposal.targetDocId;
+        mutationOps.push(
+          {
+            key: 'questionSheets',
+            op: 'upsert',
+            docId: appliedTargetId,
+            docData: { ...sheetData, id: appliedTargetId, questions: mergedQuestions },
+          },
+          { key: 'questions', op: 'invalidate' }
+        );
         await triggerAcademicUpdateStamp();
       }
 
@@ -1078,7 +1386,7 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
       await updateDoc(doc(db, 'mcp_proposals', selectedProposal.id), approvalPatch);
       await syncProposalToScopedFeeds(selectedProposal, approvalPatch);
 
-      await addDoc(collection(db, 'mcp_audit_logs'), {
+      const approvalAuditEntry = {
         eventType: 'proposal_approved',
         tokenId: selectedProposal.createdByTokenId,
         adminUid: user.uid,
@@ -1087,8 +1395,25 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         proposalId: selectedProposal.id,
         status: 'ok',
         createdAt: now,
-      });
+      };
+      const auditRef = await addDoc(collection(db, 'mcp_audit_logs'), approvalAuditEntry);
 
+      mutationOps.push(
+        {
+          key: 'mcp_proposals',
+          op: 'upsert',
+          docId: selectedProposal.id,
+          docData: { ...selectedProposal, ...approvalPatch },
+        },
+        {
+          key: 'mcp_audit_logs',
+          op: 'upsert',
+          docId: auditRef.id,
+          docData: { id: auditRef.id, ...approvalAuditEntry },
+        }
+      );
+
+      await notifyProxiedMutation(user, mutationOps);
       await invalidateMcpBackendCache(selectedProposal.courseId);
       triggerRefresh();
       toast.success('Proposal approved and published to live collection.', { id: toastId });
@@ -1118,7 +1443,7 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
       await updateDoc(doc(db, 'mcp_proposals', selectedProposal.id), rejectPatch);
       await syncProposalToScopedFeeds(selectedProposal, rejectPatch);
 
-      await addDoc(collection(db, 'mcp_audit_logs'), {
+      const rejectAuditEntry = {
         eventType: 'proposal_rejected',
         tokenId: selectedProposal.createdByTokenId,
         adminUid: user.uid,
@@ -1127,8 +1452,23 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         proposalId: selectedProposal.id,
         status: 'ok',
         createdAt: now,
-      });
+      };
+      const auditRef = await addDoc(collection(db, 'mcp_audit_logs'), rejectAuditEntry);
 
+      await notifyProxiedMutation(user, [
+        {
+          key: 'mcp_proposals',
+          op: 'upsert',
+          docId: selectedProposal.id,
+          docData: { ...selectedProposal, ...rejectPatch },
+        },
+        {
+          key: 'mcp_audit_logs',
+          op: 'upsert',
+          docId: auditRef.id,
+          docData: { id: auditRef.id, ...rejectAuditEntry },
+        },
+      ]);
       await invalidateMcpBackendCache(selectedProposal.courseId);
       toast.info('Proposal rejected and archived.');
       setSelectedProposal(null);
@@ -1413,12 +1753,7 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
                         <Button
                           size="sm"
                           variant={p.status === 'pending' ? 'default' : 'outline'}
-                          onClick={() => {
-                            setSelectedProposal(p);
-                            setInspectorView('preview');
-                            setLastHealNoteSummary(null);
-                            setReviewReason('');
-                          }}
+                          onClick={() => void handleInspectProposal(p)}
                           className="gap-1.5"
                         >
                           <Eye className="h-3.5 w-3.5" />
@@ -1590,7 +1925,21 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
             <AdminMcpOAuthCard
               mcpEndpoint={mcpEndpoint}
               oauthUrls={oauthUrls}
-              readStats={readStats}
+              readStats={
+                proxyMetrics
+                  ? {
+                      liveReads:
+                        (readStats?.liveReads || 0) +
+                        proxyMetrics.counters.firestoreLiveReads,
+                      cacheHits:
+                        (readStats?.cacheHits || 0) +
+                        proxyMetrics.counters.proxyCacheHits,
+                      estimatedReadsSaved:
+                        (readStats?.estimatedReadsSaved || 0) +
+                        proxyMetrics.counters.estimatedReadsSaved,
+                    }
+                  : readStats
+              }
               callBackendApi={callBackendApi}
               onStatsUpdated={(stats) => setReadStats(stats)}
             />
@@ -1861,6 +2210,12 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
               )}
 
               <div className="flex-1 min-h-0 overflow-y-auto pr-2 space-y-4">
+                {loadingProposalDetail && (
+                  <div className="px-3 py-2 rounded-lg border bg-muted/40 text-xs text-muted-foreground flex items-center gap-2">
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                    <span>Loading full proposal payload from Render proxy cache...</span>
+                  </div>
+                )}
                 {inspectorView === 'preview' && (
                   <div className="space-y-4">
                     {selectedProposal.targetCollection === 'notes' && (

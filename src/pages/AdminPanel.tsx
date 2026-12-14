@@ -17,6 +17,17 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
+import {
+  bootstrapAdminResources,
+  fetchProxiedDoc,
+  fetchProxiedResource,
+  fetchProxiedVideoQuestions,
+  lookupProxiedUser,
+  notifyProxiedMutation,
+  ProxyBackendUnavailableError,
+  subscribeProxiedResource,
+  type ProxyResourceKey,
+} from '../lib/adminProxyClient';
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { Badge } from '../components/ui/badge';
@@ -459,52 +470,34 @@ export default function AdminPanel() {
     }
   };
 
-  const fetchAndSyncStats = async () => {
+  const fetchAndSyncStats = async (initialStatsDoc?: Record<string, any> | null) => {
     try {
-      const statsDocRef = doc(db, 'system', 'stats');
-      const snap = await getDoc(statsDocRef);
-      let currentStats = snap.exists() ? snap.data() : {};
-      
-      let needsUpdate = false;
-      const updatedStats = { ...currentStats };
-
-      const checkAndSync = async (field: string, collectionName: string, queryConstraint?: any) => {
-        if (currentStats[field] === undefined || currentStats[field] === null || currentStats[field] === 0) {
-          console.log(`Stat ${field} is 0 or missing, performing manual count...`);
-          let count = 0;
-          if (queryConstraint) {
-            const qSnap = await getDocs(queryConstraint);
-            count = qSnap.size;
-          } else {
-            const cSnap = await getDocs(collection(db, collectionName));
-            count = cSnap.size;
-          }
-          updatedStats[field] = count;
-          needsUpdate = true;
+      let currentStats: Record<string, any> | null = initialStatsDoc ?? null;
+      if (!currentStats && user) {
+        try {
+          currentStats = await fetchProxiedResource<Record<string, any> | null>(
+            user,
+            'system:stats'
+          );
+        } catch (err) {
+          if (!(err instanceof ProxyBackendUnavailableError)) throw err;
         }
-      };
-
-      await checkAndSync('totalCourses', 'courses');
-      await checkAndSync('totalNotes', 'notes');
-      await checkAndSync('totalQuestionSheets', 'questionSheets');
-      await checkAndSync('totalUnusedPins', 'activationCodes', query(collection(db, 'activationCodes'), where('isUsed', '==', false)));
-      await checkAndSync('totalUsedPins', 'activationCodes', query(collection(db, 'activationCodes'), where('isUsed', '==', true)));
-      await checkAndSync('totalUsers', 'users');
-
-      if (needsUpdate || !snap.exists()) {
-        await setDoc(statsDocRef, updatedStats, { merge: true });
       }
-      
+      if (!currentStats) {
+        const snap = await getDoc(doc(db, 'system', 'stats'));
+        currentStats = snap.exists() ? snap.data() : {};
+      }
+
       setStats({
-        totalCourses: updatedStats.totalCourses || 0,
-        totalNotes: updatedStats.totalNotes || 0,
-        totalQuestionSheets: updatedStats.totalQuestionSheets || 0,
-        totalUnusedPins: updatedStats.totalUnusedPins || 0,
-        totalUsedPins: updatedStats.totalUsedPins || 0,
-        totalUsers: updatedStats.totalUsers || 0,
+        totalCourses: currentStats.totalCourses || 0,
+        totalNotes: currentStats.totalNotes || 0,
+        totalQuestionSheets: currentStats.totalQuestionSheets || 0,
+        totalUnusedPins: currentStats.totalUnusedPins || 0,
+        totalUsedPins: currentStats.totalUsedPins || 0,
+        totalUsers: currentStats.totalUsers || 0,
       });
     } catch (error) {
-      console.error("Error fetching or syncing stats:", error);
+      console.error("Error fetching stats:", error);
     }
   };
 
@@ -512,249 +505,392 @@ export default function AdminPanel() {
     if (!profile) return;
 
     if (isLevel4) {
-      // Fetch system configs
-      getDoc(doc(db, 'system', 'telegram')).then((snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data() as TelegramConfig;
-          setTelegramConfig(data);
-          setEditTelegram({
-            botToken: data.botToken || '',
-            chatId: data.chatId || '',
-            isActive: data.isActive || false,
-            source: data.source || ''
-          });
-        }
-      }).catch((err) => {
-        handleFirestoreError(err, OperationType.GET, 'system/telegram');
-      });
+      let cancelled = false;
+      let unsubStats: (() => void) | null = null;
+      let unsubFallbackStats: (() => void) | null = null;
 
-      getDoc(doc(db, 'system', 'hermes')).then((snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data() as AIConfig;
-          setHermesConfig(data);
-          setEditAI({
-            provider: data.provider || 'groq',
-            baseUrl: data.baseUrl || (data.provider === 'openrouter' ? 'https://openrouter.ai/api/v1' : data.provider === 'openai' ? 'https://api.openai.com/v1' : data.provider === 'groq' ? 'https://api.groq.com/openai/v1' : 'https://api.openai.com/v1'),
-            model: data.model || '',
-            apiKey: data.apiKey || '',
-            isActive: data.isActive ?? true
-          });
-        }
-      }).catch((err) => {
-        handleFirestoreError(err, OperationType.GET, 'system/hermes');
-      });
+      const applyTelegram = (data: TelegramConfig | null) => {
+        if (!data || cancelled) return;
+        setTelegramConfig(data);
+        setEditTelegram({
+          botToken: data.botToken || '',
+          chatId: data.chatId || '',
+          isActive: data.isActive || false,
+          source: data.source || ''
+        });
+      };
 
-      getDoc(doc(db, 'system', 'magicNote')).then((snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data() as AIConfig;
-          setMagicNoteConfig(data);
-          setEditMagicNote({
-            provider: (data.provider === 'openai' || data.provider === 'custom' ? 'groq' : data.provider) || 'groq',
-            model: data.model || '',
-            apiKey: data.apiKey || '',
-            isActive: data.isActive ?? true
-          });
-        }
-      }).catch((err) => {
-        handleFirestoreError(err, OperationType.GET, 'system/magicNote');
-      });
+      const applyHermes = (data: AIConfig | null) => {
+        if (!data || cancelled) return;
+        setHermesConfig(data);
+        setEditAI({
+          provider: data.provider || 'groq',
+          baseUrl: data.baseUrl || (data.provider === 'openrouter' ? 'https://openrouter.ai/api/v1' : data.provider === 'openai' ? 'https://api.openai.com/v1' : data.provider === 'groq' ? 'https://api.groq.com/openai/v1' : 'https://api.openai.com/v1'),
+          model: data.model || '',
+          apiKey: data.apiKey || '',
+          isActive: data.isActive ?? true
+        });
+      };
 
-      // Bootstrap and sync stats
-      fetchAndSyncStats();
+      const applyMagicNote = (data: AIConfig | null) => {
+        if (!data || cancelled) return;
+        setMagicNoteConfig(data);
+        setEditMagicNote({
+          provider: (data.provider === 'openai' || data.provider === 'custom' ? 'groq' : data.provider) || 'groq',
+          model: data.model || '',
+          apiKey: data.apiKey || '',
+          isActive: data.isActive ?? true
+        });
+      };
 
-      // Listen to real-time updates for stats
-      const statsDocRef = doc(db, 'system', 'stats');
-      const unsub = onSnapshot(statsDocRef, (snap) => {
-        if (snap.exists()) {
-          const data = snap.data();
-          setStats({
-            totalCourses: data.totalCourses || 0,
-            totalNotes: data.totalNotes || 0,
-            totalQuestionSheets: data.totalQuestionSheets || 0,
-            totalUnusedPins: data.totalUnusedPins || 0,
-            totalUsedPins: data.totalUsedPins || 0,
-            totalUsers: data.totalUsers || 0,
-          });
-        }
-      });
-      return () => unsub();
+      const applyStats = (data: Record<string, any> | null) => {
+        if (!data || cancelled) return;
+        setStats({
+          totalCourses: data.totalCourses || 0,
+          totalNotes: data.totalNotes || 0,
+          totalQuestionSheets: data.totalQuestionSheets || 0,
+          totalUnusedPins: data.totalUnusedPins || 0,
+          totalUsedPins: data.totalUsedPins || 0,
+          totalUsers: data.totalUsers || 0,
+        });
+      };
+
+      const fallbackDirectMount = () => {
+        getDoc(doc(db, 'system', 'telegram')).then((snapshot) => {
+          if (snapshot.exists()) applyTelegram(snapshot.data() as TelegramConfig);
+        }).catch((err) => handleFirestoreError(err, OperationType.GET, 'system/telegram'));
+
+        getDoc(doc(db, 'system', 'hermes')).then((snapshot) => {
+          if (snapshot.exists()) applyHermes(snapshot.data() as AIConfig);
+        }).catch((err) => handleFirestoreError(err, OperationType.GET, 'system/hermes'));
+
+        getDoc(doc(db, 'system', 'magicNote')).then((snapshot) => {
+          if (snapshot.exists()) applyMagicNote(snapshot.data() as AIConfig);
+        }).catch((err) => handleFirestoreError(err, OperationType.GET, 'system/magicNote'));
+
+        void fetchAndSyncStats();
+
+        const statsDocRef = doc(db, 'system', 'stats');
+        unsubFallbackStats = onSnapshot(statsDocRef, (snap) => {
+          if (snap.exists()) applyStats(snap.data());
+        });
+      };
+
+      if (user) {
+        void (async () => {
+          try {
+            const boot = await bootstrapAdminResources(
+              user,
+              ['system:telegram', 'system:hermes', 'system:magicNote', 'system:stats'],
+              { refresh: refreshTrigger > 0 }
+            );
+            if (cancelled) return;
+            applyTelegram(boot['system:telegram'] || null);
+            applyHermes(boot['system:hermes'] || null);
+            applyMagicNote(boot['system:magicNote'] || null);
+            applyStats(boot['system:stats'] || null);
+
+            unsubStats = subscribeProxiedResource<Record<string, any> | null>(
+              user,
+              'system:stats',
+              (docData) => applyStats(docData),
+              {
+                onError: (err) => {
+                  if (!cancelled && !unsubFallbackStats && err instanceof ProxyBackendUnavailableError) {
+                    unsubFallbackStats = onSnapshot(doc(db, 'system', 'stats'), (snap) => {
+                      if (snap.exists()) applyStats(snap.data());
+                    });
+                  }
+                },
+              }
+            );
+          } catch (err) {
+            if (!cancelled && err instanceof ProxyBackendUnavailableError) {
+              fallbackDirectMount();
+            }
+          }
+        })();
+      }
+
+      return () => {
+        cancelled = true;
+        if (unsubStats) unsubStats();
+        if (unsubFallbackStats) unsubFallbackStats();
+      };
     }
-  }, [profile, refreshTrigger]);
+  }, [profile, user, isLevel4, refreshTrigger]);
 
-  // Route-Specific Resource Loader to cut database read operations by 99%
+  // Route-Specific Resource Loader backed by Render Read-Proxy & SSE
   useEffect(() => {
     if (!profile) return;
     const path = location.pathname;
+    let cancelled = false;
+    const unsubs: Array<() => void> = [];
 
     const isLevel4Only = (profile?.level === '4' || String(profile?.level) === '4') && !isLevel5;
     const userUni = (profile?.At || 'futo').toLowerCase().trim();
     const isOverview = path === '/administrator' || path === '/administrator/';
 
-    // Fetch courses when on courses, notes, questions, videos, mcp, or system tabs, or overview
-    const needCourses = path.includes('/courses') || path.includes('/notes') || path.includes('/questions') || path.includes('/videos') || path.includes('/system') || path.includes('/mcp') || isOverview;
-    if (needCourses && courses.length === 0) {
-      getDocs(collection(db, 'courses')).then((snapshot) => {
-        let fetchedCourses = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Course));
-        if (isLevel4Only && profile?.At) {
-          fetchedCourses = fetchedCourses.filter(c => (c.At || 'futo').toLowerCase().trim() === userUni);
-        }
-        fetchedCourses.sort((a, b) => safeCompareStrings(a.code, b.code));
-        setCourses(fetchedCourses);
-      }).catch((err) => {
-        handleFirestoreError(err, OperationType.LIST, 'courses');
+    const applyCoursesData = (rawCourses: Course[]) => {
+      if (cancelled) return;
+      let fetchedCourses = [...rawCourses];
+      if (isLevel4Only && profile?.At) {
+        fetchedCourses = fetchedCourses.filter(c => (c.At || 'futo').toLowerCase().trim() === userUni);
+      }
+      fetchedCourses.sort((a, b) => safeCompareStrings(a.code, b.code));
+      setCourses(fetchedCourses);
+    };
+
+    const applyNotesData = (rawNotes: Note[], coursesForMap: Course[]) => {
+      if (cancelled) return;
+      const courseUniMap: Record<string, string> = {};
+      coursesForMap.forEach(c => {
+        courseUniMap[c.id] = (c.At || 'futo').toLowerCase().trim();
       });
-    }
+      let fetchedNotes = [...rawNotes];
+      if (isLevel4Only && profile?.At) {
+        fetchedNotes = fetchedNotes.filter(n => {
+          const noteUni = n.At ? n.At.toLowerCase().trim() : (n.courseId ? courseUniMap[n.courseId] : undefined);
+          return (noteUni || 'futo') === userUni;
+        });
+      }
+      setNotes(fetchedNotes);
+    };
 
-    // Fetch notes when on notes, videos, or mcp tab, or overview for level 4
-    const needNotes = path.includes('/notes') || path.includes('/videos') || path.includes('/mcp') || (isOverview && isLevel4Only);
-    if (needNotes && notes.length === 0) {
-      Promise.all([
-        getDocs(collection(db, 'notes')),
-        courses.length === 0 ? getDocs(collection(db, 'courses')) : Promise.resolve(null)
-      ]).then(([notesSnapshot, coursesSnapshot]) => {
-        const courseUniMap: Record<string, string> = {};
-        if (coursesSnapshot) {
-          coursesSnapshot.docs.forEach(d => {
-            const data = d.data();
-            courseUniMap[d.id] = (data.At || 'futo').toLowerCase().trim();
-          });
-        } else {
-          courses.forEach(c => {
-            courseUniMap[c.id] = (c.At || 'futo').toLowerCase().trim();
-          });
-        }
-
-        let fetchedNotes = notesSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Note));
-        if (isLevel4Only && profile?.At) {
-          fetchedNotes = fetchedNotes.filter(n => {
-            const noteUni = n.At ? n.At.toLowerCase().trim() : (n.courseId ? courseUniMap[n.courseId] : undefined);
-            return (noteUni || 'futo') === userUni;
-          });
-        }
-        setNotes(fetchedNotes);
-      }).catch((err) => {
-        handleFirestoreError(err, OperationType.LIST, 'notes');
+    const applySheetsData = (rawSheets: QuestionSheet[], coursesForMap: Course[]) => {
+      if (cancelled) return;
+      const courseUniMap: Record<string, string> = {};
+      coursesForMap.forEach(c => {
+        courseUniMap[c.id] = (c.At || 'futo').toLowerCase().trim();
       });
-    }
+      let fetchedSheets = [...rawSheets];
+      if (isLevel4Only && profile?.At) {
+        fetchedSheets = fetchedSheets.filter(s => {
+          const sheetUni = s.At ? s.At.toLowerCase().trim() : (s.courseId ? courseUniMap[s.courseId] : undefined);
+          return (sheetUni || 'futo') === userUni;
+        });
+      }
+      setQuestionSheets(fetchedSheets);
+    };
 
-    // Fetch questionSheets when on questions or mcp tab, or overview for level 4
-    const needQuestionSheets = path.includes('/questions') || path.includes('/mcp') || (isOverview && isLevel4Only);
-    if (needQuestionSheets && questionSheets.length === 0) {
-      Promise.all([
-        getDocs(collection(db, 'questionSheets')),
-        courses.length === 0 ? getDocs(collection(db, 'courses')) : Promise.resolve(null)
-      ]).then(([sheetsSnapshot, coursesSnapshot]) => {
-        const courseUniMap: Record<string, string> = {};
-        if (coursesSnapshot) {
-          coursesSnapshot.docs.forEach(d => {
-            const data = d.data();
-            courseUniMap[d.id] = (data.At || 'futo').toLowerCase().trim();
-          });
-        } else {
-          courses.forEach(c => {
-            courseUniMap[c.id] = (c.At || 'futo').toLowerCase().trim();
-          });
-        }
+    const applyAnnouncementsData = (rawAnnouncements: Announcement[]) => {
+      if (cancelled) return;
+      let list = [...rawAnnouncements];
+      if (isLevel4Only && profile?.At) {
+        list = list.filter(ann => ann.At === profile.At);
+      }
+      setAnnouncements(list.sort((a, b) => safeCompareDates(a.createdAt, b.createdAt)));
+    };
 
-        let fetchedSheets = sheetsSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as QuestionSheet));
-        if (isLevel4Only && profile?.At) {
-          fetchedSheets = fetchedSheets.filter(s => {
-            const sheetUni = s.At ? s.At.toLowerCase().trim() : (s.courseId ? courseUniMap[s.courseId] : undefined);
-            return (sheetUni || 'futo') === userUni;
-          });
-        }
-        setQuestionSheets(fetchedSheets);
-      }).catch((err) => {
-        handleFirestoreError(err, OperationType.LIST, 'questionSheets');
-      });
-    }
+    const applyNewsData = (rawNews: NewsItem[]) => {
+      if (cancelled) return;
+      let list = [...rawNews];
+      if (isLevel4Only && profile?.At) {
+        list = list.filter(n => n.At === profile.At);
+      }
+      setNewsList(list.sort((a, b) => safeCompareDates(a.createdAt, b.createdAt)));
+    };
 
-    // Fetch announcements when on notifier tab
-    const needAnnouncements = path.includes('/notifier');
-    if (needAnnouncements && announcements.length === 0) {
-      getDocs(collection(db, 'announcements')).then((snapshot) => {
-        let fetchedAnnouncements = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Announcement));
-        const isLevel4Only = profile?.level === '4' && !isLevel5;
-        if (isLevel4Only && profile?.At) {
-          fetchedAnnouncements = fetchedAnnouncements.filter(ann => ann.At === profile.At);
-        }
-        setAnnouncements(fetchedAnnouncements.sort((a, b) => safeCompareDates(a.createdAt, b.createdAt)));
-      }).catch((err) => {
-        handleFirestoreError(err, OperationType.LIST, 'announcements');
-      });
-    }
+    const applyActivationCodesData = (allPins: ActivationCode[]) => {
+      if (cancelled) return;
+      setAllActivationCodes(allPins);
+      let visiblePins = allPins;
+      if (isLevel4Only) {
+        visiblePins = allPins.filter(p => {
+          const isVendorPurchase = !!(p.isOnDemand || p.isBulkRestocked || (typeof p.paymentReference === 'string' && p.paymentReference.trim().length > 0) || p.paymentProvider === 'takano_pay');
+          if (isVendorPurchase) return false;
+          const pinUni = (p.At || 'futo').toLowerCase().trim();
+          if (pinUni !== userUni) return false;
+          return true;
+        });
+      }
+      const sortedUnused = visiblePins.filter(p => !p.isUsed && !p.assignedTo).sort((a, b) => safeCompareDates(a.createdAt, b.createdAt));
+      const sortedUsed = visiblePins.filter(p => p.isUsed).sort((a, b) => safeCompareDates(a.usedAt || a.createdAt, b.usedAt || b.createdAt));
+      const sortedTransferred = visiblePins.filter(p => p.assignedTo).sort((a, b) => safeCompareDates(a.createdAt, b.createdAt));
+      setUnusedPins(sortedUnused);
+      setUsedPins(sortedUsed);
+      setTransferredPins(sortedTransferred);
+    };
 
-    // Fetch news when on news tab
-    const needNews = path.includes('/news');
-    if (needNews && newsList.length === 0) {
-      getDocs(collection(db, 'news')).then((snapshot) => {
-        let fetchedNews = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as NewsItem));
-        const isLevel4Only = profile?.level === '4' && !isLevel5;
-        if (isLevel4Only && profile?.At) {
-          fetchedNews = fetchedNews.filter(n => n.At === profile.At);
-        }
-        setNewsList(fetchedNews.sort((a, b) => safeCompareDates(a.createdAt, b.createdAt)));
-      }).catch((err) => {
-        handleFirestoreError(err, OperationType.LIST, 'news');
-      });
-    }
-
-    // Fetch activationCodes when on pins tab OR if the user is Level 3 (vendor ONLY receives activation codes) OR overview for level 4
-    const needPins = path.includes('/pins') || profile.level === '3' || (isOverview && isLevel4Only);
-    if (needPins && unusedPins.length === 0 && usedPins.length === 0) {
-      getDocs(collection(db, 'activationCodes')).then((snapshot) => {
-        const allPins = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as ActivationCode));
-        setAllActivationCodes(allPins);
-        if (profile.level === '3') {
-          const sortedUnused = allPins.filter(p => !p.isUsed && p.assignedTo === user?.uid).sort((a, b) => safeCompareDates(a.createdAt, b.createdAt));
-          const sortedUsed = allPins.filter(p => p.isUsed && p.assignedTo === user?.uid).sort((a, b) => safeCompareDates(a.usedAt || a.createdAt, b.usedAt || b.createdAt));
-          setUnusedPins(sortedUnused);
-          setUsedPins(sortedUsed);
+    // Level 3 Vendors only read their own assigned pins directly (scoped query, minimal reads)
+    if (profile.level === '3') {
+      const needVendorPins = path.includes('/pins') || !unusedPins.length;
+      if (needVendorPins && user?.uid) {
+        const vendorPinsQuery = query(
+          collection(db, 'activationCodes'),
+          where('assignedTo', '==', user.uid)
+        );
+        getDocs(vendorPinsQuery).then((snapshot) => {
+          if (cancelled) return;
+          const vendorPins = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as ActivationCode));
+          setAllActivationCodes(vendorPins);
+          setUnusedPins(vendorPins.filter(p => !p.isUsed).sort((a, b) => safeCompareDates(a.createdAt, b.createdAt)));
+          setUsedPins(vendorPins.filter(p => p.isUsed).sort((a, b) => safeCompareDates(a.usedAt || a.createdAt, b.usedAt || b.createdAt)));
           setTransferredPins([]);
-        } else {
-          // If Level 4 (and not Level 5 Superadmin):
-          // 1. Level 4 Admins should not be able to see activation pins created via vendor purchases (restock via Takano Pay).
-          // 2. Level 4 Admins should not be able to see activation pins created by level 4 admins of any other university.
-          let visiblePins = allPins;
-          if (isLevel4Only) {
-            visiblePins = allPins.filter(p => {
-              // Exclude vendor purchases (restock or on-demand, Takano Pay or previous payment methods)
-              const isVendorPurchase = !!(p.isOnDemand || p.isBulkRestocked || (typeof p.paymentReference === 'string' && p.paymentReference.trim().length > 0) || p.paymentProvider === 'takano_pay');
-              if (isVendorPurchase) return false;
-
-              // Exclude activation pins created by admins of any other university
-              const pinUni = (p.At || 'futo').toLowerCase().trim();
-              if (pinUni !== userUni) return false;
-
-              return true;
-            });
-          }
-
-          const sortedUnused = visiblePins.filter(p => !p.isUsed && !p.assignedTo).sort((a, b) => safeCompareDates(a.createdAt, b.createdAt));
-          const sortedUsed = visiblePins.filter(p => p.isUsed).sort((a, b) => safeCompareDates(a.usedAt || a.createdAt, b.usedAt || b.createdAt));
-          const sortedTransferred = visiblePins.filter(p => p.assignedTo).sort((a, b) => safeCompareDates(a.createdAt, b.createdAt));
-          setUnusedPins(sortedUnused);
-          setUsedPins(sortedUsed);
-          setTransferredPins(sortedTransferred);
-        }
-      }).catch((err) => {
-        handleFirestoreError(err, OperationType.LIST, 'activationCodes');
-      });
+        }).catch((err) => {
+          handleFirestoreError(err, OperationType.LIST, 'activationCodes');
+        });
+      }
+      return () => {
+        cancelled = true;
+      };
     }
-  }, [profile, location.pathname, refreshTrigger]);
+
+    const needCourses = path.includes('/courses') || path.includes('/notes') || path.includes('/questions') || path.includes('/videos') || path.includes('/system') || path.includes('/mcp') || isOverview;
+    // Notice /mcp no longer eagerly preloads all notes or questionSheets; Heal tab & Proposal Inspector fetch on demand via proxy
+    const needNotes = path.includes('/notes') || path.includes('/videos') || (isOverview && isLevel4Only);
+    const needQuestionSheets = path.includes('/questions') || (isOverview && isLevel4Only);
+    const needAnnouncements = path.includes('/notifier');
+    const needNews = path.includes('/news');
+    const needPins = path.includes('/pins') || (isOverview && isLevel4Only);
+
+    const loadViaDirectFallback = () => {
+      if (needCourses && courses.length === 0) {
+        getDocs(collection(db, 'courses')).then((snapshot) => {
+          applyCoursesData(snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Course)));
+        }).catch((err) => handleFirestoreError(err, OperationType.LIST, 'courses'));
+      }
+      if (needNotes && notes.length === 0) {
+        Promise.all([
+          getDocs(collection(db, 'notes')),
+          courses.length === 0 ? getDocs(collection(db, 'courses')) : Promise.resolve(null)
+        ]).then(([notesSnapshot, coursesSnapshot]) => {
+          const courseList = coursesSnapshot
+            ? coursesSnapshot.docs.map(d => ({ id: d.id, ...d.data() } as Course))
+            : courses;
+          applyNotesData(notesSnapshot.docs.map(d => ({ id: d.id, ...d.data() } as Note)), courseList);
+        }).catch((err) => handleFirestoreError(err, OperationType.LIST, 'notes'));
+      }
+      if (needQuestionSheets && questionSheets.length === 0) {
+        Promise.all([
+          getDocs(collection(db, 'questionSheets')),
+          courses.length === 0 ? getDocs(collection(db, 'courses')) : Promise.resolve(null)
+        ]).then(([sheetsSnapshot, coursesSnapshot]) => {
+          const courseList = coursesSnapshot
+            ? coursesSnapshot.docs.map(d => ({ id: d.id, ...d.data() } as Course))
+            : courses;
+          applySheetsData(sheetsSnapshot.docs.map(d => ({ id: d.id, ...d.data() } as QuestionSheet)), courseList);
+        }).catch((err) => handleFirestoreError(err, OperationType.LIST, 'questionSheets'));
+      }
+      if (needAnnouncements && announcements.length === 0) {
+        getDocs(collection(db, 'announcements')).then((snapshot) => {
+          applyAnnouncementsData(snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Announcement)));
+        }).catch((err) => handleFirestoreError(err, OperationType.LIST, 'announcements'));
+      }
+      if (needNews && newsList.length === 0) {
+        getDocs(collection(db, 'news')).then((snapshot) => {
+          applyNewsData(snapshot.docs.map(d => ({ id: d.id, ...d.data() } as NewsItem)));
+        }).catch((err) => handleFirestoreError(err, OperationType.LIST, 'news'));
+      }
+      if (needPins && unusedPins.length === 0 && usedPins.length === 0) {
+        getDocs(collection(db, 'activationCodes')).then((snapshot) => {
+          applyActivationCodesData(snapshot.docs.map(d => ({ id: d.id, ...d.data() } as ActivationCode)));
+        }).catch((err) => handleFirestoreError(err, OperationType.LIST, 'activationCodes'));
+      }
+    };
+
+    if (!user || !isLevel4) return;
+
+    const keysToLoad: ProxyResourceKey[] = [];
+    if (needCourses || needNotes || needQuestionSheets) keysToLoad.push('courses');
+    if (needNotes) keysToLoad.push('notes');
+    if (needQuestionSheets) keysToLoad.push('questionSheets');
+    if (needAnnouncements) keysToLoad.push('announcements');
+    if (needNews) keysToLoad.push('news');
+    if (needPins) keysToLoad.push('activationCodes');
+
+    if (keysToLoad.length === 0) return;
+
+    void (async () => {
+      try {
+        const boot = await bootstrapAdminResources(user, keysToLoad);
+        if (cancelled) return;
+
+        const effectiveCourses: Course[] = Array.isArray(boot.courses) ? boot.courses : courses;
+        if (needCourses && Array.isArray(boot.courses)) {
+          applyCoursesData(boot.courses);
+        }
+        if (needNotes && Array.isArray(boot.notes)) {
+          applyNotesData(boot.notes, effectiveCourses);
+        }
+        if (needQuestionSheets && Array.isArray(boot.questionSheets)) {
+          applySheetsData(boot.questionSheets, effectiveCourses);
+        }
+        if (needAnnouncements && Array.isArray(boot.announcements)) {
+          applyAnnouncementsData(boot.announcements);
+        }
+        if (needNews && Array.isArray(boot.news)) {
+          applyNewsData(boot.news);
+        }
+        if (needPins && Array.isArray(boot.activationCodes)) {
+          applyActivationCodesData(boot.activationCodes);
+        }
+
+        // Subscribe to live SSE updates for active route keys (0 extra Firestore reads)
+        if (needCourses) {
+          unsubs.push(subscribeProxiedResource<Course[]>(user, 'courses', (list) => applyCoursesData(list)));
+        }
+        if (needNotes) {
+          unsubs.push(subscribeProxiedResource<Note[]>(user, 'notes', (list) => applyNotesData(list, effectiveCourses)));
+        }
+        if (needQuestionSheets) {
+          unsubs.push(subscribeProxiedResource<QuestionSheet[]>(user, 'questionSheets', (list) => applySheetsData(list, effectiveCourses)));
+        }
+        if (needAnnouncements) {
+          unsubs.push(subscribeProxiedResource<Announcement[]>(user, 'announcements', (list) => applyAnnouncementsData(list)));
+        }
+        if (needNews) {
+          unsubs.push(subscribeProxiedResource<NewsItem[]>(user, 'news', (list) => applyNewsData(list)));
+        }
+        if (needPins) {
+          unsubs.push(subscribeProxiedResource<ActivationCode[]>(user, 'activationCodes', (list) => applyActivationCodesData(list)));
+        }
+      } catch (err) {
+        if (!cancelled && err instanceof ProxyBackendUnavailableError) {
+          loadViaDirectFallback();
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      unsubs.forEach(u => u());
+    };
+  }, [profile, user, isLevel4, isLevel5, location.pathname, refreshTrigger]);
 
   useEffect(() => {
     if (!selectedVideoNote) {
       setVideoQuestions([]);
       return;
     }
-    const q = query(collection(db, `notes/${selectedVideoNote.id}/videoQuestions`));
-    getDocs(q).then((snapshot) => {
-      setVideoQuestions(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as VideoQuestion)));
-    }).catch((err) => {
-      console.error("Error fetching video questions:", err);
-    });
-  }, [selectedVideoNote, refreshTrigger]);
+    let cancelled = false;
+    void (async () => {
+      if (user && isLevel4) {
+        try {
+          const items = await fetchProxiedVideoQuestions(user, selectedVideoNote.id);
+          if (!cancelled) setVideoQuestions(items as VideoQuestion[]);
+          return;
+        } catch (err) {
+          if (!(err instanceof ProxyBackendUnavailableError)) {
+            console.error("Error fetching video questions:", err);
+            return;
+          }
+        }
+      }
+      try {
+        const q = query(collection(db, `notes/${selectedVideoNote.id}/videoQuestions`));
+        const snapshot = await getDocs(q);
+        if (!cancelled) {
+          setVideoQuestions(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as VideoQuestion)));
+        }
+      } catch (err) {
+        console.error("Error fetching video questions:", err);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedVideoNote, user, isLevel4, refreshTrigger]);
 
   const handleLinkVideo = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -762,6 +898,15 @@ export default function AdminPanel() {
     setLoading(true);
     try {
       await updateDoc(doc(db, 'notes', videoLinkNoteId), { videoUrl });
+      const existing = notes.find(n => n.id === videoLinkNoteId);
+      if (user) {
+        void notifyProxiedMutation(user, [{
+          key: 'notes',
+          op: 'upsert',
+          docId: videoLinkNoteId,
+          docData: existing ? { ...existing, videoUrl } : { id: videoLinkNoteId, videoUrl },
+        }]);
+      }
       toast.success('Video linked to note');
       setNotes(prev => prev.map(n => n.id === videoLinkNoteId ? { ...n, videoUrl } : n));
       setVideoUrl('');
@@ -778,13 +923,22 @@ export default function AdminPanel() {
     if (!selectedVideoNote || !newVideoQuestion.text || !newVideoQuestion.correctAnswer) return;
     setLoading(true);
     try {
-      await addDoc(collection(db, `notes/${selectedVideoNote.id}/videoQuestions`), {
+      const qPayload = {
         noteId: selectedVideoNote.id,
         text: newVideoQuestion.text,
         correctAnswer: newVideoQuestion.correctAnswer,
         incorrectAnswers: newVideoQuestion.incorrectAnswers.filter(a => a.trim()),
         createdAt: new Date().toISOString()
-      });
+      };
+      const added = await addDoc(collection(db, `notes/${selectedVideoNote.id}/videoQuestions`), qPayload);
+      if (user) {
+        void notifyProxiedMutation(user, [{
+          key: 'notes',
+          op: 'invalidate',
+          videoQuestionsNoteId: selectedVideoNote.id,
+        }]);
+      }
+      setVideoQuestions(prev => [...prev, { id: added.id, ...qPayload } as VideoQuestion]);
       setNewVideoQuestion({ text: '', correctAnswer: '', incorrectAnswers: ['', '', ''] });
       toast.success('Question added to video');
       triggerRefresh();
@@ -804,6 +958,14 @@ export default function AdminPanel() {
       onConfirm: async () => {
         try {
           await deleteDoc(doc(db, `notes/${noteId}/videoQuestions`, qId));
+          if (user) {
+            void notifyProxiedMutation(user, [{
+              key: 'notes',
+              op: 'invalidate',
+              videoQuestionsNoteId: noteId,
+            }]);
+          }
+          setVideoQuestions(prev => prev.filter(q => q.id !== qId));
           toast.success('Video question deleted');
           triggerRefresh();
         } catch (error: any) {
@@ -817,6 +979,15 @@ export default function AdminPanel() {
     setLoading(true);
     try {
       await updateDoc(doc(db, 'notes', noteId), { videoUrl: '' });
+      const existing = notes.find(n => n.id === noteId);
+      if (user) {
+        void notifyProxiedMutation(user, [{
+          key: 'notes',
+          op: 'upsert',
+          docId: noteId,
+          docData: existing ? { ...existing, videoUrl: '' } : { id: noteId, videoUrl: '' },
+        }]);
+      }
       toast.success('Video deleted successfully');
       setNotes(prev => prev.map(n => n.id === noteId ? { ...n, videoUrl: '' } : n));
       if (selectedVideoNote?.id === noteId) {
@@ -844,6 +1015,23 @@ export default function AdminPanel() {
     });
   };
 
+  const resolveUserByStudentId = async (studentIdValue: string): Promise<any | null> => {
+    const cleanId = studentIdValue.toString().trim();
+    if (user && isLevel4) {
+      try {
+        const found = await lookupProxiedUser(user, { studentId: cleanId });
+        if (found) return found;
+      } catch (err) {
+        if (!(err instanceof ProxyBackendUnavailableError)) throw err;
+      }
+    }
+    const q = query(collection(db, 'users'), where('studentId', '==', cleanId));
+    const querySnap = await getDocs(q);
+    if (querySnap.empty) return null;
+    const d = querySnap.docs[0];
+    return { id: d.id, ...d.data() };
+  };
+
   const handleElevate = async (level: UserLevel) => {
     if (!targetUid) return;
     if (level === '4' && !isLevel5) {
@@ -852,18 +1040,21 @@ export default function AdminPanel() {
     }
     setLoading(true);
     try {
-      const q = query(collection(db, 'users'), where('studentId', '==', targetUid.toString().trim()));
-      const querySnap = await getDocs(q);
-      if (querySnap.empty) {
+      const userData = await resolveUserByStudentId(targetUid);
+      if (!userData) {
         toast.error('User with this Student ID not found');
         return;
       }
-      const userDoc = querySnap.docs[0];
-      const userRef = userDoc.ref;
-      const userData = userDoc.data();
-      const actualUid = userDoc.id;
-
+      const userRef = doc(db, 'users', userData.id);
       await updateDoc(userRef, { level });
+      if (user) {
+        void notifyProxiedMutation(user, [{
+          key: 'users',
+          op: 'upsert',
+          docId: userData.id,
+          docData: { ...userData, level },
+        }]);
+      }
       toast.success(`User elevated to Level ${level}`);
 
       setTargetUid('');
@@ -878,21 +1069,25 @@ export default function AdminPanel() {
     if (!targetUid) return;
     setLoading(true);
     try {
-      const q = query(collection(db, 'users'), where('studentId', '==', targetUid.toString().trim()));
-      const querySnap = await getDocs(q);
-      if (querySnap.empty) {
+      const userData = await resolveUserByStudentId(targetUid);
+      if (!userData) {
         toast.error('User with this Student ID not found');
         return;
       }
-      const userDoc = querySnap.docs[0];
-      const userRef = userDoc.ref;
-      const userData = userDoc.data();
-      const actualUid = userDoc.id;
-      
-      await updateDoc(userRef, { 
-        isBanned, 
-        banReason: isBanned ? banReason : '' 
-      });
+      const userRef = doc(db, 'users', userData.id);
+      const patch = {
+        isBanned,
+        banReason: isBanned ? banReason : ''
+      };
+      await updateDoc(userRef, patch);
+      if (user) {
+        void notifyProxiedMutation(user, [{
+          key: 'users',
+          op: 'upsert',
+          docId: userData.id,
+          docData: { ...userData, ...patch },
+        }]);
+      }
       toast.success(isBanned ? 'User banned' : 'User unbanned');
 
       setTargetUid('');
@@ -912,14 +1107,11 @@ export default function AdminPanel() {
     setLoading(true);
     setLookupResult(null);
     try {
-      const q = query(collection(db, 'users'), where('studentId', '==', lookupStudentId.trim()));
-      const querySnap = await getDocs(q);
-      if (querySnap.empty) {
+      const userData = await resolveUserByStudentId(lookupStudentId.trim());
+      if (!userData) {
         toast.error('User with this Student ID not found');
         return;
       }
-      const userDoc = querySnap.docs[0];
-      const userData = userDoc.data();
       setLookupResult({
         username: userData.username || 'N/A',
         studentId: userData.studentId || 'N/A',
@@ -940,6 +1132,9 @@ export default function AdminPanel() {
       await updateDoc(doc(db, 'system', 'config'), {
         lastAcademicUpdate: Date.now()
       });
+      if (user && isLevel4) {
+        void notifyProxiedMutation(user, [{ key: 'system:config', op: 'invalidate' }]);
+      }
     } catch (e) {
       // Non-blocking fallback
     }
@@ -951,6 +1146,7 @@ export default function AdminPanel() {
     try {
       const parsedUnits = Number(newCourse.units);
       const unitsValue = !isNaN(parsedUnits) && parsedUnits > 0 ? parsedUnits : 3;
+      const nowIso = new Date().toISOString();
 
       const docRef = await addDoc(collection(db, 'courses'), {
         ...newCourse,
@@ -958,7 +1154,7 @@ export default function AdminPanel() {
         department: newCourse.department || null,
         disabled: newCourse.disabled || false,
         At: profile?.At || 'futo',
-        createdAt: new Date().toISOString()
+        createdAt: nowIso
       });
       
       triggerAcademicUpdateStamp();
@@ -977,9 +1173,15 @@ export default function AdminPanel() {
         units: unitsValue,
         disabled: newCourse.disabled || false,
         At: profile?.At || 'futo',
-        createdAt: new Date().toISOString()
+        createdAt: nowIso
       };
       setCourses(prev => [...prev, createdCourse].sort((a, b) => safeCompareStrings(a.code, b.code)));
+      if (user) {
+        void notifyProxiedMutation(user, [
+          { key: 'courses', op: 'upsert', docId: docRef.id, docData: createdCourse },
+          { key: 'system:stats', op: 'invalidate' },
+        ]);
+      }
 
       toast.success('Course created successfully');
       setNewCourse({ code: '', title: '', semester: '1st', level: '100', department: 'general', units: 3, disabled: false });
@@ -997,22 +1199,28 @@ export default function AdminPanel() {
     try {
       const parsedUnits = Number(editCourse.units);
       const unitsValue = !isNaN(parsedUnits) && parsedUnits > 0 ? parsedUnits : 3;
+      const nowIso = new Date().toISOString();
 
       await updateDoc(doc(db, 'courses', courseToEdit.id), {
         ...editCourse,
         units: unitsValue,
-        updatedAt: new Date().toISOString()
+        updatedAt: nowIso
       });
 
       triggerAcademicUpdateStamp();
       
-      // Update local state
-      setCourses(prev => prev.map(c => c.id === courseToEdit.id ? { 
-        ...c, 
-        ...editCourse, 
+      const updatedCourse: Course = {
+        ...courseToEdit,
+        ...editCourse,
         units: unitsValue,
-        department: editCourse.department === 'general' ? undefined : editCourse.department 
-      } as Course : c));
+        department: editCourse.department === 'general' ? undefined : editCourse.department,
+        updatedAt: nowIso,
+      } as Course;
+      // Update local state
+      setCourses(prev => prev.map(c => c.id === courseToEdit.id ? updatedCourse : c));
+      if (user) {
+        void notifyProxiedMutation(user, [{ key: 'courses', op: 'upsert', docId: courseToEdit.id, docData: updatedCourse }]);
+      }
 
       toast.success('Course updated successfully');
       setCourseToEdit(null);
@@ -1026,19 +1234,21 @@ export default function AdminPanel() {
   const handleToggleCourseDisabled = async (course: Course) => {
     if (!isLevel4) return;
     const nextDisabled = !course.disabled;
+    const nowIso = new Date().toISOString();
     setLoading(true);
     try {
       await updateDoc(doc(db, 'courses', course.id), {
         disabled: nextDisabled,
-        updatedAt: new Date().toISOString()
+        updatedAt: nowIso
       });
 
       triggerAcademicUpdateStamp();
 
-      setCourses(prev => prev.map(c => c.id === course.id ? {
-        ...c,
-        disabled: nextDisabled
-      } : c));
+      const updatedCourse = { ...course, disabled: nextDisabled, updatedAt: nowIso };
+      setCourses(prev => prev.map(c => c.id === course.id ? updatedCourse : c));
+      if (user) {
+        void notifyProxiedMutation(user, [{ key: 'courses', op: 'upsert', docId: course.id, docData: updatedCourse }]);
+      }
 
       toast.success(`${course.code} ${nextDisabled ? 'disabled' : 'enabled'} successfully`);
     } catch (error: any) {
@@ -1059,26 +1269,39 @@ export default function AdminPanel() {
     
     try {
       const deleteOps: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
-      
-      // 1. Delete associated notes
-      const notesQuery = query(collection(db, 'notes'), where('courseId', '==', courseToDelete));
-      const notesSnap = await getDocs(notesQuery);
-      console.log(`Found ${notesSnap.size} associated notes to delete`);
-      notesSnap.docs.forEach(d => deleteOps.push((batch) => batch.delete(d.ref)));
-      
-      // 2. Delete associated question sheets
-      const sheetsQuery = query(collection(db, 'questionSheets'), where('courseId', '==', courseToDelete));
-      const sheetsSnap = await getDocs(sheetsQuery);
-      console.log(`Found ${sheetsSnap.size} associated question sheets to delete`);
-      sheetsSnap.docs.forEach(d => deleteOps.push((batch) => batch.delete(d.ref)));
-      
-      // 3. Delete associated questions (they have courseId too)
-      const questionsQuery = query(collection(db, 'questions'), where('courseId', '==', courseToDelete));
-      const questionsSnap = await getDocs(questionsQuery);
-      console.log(`Found ${questionsSnap.size} associated questions to delete`);
-      questionsSnap.docs.forEach(d => deleteOps.push((batch) => batch.delete(d.ref)));
-      
-      // 4. Finally delete the course itself
+      let noteIdsToDelete: string[] = [];
+      let sheetIdsToDelete: string[] = [];
+      let questionIdsToDelete: string[] = [];
+
+      let usedProxy = false;
+      if (user && isLevel4) {
+        try {
+          const [allProxyNotes, allProxySheets, allProxyQuestions] = await Promise.all([
+            fetchProxiedResource<Note[]>(user, 'notes'),
+            fetchProxiedResource<QuestionSheet[]>(user, 'questionSheets'),
+            fetchProxiedResource<Question[]>(user, 'questions'),
+          ]);
+          noteIdsToDelete = allProxyNotes.filter(n => n.courseId === courseToDelete).map(n => n.id);
+          sheetIdsToDelete = allProxySheets.filter(s => s.courseId === courseToDelete).map(s => s.id);
+          questionIdsToDelete = allProxyQuestions.filter(q => q.courseId === courseToDelete).map(q => q.id);
+          usedProxy = true;
+        } catch (err) {
+          if (!(err instanceof ProxyBackendUnavailableError)) throw err;
+        }
+      }
+
+      if (!usedProxy) {
+        const notesSnap = await getDocs(query(collection(db, 'notes'), where('courseId', '==', courseToDelete)));
+        noteIdsToDelete = notesSnap.docs.map(d => d.id);
+        const sheetsSnap = await getDocs(query(collection(db, 'questionSheets'), where('courseId', '==', courseToDelete)));
+        sheetIdsToDelete = sheetsSnap.docs.map(d => d.id);
+        const questionsSnap = await getDocs(query(collection(db, 'questions'), where('courseId', '==', courseToDelete)));
+        questionIdsToDelete = questionsSnap.docs.map(d => d.id);
+      }
+
+      noteIdsToDelete.forEach(id => deleteOps.push((batch) => batch.delete(doc(db, 'notes', id))));
+      sheetIdsToDelete.forEach(id => deleteOps.push((batch) => batch.delete(doc(db, 'questionSheets', id))));
+      questionIdsToDelete.forEach(id => deleteOps.push((batch) => batch.delete(doc(db, 'questions', id))));
       deleteOps.push((batch) => batch.delete(doc(db, 'courses', courseToDelete)));
       
       await commitBatchInChunks(deleteOps);
@@ -1086,15 +1309,27 @@ export default function AdminPanel() {
 
       // Update system stats trackers
       await updateStatCount('totalCourses', -1);
-      if (notesSnap.size > 0) {
-        await updateStatCount('totalNotes', -notesSnap.size);
+      if (noteIdsToDelete.length > 0) {
+        await updateStatCount('totalNotes', -noteIdsToDelete.length);
       }
-      if (sheetsSnap.size > 0) {
-        await updateStatCount('totalQuestionSheets', -sheetsSnap.size);
+      if (sheetIdsToDelete.length > 0) {
+        await updateStatCount('totalQuestionSheets', -sheetIdsToDelete.length);
+      }
+
+      if (user) {
+        void notifyProxiedMutation(user, [
+          { key: 'courses', op: 'remove', docId: courseToDelete },
+          ...noteIdsToDelete.map(id => ({ key: 'notes' as const, op: 'remove' as const, docId: id })),
+          ...sheetIdsToDelete.map(id => ({ key: 'questionSheets' as const, op: 'remove' as const, docId: id })),
+          ...(questionIdsToDelete.length > 0 ? [{ key: 'questions' as const, op: 'invalidate' as const }] : []),
+          { key: 'system:stats', op: 'invalidate' },
+        ]);
       }
       
       // Update local state
       setCourses(prev => prev.filter(c => c.id !== courseToDelete));
+      setNotes(prev => prev.filter(n => n.courseId !== courseToDelete));
+      setQuestionSheets(prev => prev.filter(s => s.courseId !== courseToDelete));
       triggerAcademicUpdateStamp();
 
       toast.success('Course and all associated materials deleted');
@@ -1115,11 +1350,12 @@ export default function AdminPanel() {
     try {
       const noteCourse = courses.find(c => c.id === newNote.courseId);
       const noteAt = noteCourse?.At || profile?.At || 'futo';
+      const nowIso = new Date().toISOString();
       const docRef = await addDoc(collection(db, 'notes'), {
         ...newNote,
         authorId: user.uid,
         At: noteAt,
-        createdAt: new Date().toISOString()
+        createdAt: nowIso
       });
 
       const createdNote: Note = {
@@ -1127,9 +1363,13 @@ export default function AdminPanel() {
         ...newNote,
         authorId: user.uid,
         At: noteAt,
-        createdAt: new Date().toISOString()
+        createdAt: nowIso
       };
       setNotes(prev => [...prev, createdNote]);
+      void notifyProxiedMutation(user, [
+        { key: 'notes', op: 'upsert', docId: docRef.id, docData: createdNote },
+        { key: 'system:stats', op: 'invalidate' },
+      ]);
 
       // Update system stats and academic stamp
       await updateStatCount('totalNotes', 1);
@@ -1156,6 +1396,13 @@ export default function AdminPanel() {
       await updateStatCount('totalNotes', -1);
       triggerAcademicUpdateStamp();
 
+      if (user) {
+        void notifyProxiedMutation(user, [
+          { key: 'notes', op: 'remove', docId: noteToDelete },
+          { key: 'system:stats', op: 'invalidate' },
+        ]);
+      }
+
       setNotes(prev => prev.filter(n => n.id !== noteToDelete));
       toast.success('Note deleted');
       setNoteToDelete(null);
@@ -1176,11 +1423,17 @@ export default function AdminPanel() {
     setLoading(true);
     const toastId = toast.loading("Saving changes to note...");
     try {
+      const nowIso = new Date().toISOString();
       console.log("Updating document...", noteToEdit.id);
       await updateDoc(doc(db, 'notes', noteToEdit.id), {
         ...editNote,
-        updatedAt: new Date().toISOString()
+        updatedAt: nowIso
       });
+      const updatedNote = { ...noteToEdit, ...editNote, updatedAt: nowIso };
+      setNotes(prev => prev.map(n => n.id === noteToEdit.id ? updatedNote : n));
+      if (user) {
+        void notifyProxiedMutation(user, [{ key: 'notes', op: 'upsert', docId: noteToEdit.id, docData: updatedNote }]);
+      }
       console.log("Update successful");
       triggerAcademicUpdateStamp();
       toast.success('Note updated successfully', { id: toastId });
@@ -1205,14 +1458,36 @@ export default function AdminPanel() {
       setSheetQuestions([...selectedSheet.questions].sort((a, b) => a.order - b.order));
       return;
     }
-    // Fallback: load from questions collection for legacy unmigrated sheets
-    const q = query(collection(db, 'questions'), where('sheetId', '==', selectedSheet.id));
-    getDocs(q).then((snapshot) => {
-      setSheetQuestions(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Question)).sort((a, b) => a.order - b.order));
-    }).catch((err) => {
-      console.error("Error fetching sheet questions:", err);
-    });
-  }, [selectedSheet, refreshTrigger]);
+    let cancelled = false;
+    void (async () => {
+      if (user && isLevel4) {
+        try {
+          const proxiedQs = await fetchProxiedResource<Question[]>(user, 'questions', { sheetId: selectedSheet.id });
+          if (!cancelled) {
+            setSheetQuestions([...proxiedQs].sort((a, b) => (a.order || 0) - (b.order || 0)));
+          }
+          return;
+        } catch (err) {
+          if (!(err instanceof ProxyBackendUnavailableError)) {
+            console.error("Error fetching sheet questions:", err);
+            return;
+          }
+        }
+      }
+      try {
+        const q = query(collection(db, 'questions'), where('sheetId', '==', selectedSheet.id));
+        const snapshot = await getDocs(q);
+        if (!cancelled) {
+          setSheetQuestions(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Question)).sort((a, b) => a.order - b.order));
+        }
+      } catch (err) {
+        console.error("Error fetching sheet questions:", err);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedSheet, user, isLevel4, refreshTrigger]);
 
   const handleCreateSheet = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1221,12 +1496,13 @@ export default function AdminPanel() {
     try {
       const sheetCourse = courses.find(c => c.id === newSheet.courseId);
       const sheetAt = sheetCourse?.At || profile?.At || 'futo';
+      const nowIso = new Date().toISOString();
       const docRef = await addDoc(collection(db, 'questionSheets'), {
         ...newSheet,
         questions: [],
         authorId: user.uid,
         At: sheetAt,
-        createdAt: new Date().toISOString()
+        createdAt: nowIso
       });
 
       const createdSheet: QuestionSheet = {
@@ -1235,9 +1511,13 @@ export default function AdminPanel() {
         questions: [],
         authorId: user.uid,
         At: sheetAt,
-        createdAt: new Date().toISOString()
+        createdAt: nowIso
       };
       setQuestionSheets(prev => [...prev, createdSheet]);
+      void notifyProxiedMutation(user, [
+        { key: 'questionSheets', op: 'upsert', docId: docRef.id, docData: createdSheet },
+        { key: 'system:stats', op: 'invalidate' },
+      ]);
 
       // Update system stats
       await updateStatCount('totalQuestionSheets', 1);
@@ -1256,12 +1536,18 @@ export default function AdminPanel() {
     if (!sheetToEdit) return;
     setLoading(true);
     try {
-      await updateDoc(doc(db, 'questionSheets', sheetToEdit.id), {
+      const patch = {
         semester: sheetToEdit.semester,
         academicLevel: sheetToEdit.academicLevel,
         year: sheetToEdit.year,
         isAvailable: sheetToEdit.isAvailable
-      });
+      };
+      await updateDoc(doc(db, 'questionSheets', sheetToEdit.id), patch);
+      const updatedSheet = { ...sheetToEdit, ...patch };
+      setQuestionSheets(prev => prev.map(s => s.id === sheetToEdit.id ? updatedSheet : s));
+      if (user) {
+        void notifyProxiedMutation(user, [{ key: 'questionSheets', op: 'upsert', docId: sheetToEdit.id, docData: updatedSheet }]);
+      }
       toast.success('Sheet updated');
       setSheetToEdit(null);
     } catch (error: any) {
@@ -1278,18 +1564,41 @@ export default function AdminPanel() {
       // 1. Delete the questionSheet document (which contains embedded questions)
       await deleteDoc(doc(db, 'questionSheets', sheetToDelete));
 
-      // 2. Clean up any legacy questions docs asynchronously
+      // 2. Clean up any legacy questions docs
+      let deletedLegacy = false;
       try {
-        const q = query(collection(db, 'questions'), where('sheetId', '==', sheetToDelete));
-        const snap = await getDocs(q);
-        if (snap.docs.length > 0) {
-          await commitBatchInChunks(snap.docs.map(d => (batch) => batch.delete(d.ref)));
+        let qIds: string[] = [];
+        let usedProxy = false;
+        if (user && isLevel4) {
+          try {
+            const proxiedQs = await fetchProxiedResource<Question[]>(user, 'questions', { sheetId: sheetToDelete });
+            qIds = proxiedQs.map(q => q.id);
+            usedProxy = true;
+          } catch (err) {
+            if (!(err instanceof ProxyBackendUnavailableError)) throw err;
+          }
+        }
+        if (!usedProxy) {
+          const snap = await getDocs(query(collection(db, 'questions'), where('sheetId', '==', sheetToDelete)));
+          qIds = snap.docs.map(d => d.id);
+        }
+        if (qIds.length > 0) {
+          deletedLegacy = true;
+          await commitBatchInChunks(qIds.map(id => (batch) => batch.delete(doc(db, 'questions', id))));
         }
       } catch (e) {}
 
       // Update system stats
       await updateStatCount('totalQuestionSheets', -1);
       triggerAcademicUpdateStamp();
+
+      if (user) {
+        void notifyProxiedMutation(user, [
+          { key: 'questionSheets', op: 'remove', docId: sheetToDelete },
+          ...(deletedLegacy ? [{ key: 'questions' as const, op: 'invalidate' as const }] : []),
+          { key: 'system:stats', op: 'invalidate' },
+        ]);
+      }
 
       setQuestionSheets(prev => prev.filter(s => s.id !== sheetToDelete));
       toast.success('Sheet and all questions deleted');
@@ -1338,9 +1647,14 @@ export default function AdminPanel() {
         await setDoc(doc(db, 'questions', qId), createdQ);
       } catch (e) {}
 
+      const updatedSheet = { ...selectedSheet, questions: updatedQuestions };
       setSheetQuestions(updatedQuestions);
-      setSelectedSheet(prev => prev ? ({ ...prev, questions: updatedQuestions }) : null);
-      setQuestionSheets(prev => prev.map(s => s.id === selectedSheet.id ? { ...s, questions: updatedQuestions } : s));
+      setSelectedSheet(updatedSheet);
+      setQuestionSheets(prev => prev.map(s => s.id === selectedSheet.id ? updatedSheet : s));
+      void notifyProxiedMutation(user, [
+        { key: 'questionSheets', op: 'upsert', docId: selectedSheet.id, docData: updatedSheet },
+        { key: 'questions', op: 'upsert', docId: qId, docData: createdQ },
+      ]);
 
       triggerAcademicUpdateStamp();
       toast.success('Question added to sheet');
@@ -1357,15 +1671,17 @@ export default function AdminPanel() {
     if (!editingQuestion || !selectedSheet) return;
     setLoading(true);
     try {
+      let editedDoc: Question | null = null;
       const updatedQuestions = sheetQuestions.map(q => {
         if (q.id === editingQuestion.id) {
-          return {
+          editedDoc = {
             ...q,
             text: editingQuestion.text,
             correctAnswer: editingQuestion.correctAnswer,
             incorrectAnswers: editingQuestion.incorrectAnswers,
             explanation: editingQuestion.explanation
           };
+          return editedDoc;
         }
         return q;
       });
@@ -1385,9 +1701,16 @@ export default function AdminPanel() {
         });
       } catch (e) {}
 
+      const updatedSheet = { ...selectedSheet, questions: updatedQuestions };
       setSheetQuestions(updatedQuestions);
-      setSelectedSheet(prev => prev ? ({ ...prev, questions: updatedQuestions }) : null);
-      setQuestionSheets(prev => prev.map(s => s.id === selectedSheet.id ? { ...s, questions: updatedQuestions } : s));
+      setSelectedSheet(updatedSheet);
+      setQuestionSheets(prev => prev.map(s => s.id === selectedSheet.id ? updatedSheet : s));
+      if (user) {
+        void notifyProxiedMutation(user, [
+          { key: 'questionSheets', op: 'upsert', docId: selectedSheet.id, docData: updatedSheet },
+          ...(editedDoc ? [{ key: 'questions' as const, op: 'upsert' as const, docId: editingQuestion.id, docData: editedDoc }] : []),
+        ]);
+      }
 
       triggerAcademicUpdateStamp();
       toast.success('Question updated');
@@ -1415,9 +1738,16 @@ export default function AdminPanel() {
         await deleteDoc(doc(db, 'questions', questionToDelete));
       } catch (e) {}
 
+      const updatedSheet = { ...selectedSheet, questions: updatedQuestions };
       setSheetQuestions(updatedQuestions);
-      setSelectedSheet(prev => prev ? ({ ...prev, questions: updatedQuestions }) : null);
-      setQuestionSheets(prev => prev.map(s => s.id === selectedSheet.id ? { ...s, questions: updatedQuestions } : s));
+      setSelectedSheet(updatedSheet);
+      setQuestionSheets(prev => prev.map(s => s.id === selectedSheet.id ? updatedSheet : s));
+      if (user) {
+        void notifyProxiedMutation(user, [
+          { key: 'questionSheets', op: 'upsert', docId: selectedSheet.id, docData: updatedSheet },
+          { key: 'questions', op: 'remove', docId: questionToDelete },
+        ]);
+      }
 
       triggerAcademicUpdateStamp();
       toast.success('Question deleted');
@@ -1529,9 +1859,14 @@ export default function AdminPanel() {
       } catch (e) {}
 
       // Update state immediately
+      const updatedSheet = { ...selectedSheet, questions: combinedQuestions };
       setSheetQuestions(combinedQuestions);
-      setSelectedSheet(prev => prev ? ({ ...prev, questions: combinedQuestions }) : null);
-      setQuestionSheets(prev => prev.map(s => s.id === selectedSheet.id ? { ...s, questions: combinedQuestions } : s));
+      setSelectedSheet(updatedSheet);
+      setQuestionSheets(prev => prev.map(s => s.id === selectedSheet.id ? updatedSheet : s));
+      void notifyProxiedMutation(user, [
+        { key: 'questionSheets', op: 'upsert', docId: selectedSheet.id, docData: updatedSheet },
+        { key: 'questions', op: 'invalidate' },
+      ]);
       triggerAcademicUpdateStamp();
 
       toast.success(`Imported ${importedQuestions.length} questions successfully`, { id: toastId });
@@ -1669,6 +2004,14 @@ export default function AdminPanel() {
           });
         })
       );
+      if (user) {
+        void notifyProxiedMutation(user, [{
+          key: 'notes',
+          op: 'invalidate',
+          videoQuestionsNoteId: selectedVideoNote.id,
+        }]);
+      }
+      triggerRefresh();
       toast.success(`Imported ${importedQuestions.length} video questions successfully`, { id: toastId });
     } catch (error: any) {
       toast.error(`Import failed: ${error.message}`, { id: toastId });
@@ -1685,10 +2028,11 @@ export default function AdminPanel() {
     setLoading(true);
     try {
       const postAt = isLevel5 ? (newsTargetAt === 'global' ? '' : newsTargetAt) : (profile?.At || 'futo');
+      const nowIso = new Date().toISOString();
       const docRef = await addDoc(collection(db, 'news'), {
         title: newsTitle,
         content: newsContent,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
         ...(postAt ? { At: postAt } : {})
       });
       toast.success('News posted successfully');
@@ -1697,10 +2041,13 @@ export default function AdminPanel() {
         id: docRef.id,
         title: newsTitle,
         content: newsContent,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
         ...(postAt ? { At: postAt } : {})
       };
       setNewsList(prev => [newPost, ...prev]);
+      if (user) {
+        void notifyProxiedMutation(user, [{ key: 'news', op: 'upsert', docId: docRef.id, docData: newPost }]);
+      }
       setNewsTitle('');
       setNewsContent('');
     } catch (error: any) {
@@ -1727,7 +2074,11 @@ export default function AdminPanel() {
       };
       await updateDoc(doc(db, 'news', editingNews.id), updateData);
       toast.success('News updated successfully');
-      setNewsList(prev => prev.map(n => n.id === editingNews.id ? { ...n, title: editNewsTitle, content: editNewsContent } : n));
+      const updatedPost = { ...editingNews, title: editNewsTitle, content: editNewsContent };
+      setNewsList(prev => prev.map(n => n.id === editingNews.id ? updatedPost : n));
+      if (user) {
+        void notifyProxiedMutation(user, [{ key: 'news', op: 'upsert', docId: editingNews.id, docData: updatedPost }]);
+      }
       setEditingNews(null);
     } catch (error: any) {
       toast.error(error.message);
@@ -1742,6 +2093,9 @@ export default function AdminPanel() {
       await deleteDoc(doc(db, 'news', id));
       toast.success('News post deleted successfully');
       setNewsList(prev => [ ...prev.filter(n => n.id !== id) ]);
+      if (user) {
+        void notifyProxiedMutation(user, [{ key: 'news', op: 'remove', docId: id }]);
+      }
       if (deleteNewsConfirmId === id) {
         setDeleteNewsConfirmId(null);
       }
@@ -1775,6 +2129,12 @@ export default function AdminPanel() {
       };
 
       await setDoc(doc(db, 'activationCodes', pin), pinPayload);
+      if (user) {
+        void notifyProxiedMutation(user, [
+          { key: 'activationCodes', op: 'upsert', docId: pin, docData: { id: pin, ...pinPayload } },
+          { key: 'system:stats', op: 'invalidate' },
+        ]);
+      }
 
       // Update system stats
       await updateStatCount('totalUnusedPins', 1);
@@ -1809,10 +2169,21 @@ export default function AdminPanel() {
     setLoading(true);
     try {
       const pinRef = doc(db, 'activationCodes', pinToDelete);
-      const pinSnap = await getDoc(pinRef);
+      let pinData: any = allActivationCodes.find(p => p.id === pinToDelete) || null;
+      if (!pinData && user && isLevel4) {
+        try {
+          pinData = await fetchProxiedDoc(user, 'activationCodes', pinToDelete);
+        } catch (err) {
+          if (!(err instanceof ProxyBackendUnavailableError)) throw err;
+        }
+      }
+      if (!pinData) {
+        const pinSnap = await getDoc(pinRef);
+        pinData = pinSnap.exists() ? pinSnap.data() : null;
+      }
+
       let isPinUsed = false;
-      if (pinSnap.exists()) {
-        const pinData = pinSnap.data();
+      if (pinData) {
         isPinUsed = !!pinData.isUsed;
         if (profile?.level === '3') {
           if (pinData.assignedTo !== user?.uid) {
@@ -1838,6 +2209,12 @@ export default function AdminPanel() {
         }
       }
       await deleteDoc(pinRef);
+      if (user && isLevel4) {
+        void notifyProxiedMutation(user, [
+          { key: 'activationCodes', op: 'remove', docId: pinToDelete },
+          { key: 'system:stats', op: 'invalidate' },
+        ]);
+      }
 
       // Update system stats
       if (isPinUsed) {
@@ -1903,13 +2280,15 @@ export default function AdminPanel() {
       }
       formattedBaseUrl = formattedBaseUrl.replace(/\/+$/, '');
 
-      await setDoc(doc(db, 'system', 'hermes'), {
+      const hermesPayload = {
         ...editAI,
         baseUrl: formattedBaseUrl,
         apiKey: sanitizedKey,
         updatedBy: user.uid,
         updatedAt: new Date().toISOString()
-      });
+      };
+      await setDoc(doc(db, 'system', 'hermes'), hermesPayload);
+      void notifyProxiedMutation(user, [{ key: 'system:hermes', op: 'upsert', docData: hermesPayload }]);
       toast.success('Hermes Chat configuration updated');
     } catch (error: any) {
       toast.error('Failed to update AI config: ' + error.message);
@@ -1928,12 +2307,14 @@ export default function AdminPanel() {
     setLoading(true);
     try {
       const sanitizedKey = editMagicNote.apiKey.toString().replace(/\s+/g, '').replace(/['"]/g, '').replace(/[\u200B-\u200D\uFEFF]/g, '');
-      await setDoc(doc(db, 'system', 'magicNote'), {
+      const magicPayload = {
         ...editMagicNote,
         apiKey: sanitizedKey,
         updatedBy: user.uid,
         updatedAt: new Date().toISOString()
-      });
+      };
+      await setDoc(doc(db, 'system', 'magicNote'), magicPayload);
+      void notifyProxiedMutation(user, [{ key: 'system:magicNote', op: 'upsert', docData: magicPayload }]);
       toast.success('Magic Note configuration updated');
     } catch (error: any) {
       toast.error('Failed to update Magic Note config: ' + error.message);
@@ -1960,6 +2341,12 @@ export default function AdminPanel() {
 
       // Update system stats
       await updateStatCount('totalUsedPins', -pinsToClear.length);
+      if (user && isLevel4) {
+        void notifyProxiedMutation(user, [
+          ...pinsToClear.map(p => ({ key: 'activationCodes' as const, op: 'remove' as const, docId: p.id })),
+          { key: 'system:stats', op: 'invalidate' },
+        ]);
+      }
 
       // Send Telegram alert for cleared history pins
       const clearAlert = 
@@ -2002,6 +2389,7 @@ export default function AdminPanel() {
       const now = new Date().toISOString();
       const creatorId = profile?.studentId || 'Admin';
       const creatorAt = (profile?.At || 'futo').toLowerCase().trim();
+      const createdPinOps: Array<{ key: 'activationCodes'; op: 'upsert'; docId: string; docData: Record<string, any> }> = [];
       for (let i = 0; i < bulkCount; i++) {
         const pin = generateSecure12DigitPin();
         // Determine whether this pin is PLUS or Standard based on includePlus and plusCount
@@ -2018,9 +2406,21 @@ export default function AdminPanel() {
         };
 
         batch.set(doc(db, 'activationCodes', pin), pinData);
+        createdPinOps.push({
+          key: 'activationCodes',
+          op: 'upsert',
+          docId: pin,
+          docData: { id: pin, ...pinData },
+        });
       }
       
       await batch.commit();
+      if (user) {
+        void notifyProxiedMutation(user, [
+          ...createdPinOps,
+          { key: 'system:stats', op: 'invalidate' },
+        ]);
+      }
 
       // Update system stats
       await updateStatCount('totalUnusedPins', bulkCount);
@@ -2062,19 +2462,13 @@ export default function AdminPanel() {
     
     setLoading(true);
     try {
-      // Find the target user by Student ID and check if level is '3'
-      const usersRef = collection(db, 'users');
-      const q = query(usersRef, where('studentId', '==', transferStudentId.trim()));
-      const querySnap = await getDocs(q);
-      
-      if (querySnap.empty) {
+      // Find the target user by Student ID via Render proxy cache first
+      const vendorData = await resolveUserByStudentId(transferStudentId.trim());
+      if (!vendorData) {
         toast.error('No student profile found with this Student ID. Please ensure they registered.');
         setLoading(false);
         return;
       }
-      
-      const vendorDoc = querySnap.docs[0];
-      const vendorData = vendorDoc.data();
       
       if (vendorData.level !== '3') {
         toast.error('The school ID matches a non-vendor account. Only Level 3 role can receive transfers.');
@@ -2091,7 +2485,7 @@ export default function AdminPanel() {
         }
       }
       
-      const vendorUid = vendorDoc.id;
+      const vendorUid = vendorData.id;
       const vendorName = vendorData.username || 'Vendor';
 
       // Gather transfer info for Telegram alert
@@ -2110,6 +2504,23 @@ export default function AdminPanel() {
           });
         })
       );
+
+      if (user) {
+        void notifyProxiedMutation(
+          user,
+          pinsToTransfer.map(p => ({
+            key: 'activationCodes' as const,
+            op: 'upsert' as const,
+            docId: p.id,
+            docData: {
+              ...p,
+              assignedTo: vendorUid,
+              assignedToStudentId: transferStudentId.trim(),
+              owner: transferStudentId.trim(),
+            },
+          }))
+        );
+      }
 
       // Send Telegram alert for transfer
       const senderAt = profile?.At || 'N/A';
@@ -2152,20 +2563,38 @@ export default function AdminPanel() {
     try {
       const nowStr = new Date().toISOString();
       const configRef = doc(db, 'system', 'config');
-      await setDoc(configRef, {
+      const nextConfig = {
         ...systemConfig,
         standardPrice: Number(standardPriceSetting),
         plusPrice: Number(plusPriceSetting),
         updatedBy: user?.uid,
         updatedAt: nowStr
-      }, { merge: true });
+      };
+      await setDoc(configRef, nextConfig, { merge: true });
       
       // Save to price history
-      await addDoc(collection(db, 'priceHistory'), {
+      const priceRef = await addDoc(collection(db, 'priceHistory'), {
         standardPrice: Number(standardPriceSetting),
         plusPrice: Number(plusPriceSetting),
         updatedAt: nowStr
       });
+
+      if (user) {
+        void notifyProxiedMutation(user, [
+          { key: 'system:config', op: 'upsert', docData: nextConfig },
+          {
+            key: 'priceHistory',
+            op: 'upsert',
+            docId: priceRef.id,
+            docData: {
+              id: priceRef.id,
+              standardPrice: Number(standardPriceSetting),
+              plusPrice: Number(plusPriceSetting),
+              updatedAt: nowStr,
+            },
+          },
+        ]);
+      }
 
       toast.success('Pin prices updated successfully!');
     } catch (error: any) {
@@ -2218,7 +2647,6 @@ export default function AdminPanel() {
           return;
         }
         
-        // Use setDoc with merge so it never throws "No document to update"
         const updatePayload = {
           currentSemester: semester,
           updatedSemesterBy: user.uid,
@@ -2229,6 +2657,7 @@ export default function AdminPanel() {
         if (profile.At !== normalizedAt) {
           await setDoc(doc(db, 'universities', profile.At), updatePayload, { merge: true });
         }
+        void notifyProxiedMutation(user, [{ key: 'universities', op: 'invalidate' }]);
         
         console.log(`University ${normalizedAt} semester updated successfully to ${semester}`);
       } else {
@@ -2240,33 +2669,37 @@ export default function AdminPanel() {
           updatedAt: new Date().toISOString()
         };
         
-        // Preserve maintenance mode if it exists in current local state
         if (systemConfig) {
           updateData.maintenanceMode = systemConfig.maintenanceMode ?? false;
         }
         
         await setDoc(configRef, updateData, { merge: true });
 
-        // Update local storage cache immediately for optimistic UI response
         try {
           const cached = localStorage.getItem('colearn_system_config');
           const parsed = cached ? JSON.parse(cached) : {};
           localStorage.setItem('colearn_system_config', JSON.stringify({ ...parsed, ...updateData }));
-        } catch (e) {
-          // ignore localStorage error
-        }
+        } catch (e) {}
 
-        // Sync all campus documents in universities collection so no campus is trapped in past state
+        // Sync all campus documents in universities collection
         try {
-          const uniSnap = await getDocs(collection(db, 'universities'));
-          if (!uniSnap.empty) {
+          let uniIds: string[] = [];
+          try {
+            const proxiedUnis = await fetchProxiedResource<Array<{ id: string }>>(user, 'universities');
+            uniIds = proxiedUnis.map(u => u.id);
+          } catch (err) {
+            if (!(err instanceof ProxyBackendUnavailableError)) throw err;
+            const uniSnap = await getDocs(collection(db, 'universities'));
+            uniIds = uniSnap.docs.map(d => d.id);
+          }
+
+          if (uniIds.length > 0) {
             const CHUNK_SIZE = 400;
-            const docs = uniSnap.docs;
-            for (let i = 0; i < docs.length; i += CHUNK_SIZE) {
-              const chunk = docs.slice(i, i + CHUNK_SIZE);
+            for (let i = 0; i < uniIds.length; i += CHUNK_SIZE) {
+              const chunk = uniIds.slice(i, i + CHUNK_SIZE);
               const batch = writeBatch(db);
-              chunk.forEach(uDoc => {
-                batch.set(uDoc.ref, {
+              chunk.forEach(uId => {
+                batch.set(doc(db, 'universities', uId), {
                   currentSemester: semester,
                   updatedSemesterBy: user.uid,
                   updatedSemesterAt: new Date().toISOString()
@@ -2275,7 +2708,6 @@ export default function AdminPanel() {
               await batch.commit();
             }
           }
-          // Also explicitly update the admin's university doc
           await setDoc(doc(db, 'universities', normalizedAt), {
             currentSemester: semester,
             updatedSemesterBy: user.uid,
@@ -2284,6 +2716,11 @@ export default function AdminPanel() {
         } catch (uniErr) {
           console.warn("Could not sync all university docs:", uniErr);
         }
+
+        void notifyProxiedMutation(user, [
+          { key: 'system:config', op: 'invalidate' },
+          { key: 'universities', op: 'invalidate' },
+        ]);
 
         console.log("Global system config & universities synced successfully to", semester);
       }
@@ -2294,95 +2731,92 @@ export default function AdminPanel() {
         let countDemoted = 0;
 
         try {
-          // 1. Deactivate Level 1 student users only (Vendors are NEVER deactivated at semester end)
-          let level1Snap: any;
+          let allTargetUsers: Array<{ id: string; [key: string]: any }> | null = null;
           try {
-            let level1Query;
-            if (isLevel4Only && profile?.At) {
-              level1Query = query(
-                collection(db, 'users'), 
-                where('level', '==', '1'),
-                where('At', '==', normalizedAt)
-              );
-            } else {
-              level1Query = query(collection(db, 'users'), where('level', '==', '1'));
-            }
-            level1Snap = await getDocs(level1Query);
-          } catch (qErr) {
-            console.warn("Compound index query failed, using fallback filter:", qErr);
-            if (isLevel4Only && profile?.At) {
-              const allUniUsersQ = query(collection(db, 'users'), where('At', '==', normalizedAt));
-              const allUniUsersSnap = await getDocs(allUniUsersQ);
-              level1Snap = {
-                docs: allUniUsersSnap.docs.filter(d => String(d.data().level) === '1')
-              };
-            } else {
-              throw qErr;
-            }
+            allTargetUsers = await fetchProxiedResource<Array<{ id: string; [key: string]: any }>>(user, 'users');
+          } catch (err) {
+            if (!(err instanceof ProxyBackendUnavailableError)) throw err;
           }
 
           const userUpdates: Array<{ ref: any; data: any }> = [];
 
-          level1Snap.docs.forEach((userDoc: any) => {
-            const data = userDoc.data() as any;
-            const isVendor = data.level === '3' || 
-                             String(data.level) === '3' || 
-                             data.academicLevel?.toLowerCase() === 'vendor' || 
-                             data.department?.toLowerCase() === 'vendor';
+          if (allTargetUsers) {
+            for (const data of allTargetUsers) {
+              const uLevel = String(data.level || '');
+              if (uLevel === '1') {
+                const isVendor = data.academicLevel?.toLowerCase() === 'vendor' || data.department?.toLowerCase() === 'vendor';
+                if (isVendor) continue;
+                if (data.isActivated !== false || data.activatedViaPromo !== false) {
+                  userUpdates.push({
+                    ref: doc(db, 'users', data.id),
+                    data: { isActivated: false, activatedViaPromo: false, level: '1' }
+                  });
+                  countDeactivated++;
+                }
+              } else if (uLevel === '2') {
+                if (data.level !== '1' || data.isActivated !== true) {
+                  userUpdates.push({
+                    ref: doc(db, 'users', data.id),
+                    data: { level: '1', isActivated: true }
+                  });
+                  countDemoted++;
+                }
+              }
+            }
+          } else {
+            let level1Snap: any;
+            try {
+              const level1Query = isLevel4Only && profile?.At
+                ? query(collection(db, 'users'), where('level', '==', '1'), where('At', '==', normalizedAt))
+                : query(collection(db, 'users'), where('level', '==', '1'));
+              level1Snap = await getDocs(level1Query);
+            } catch (qErr) {
+              if (isLevel4Only && profile?.At) {
+                const allUniUsersSnap = await getDocs(query(collection(db, 'users'), where('At', '==', normalizedAt)));
+                level1Snap = { docs: allUniUsersSnap.docs.filter(d => String(d.data().level) === '1') };
+              } else {
+                throw qErr;
+              }
+            }
+            level1Snap.docs.forEach((userDoc: any) => {
+              const data = userDoc.data() as any;
+              const isVendor = data.level === '3' || String(data.level) === '3' || data.academicLevel?.toLowerCase() === 'vendor' || data.department?.toLowerCase() === 'vendor';
+              if (isVendor) return;
+              if (data.isActivated !== false || data.activatedViaPromo !== false) {
+                userUpdates.push({
+                  ref: userDoc.ref,
+                  data: { isActivated: false, activatedViaPromo: false, level: '1' }
+                });
+                countDeactivated++;
+              }
+            });
 
-            // Vendors should NEVER be deactivated at the end of the semester
-            if (isVendor) {
-              return;
+            let level2Snap: any;
+            try {
+              const level2Query = isLevel4Only && profile?.At
+                ? query(collection(db, 'users'), where('level', '==', '2'), where('At', '==', normalizedAt))
+                : query(collection(db, 'users'), where('level', '==', '2'));
+              level2Snap = await getDocs(level2Query);
+            } catch (qErr) {
+              if (isLevel4Only && profile?.At) {
+                const allUniUsersSnap = await getDocs(query(collection(db, 'users'), where('At', '==', normalizedAt)));
+                level2Snap = { docs: allUniUsersSnap.docs.filter(d => String(d.data().level) === '2') };
+              } else {
+                throw qErr;
+              }
             }
-
-            if (data.isActivated !== false || data.activatedViaPromo !== false) {
-              userUpdates.push({
-                ref: userDoc.ref,
-                data: { isActivated: false, activatedViaPromo: false, level: '1' }
-              });
-              countDeactivated++;
-            }
-          });
-
-          // 2. Demote Level 2 users to Level 1 while keeping them activated
-          let level2Snap: any;
-          try {
-            let level2Query;
-            if (isLevel4Only && profile?.At) {
-              level2Query = query(
-                collection(db, 'users'), 
-                where('level', '==', '2'),
-                where('At', '==', normalizedAt)
-              );
-            } else {
-              level2Query = query(collection(db, 'users'), where('level', '==', '2'));
-            }
-            level2Snap = await getDocs(level2Query);
-          } catch (qErr) {
-            console.warn("Compound index query failed for level 2, using fallback filter:", qErr);
-            if (isLevel4Only && profile?.At) {
-              const allUniUsersQ = query(collection(db, 'users'), where('At', '==', normalizedAt));
-              const allUniUsersSnap = await getDocs(allUniUsersQ);
-              level2Snap = {
-                docs: allUniUsersSnap.docs.filter(d => String(d.data().level) === '2')
-              };
-            } else {
-              throw qErr;
-            }
+            level2Snap.docs.forEach((userDoc: any) => {
+              const data = userDoc.data() as any;
+              if (data.level !== '1' || data.isActivated !== true) {
+                userUpdates.push({
+                  ref: userDoc.ref,
+                  data: { level: '1', isActivated: true }
+                });
+                countDemoted++;
+              }
+            });
           }
-          
-          level2Snap.docs.forEach((userDoc: any) => {
-            const data = userDoc.data() as any;
-            if (data.level !== '1' || data.isActivated !== true) {
-              userUpdates.push({
-                ref: userDoc.ref,
-                data: { level: '1', isActivated: true }
-              });
-              countDemoted++;
-            }
-          });
 
-          // Commit batch in chunks of 400
           const CHUNK_SIZE = 400;
           for (let i = 0; i < userUpdates.length; i += CHUNK_SIZE) {
             const chunk = userUpdates.slice(i, i + CHUNK_SIZE);
@@ -2391,6 +2825,10 @@ export default function AdminPanel() {
               userBatch.update(item.ref, item.data);
             });
             await userBatch.commit();
+          }
+
+          if (userUpdates.length > 0) {
+            void notifyProxiedMutation(user, [{ key: 'users', op: 'invalidate' }]);
           }
 
           toast.success(`Semester ended. ${countDeactivated} level 1 users deactivated, ${countDemoted} level 2 users demoted. Vendor accounts remain permanently active.`);
@@ -2423,13 +2861,17 @@ export default function AdminPanel() {
     setLoading(true);
     
     try {
-      await setDoc(doc(db, 'system', 'promo'), {
+      const promoPayload = {
         isActive: active,
         quota: active ? promoQuota : 0,
         count: active ? 0 : (promoConfig?.count || 0),
         updatedBy: user?.uid,
         updatedAt: new Date().toISOString()
-      }, { merge: true });
+      };
+      await setDoc(doc(db, 'system', 'promo'), promoPayload, { merge: true });
+      if (user) {
+        void notifyProxiedMutation(user, [{ key: 'system:promo', op: 'upsert', docData: promoPayload }]);
+      }
 
       // Send telegram alerts
       if (active) {
@@ -2478,21 +2920,28 @@ export default function AdminPanel() {
       const configRef = doc(db, 'system', 'config');
       const seasonRef = doc(collection(db, 'seasons'));
       const activeSeasonId = seasonRef.id;
+      const nowIso = new Date().toISOString();
 
-      await setDoc(seasonRef, {
+      const seasonDoc = {
         id: activeSeasonId,
         name: newSeasonName.trim(),
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
         createdBy: user.uid,
         status: 'active'
-      });
+      };
+      await setDoc(seasonRef, seasonDoc);
 
       await setDoc(configRef, {
         activeSeasonId,
         activeSeasonName: newSeasonName.trim(),
         updatedBy: user.uid,
-        updatedAt: new Date().toISOString()
+        updatedAt: nowIso
       }, { merge: true });
+
+      void notifyProxiedMutation(user, [
+        { key: 'seasons', op: 'upsert', docId: activeSeasonId, docData: seasonDoc },
+        { key: 'system:config', op: 'invalidate' },
+      ]);
 
       toast.success(`Season "${newSeasonName}" started successfully!`);
       setNewSeasonName('');
@@ -2514,14 +2963,14 @@ export default function AdminPanel() {
     try {
       const currentSeasonId = systemConfig?.activeSeasonId;
       const currentSeasonName = systemConfig?.activeSeasonName;
+      const nowIso = new Date().toISOString();
 
-      // 1. If there is an active season document, mark it as ended
       if (currentSeasonId) {
         try {
           const seasonRef = doc(db, 'seasons', currentSeasonId);
           await setDoc(seasonRef, {
             status: 'ended',
-            endedAt: new Date().toISOString(),
+            endedAt: nowIso,
             endedBy: user.uid
           }, { merge: true });
         } catch (seasonErr) {
@@ -2529,14 +2978,18 @@ export default function AdminPanel() {
         }
       }
 
-      // 2. Clear active season from system/config
       const configRef = doc(db, 'system', 'config');
       await setDoc(configRef, {
         activeSeasonId: null,
         activeSeasonName: null,
         updatedBy: user.uid,
-        updatedAt: new Date().toISOString()
+        updatedAt: nowIso
       }, { merge: true });
+
+      void notifyProxiedMutation(user, [
+        { key: 'seasons', op: 'invalidate' },
+        { key: 'system:config', op: 'invalidate' },
+      ]);
 
       setConfirmEndSeasonOpen(false);
       toast.success(`Season "${currentSeasonName || ''}" ended successfully. Leaderboard reset and Quick Matches locked.`);
@@ -2562,6 +3015,7 @@ export default function AdminPanel() {
         updatedBy: user.uid,
         updatedAt: new Date().toISOString()
       });
+      void notifyProxiedMutation(user, [{ key: 'system:config', op: 'invalidate' }]);
       toast.success(`Maintenance mode ${!systemConfig.maintenanceMode ? 'enabled' : 'disabled'}`);
     } catch (error: any) {
       toast.error(error.message);
@@ -2585,6 +3039,7 @@ export default function AdminPanel() {
         updatedBy: user.uid,
         updatedAt: new Date().toISOString()
       }, { merge: true });
+      void notifyProxiedMutation(user, [{ key: 'system:config', op: 'invalidate' }]);
       toast.success(`Flux access ${!currentFluxEnabled ? 'enabled' : 'disabled'} platform wide.`);
     } catch (error: any) {
       toast.error(error.message);
@@ -2596,39 +3051,47 @@ export default function AdminPanel() {
   const executeShiftLevels = async (isLevel4Only: boolean) => {
     setShifting(true);
     try {
-      let usersQuery;
-      if (isLevel4Only && profile?.At) {
-        usersQuery = query(
-          collection(db, 'users'), 
-          where('academicLevel', '==', '100'),
-          where('At', '==', profile.At)
-        );
-      } else {
-        usersQuery = query(collection(db, 'users'), where('academicLevel', '==', '100'));
+      let targetUserIds: string[] | null = null;
+      if (user && isLevel4) {
+        try {
+          const allProxyUsers = await fetchProxiedResource<Array<{ id: string; academicLevel?: string }>>(user, 'users');
+          targetUserIds = allProxyUsers.filter(u => String(u.academicLevel || '') === '100').map(u => u.id);
+        } catch (err) {
+          if (!(err instanceof ProxyBackendUnavailableError)) throw err;
+        }
       }
-      
-      const snap = await getDocs(usersQuery);
-      
-      if (snap.empty) {
+
+      if (targetUserIds === null) {
+        const usersQuery = isLevel4Only && profile?.At
+          ? query(collection(db, 'users'), where('academicLevel', '==', '100'), where('At', '==', profile.At))
+          : query(collection(db, 'users'), where('academicLevel', '==', '100'));
+        const snap = await getDocs(usersQuery);
+        targetUserIds = snap.docs.map(d => d.id);
+      }
+
+      if (targetUserIds.length === 0) {
         toast.info(isLevel4Only ? "No 100 level students found in your university." : "No users found with academicLevel of 100.");
         setShifting(false);
         return;
       }
 
-      const docs = snap.docs;
-      const chunks: any[][] = [];
-      for (let i = 0; i < docs.length; i += 400) {
-        chunks.push(docs.slice(i, i + 400));
+      const chunks: string[][] = [];
+      for (let i = 0; i < targetUserIds.length; i += 400) {
+        chunks.push(targetUserIds.slice(i, i + 400));
       }
 
       let count = 0;
       for (const chunk of chunks) {
         const batch = writeBatch(db);
-        chunk.forEach((userDoc) => {
-          batch.update(userDoc.ref, { academicLevel: '200' });
+        chunk.forEach((uid) => {
+          batch.update(doc(db, 'users', uid), { academicLevel: '200' });
           count++;
         });
         await batch.commit();
+      }
+
+      if (user) {
+        void notifyProxiedMutation(user, [{ key: 'users', op: 'invalidate' }]);
       }
 
       toast.success(isLevel4Only 
@@ -2703,7 +3166,7 @@ export default function AdminPanel() {
       if (notifyTargetType === 'level_dept') finalTargetValue = `${notifyTargetLevel}_${notifyTargetDept}`;
       if (notifyTargetType === 'all') finalTargetValue = 'everyone';
 
-      await addDoc(collection(db, 'announcements'), {
+      const annPayload: Record<string, any> = {
         title: notifyTitle,
         message: notifyMessage,
         type: 'announcement',
@@ -2712,7 +3175,11 @@ export default function AdminPanel() {
         createdAt: new Date().toISOString(),
         authorId: user.uid,
         ...(profile?.level === '4' && !isLevel5 ? { At: profile?.At || 'futo' } : {})
-      });
+      };
+      const added = await addDoc(collection(db, 'announcements'), annPayload);
+      const createdAnn = { id: added.id, ...annPayload } as Announcement;
+      setAnnouncements(prev => [createdAnn, ...prev]);
+      void notifyProxiedMutation(user, [{ key: 'announcements', op: 'upsert', docId: added.id, docData: createdAnn }]);
       toast.success('Announcement broadcasted successfully');
       setNotifyTitle('');
       setNotifyMessage('');
@@ -2732,6 +3199,10 @@ export default function AdminPanel() {
       onConfirm: async () => {
         try {
           await deleteDoc(doc(db, 'announcements', id));
+          setAnnouncements(prev => prev.filter(a => a.id !== id));
+          if (user) {
+            void notifyProxiedMutation(user, [{ key: 'announcements', op: 'remove', docId: id }]);
+          }
           toast.success('Announcement deleted');
         } catch (error: any) {
           toast.error(error.message);
@@ -6308,52 +6779,75 @@ function AdminOverview({ courses, notes, questions, unusedPins, usedPins, stats,
   const [cbtStats, setCbtStats] = useState<{ name: string, value: number }[]>([]);
 
   useEffect(() => {
+    let cancelled = false;
+    const isAdminUser =
+      profile?.level === '4' ||
+      profile?.level === '5' ||
+      String(profile?.level) === '4' ||
+      String(profile?.level) === '5' ||
+      isLevel5;
+
+    const processOverviewData = (users: any[], sessions: any[]) => {
+      if (cancelled) return;
+      const groups: Record<string, number> = {};
+      users.forEach(u => {
+        if (u.createdAt) {
+          const date = new Date(u.createdAt).toLocaleDateString();
+          groups[date] = (groups[date] || 0) + 1;
+        }
+      });
+
+      const chartData = Object.entries(groups)
+        .map(([date, count]) => ({ date, count }))
+        .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
+        .slice(-7);
+      setUserStats(chartData);
+
+      const courseGroups: Record<string, number> = {};
+      sessions.forEach(s => {
+        const course = courses.find(c => c.id === s.courseId)?.code || 'Unknown';
+        courseGroups[course] = (courseGroups[course] || 0) + 1;
+      });
+      const pieData = Object.entries(courseGroups)
+        .map(([name, value]) => ({ name, value }))
+        .sort((a, b) => b.value - a.value)
+        .slice(0, 5);
+      setCbtStats(pieData);
+    };
+
     const fetchStats = async () => {
       try {
-        // Query recent users with limits to save reads
+        if (user && isAdminUser) {
+          try {
+            const boot = await bootstrapAdminResources(user, ['users_recent', 'cbt_sessions']);
+            processOverviewData(
+              Array.isArray(boot.users_recent) ? boot.users_recent : [],
+              Array.isArray(boot.cbt_sessions) ? boot.cbt_sessions : []
+            );
+            return;
+          } catch (err) {
+            if (!(err instanceof ProxyBackendUnavailableError)) throw err;
+          }
+        }
+
         const usersQuery = query(collection(db, 'users'), limit(50));
         const usersSnap = await getDocs(usersQuery);
-        const users = usersSnap.docs.map(d => d.data());
-        
-        // Group users by join date
-        const groups: Record<string, number> = {};
-        users.forEach(u => {
-          if (u.createdAt) {
-            const date = new Date(u.createdAt).toLocaleDateString();
-            groups[date] = (groups[date] || 0) + 1;
-          }
-        });
-        
-        const chartData = Object.entries(groups)
-          .map(([date, count]) => ({ date, count }))
-          .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
-          .slice(-7);
-        
-        setUserStats(chartData);
-
-        // Limit query of cbt_sessions to save reads
         const sessionsQuery = query(collection(db, 'cbt_sessions'), limit(50));
         const sessionsSnap = await getDocs(sessionsQuery);
-        const sessions = sessionsSnap.docs.map(d => d.data());
-        const courseGroups: Record<string, number> = {};
-        sessions.forEach(s => {
-          const course = courses.find(c => c.id === s.courseId)?.code || 'Unknown';
-          courseGroups[course] = (courseGroups[course] || 0) + 1;
-        });
-
-        const pieData = Object.entries(courseGroups)
-          .map(([name, value]) => ({ name, value }))
-          .sort((a, b) => b.value - a.value)
-          .slice(0, 5);
-        
-        setCbtStats(pieData);
+        processOverviewData(
+          usersSnap.docs.map(d => d.data()),
+          sessionsSnap.docs.map(d => d.data())
+        );
       } catch (error) {
         console.error("Failed to fetch admin stats:", error);
       }
     };
 
-    fetchStats();
-  }, [courses]);
+    void fetchStats();
+    return () => {
+      cancelled = true;
+    };
+  }, [courses, user, profile, isLevel5]);
 
   const COLORS = ['#0088FE', '#00C49F', '#FFBB28', '#FF8042', '#8884d8'];
 

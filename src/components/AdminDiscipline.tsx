@@ -10,6 +10,13 @@ import {
 } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
+import {
+  bootstrapAdminResources,
+  fetchProxiedDocOrNull,
+  subscribeProxiedResource,
+  notifyProxiedMutation,
+  ProxyBackendUnavailableError,
+} from '../lib/adminProxyClient';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { Badge } from '../components/ui/badge';
@@ -37,7 +44,7 @@ import {
 } from 'lucide-react';
 
 export default function AdminDiscipline() {
-  const { profile } = useAuth();
+  const { user, profile } = useAuth();
   const isLevel5 = profile?.level === '5' || profile?.email === 'successugochukwuchi@gmail.com';
   const isLevel4 = profile?.level === '4';
   const universityId = profile?.At || 'futo';
@@ -87,12 +94,13 @@ export default function AdminDiscipline() {
       return;
     }
 
-    setUniDeptsSaving(true);
+      setUniDeptsSaving(true);
     try {
       const updated = [...uniDepartments, newUniDeptName.trim()];
       await setDoc(doc(db, 'universities', universityId), {
         departments: updated
       }, { merge: true });
+      if (user) void notifyProxiedMutation(user, [{ key: 'universities', op: 'invalidate' }]);
       setUniDepartments(updated);
       setNewUniDeptName('');
       toast.success("Department added successfully!");
@@ -115,6 +123,7 @@ export default function AdminDiscipline() {
       await setDoc(doc(db, 'universities', universityId), {
         departments: updated
       }, { merge: true });
+      if (user) void notifyProxiedMutation(user, [{ key: 'universities', op: 'invalidate' }]);
       setUniDepartments(updated);
       setEditingUniDeptIndex(null);
       toast.success("Department updated successfully!");
@@ -135,6 +144,7 @@ export default function AdminDiscipline() {
       await setDoc(doc(db, 'universities', universityId), {
         departments: updated
       }, { merge: true });
+      if (user) void notifyProxiedMutation(user, [{ key: 'universities', op: 'invalidate' }]);
       setUniDepartments(updated);
       toast.success(`Department "${deptToDelete}" deleted`);
     } catch (err) {
@@ -149,9 +159,21 @@ export default function AdminDiscipline() {
     if (!universityId) return;
     const fetchUni = async () => {
       try {
-        const uSnap = await getDoc(doc(db, 'universities', universityId));
-        if (uSnap.exists()) {
-          const rawDepts = uSnap.data().departments || [];
+        let uniData: any = null;
+        if (user) {
+          try {
+            uniData = await fetchProxiedDocOrNull(user, 'universities', universityId);
+          } catch (proxyErr) {
+            if (!(proxyErr instanceof ProxyBackendUnavailableError)) throw proxyErr;
+            const uSnap = await getDoc(doc(db, 'universities', universityId));
+            if (uSnap.exists()) uniData = uSnap.data();
+          }
+        } else {
+          const uSnap = await getDoc(doc(db, 'universities', universityId));
+          if (uSnap.exists()) uniData = uSnap.data();
+        }
+        if (uniData) {
+          const rawDepts = uniData.departments || [];
           const normalizedDepts = Array.isArray(rawDepts)
             ? rawDepts.map((d: any) => (typeof d === 'string' ? d : d?.name || '')).filter(Boolean)
             : [];
@@ -162,29 +184,65 @@ export default function AdminDiscipline() {
       }
     };
     fetchUni();
-  }, [universityId]);
+  }, [universityId, user?.uid]);
 
-  // Fetch disciplines and courses
+  // Fetch disciplines and courses via Render read-proxy + SSE
   useEffect(() => {
-    const unsubDisciplines = onSnapshot(collection(db, 'disciplines'), (snap) => {
-      const docs = snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as Discipline));
-      setDisciplines(docs);
-    }, (error) => {
-      console.error("Error listening to disciplines:", error);
-    });
+    let cancelled = false;
+    let unsubDisciplines: () => void = () => {};
+    let unsubCourses: () => void = () => {};
 
-    const unsubCourses = onSnapshot(collection(db, 'courses'), (snap) => {
-      const docs = snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as Course));
-      setCourses(docs);
-    }, (error) => {
-      console.error("Error listening to courses:", error);
-    });
+    const startDirectListeners = () => {
+      if (cancelled) return;
+      unsubDisciplines();
+      unsubCourses();
+      unsubDisciplines = onSnapshot(collection(db, 'disciplines'), (snap) => {
+        const docs = snap.docs.map(d => ({ id: d.id, ...d.data() } as Discipline));
+        setDisciplines(docs);
+      }, (error) => {
+        console.error("Error listening to disciplines:", error);
+      });
+
+      unsubCourses = onSnapshot(collection(db, 'courses'), (snap) => {
+        const docs = snap.docs.map(d => ({ id: d.id, ...d.data() } as Course));
+        setCourses(docs);
+      }, (error) => {
+        console.error("Error listening to courses:", error);
+      });
+    };
+
+    if (!user) {
+      startDirectListeners();
+    } else {
+      void bootstrapAdminResources(user, ['disciplines', 'courses'])
+        .then((resMap) => {
+          if (cancelled) return;
+          if (Array.isArray(resMap.disciplines)) setDisciplines(resMap.disciplines as Discipline[]);
+          if (Array.isArray(resMap.courses)) setCourses(resMap.courses as Course[]);
+
+          unsubDisciplines = subscribeProxiedResource<Discipline[]>(user, 'disciplines', (docs) => {
+            if (Array.isArray(docs)) setDisciplines(docs);
+          });
+          unsubCourses = subscribeProxiedResource<Course[]>(user, 'courses', (docs) => {
+            if (Array.isArray(docs)) setCourses(docs);
+          });
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          if (err instanceof ProxyBackendUnavailableError) {
+            startDirectListeners();
+          } else {
+            console.error("Error loading proxied disciplines/courses:", err);
+          }
+        });
+    }
 
     return () => {
+      cancelled = true;
       unsubDisciplines();
       unsubCourses();
     };
-  }, []);
+  }, [user?.uid]);
 
   // Filter departments for creation
   const filteredDeptsList = DEPARTMENTS.filter(d => 
@@ -213,12 +271,16 @@ export default function AdminDiscipline() {
 
     setLoading(true);
     try {
-      await addDoc(collection(db, 'disciplines'), {
+      const newPayload = {
         name: newDisciplineName.trim(),
         departments: selectedDepts,
         courses: {},
         createdAt: new Date().toISOString()
-      });
+      };
+      const docRef = await addDoc(collection(db, 'disciplines'), newPayload);
+      if (user) {
+        void notifyProxiedMutation(user, [{ key: 'disciplines', op: 'upsert', docId: docRef.id, docData: newPayload }]);
+      }
       toast.success('Discipline created successfully');
       setNewDisciplineName('');
       setSelectedDepts([]);
@@ -239,6 +301,7 @@ export default function AdminDiscipline() {
     setDisciplineToDelete(null);
     try {
       await deleteDoc(doc(db, 'disciplines', id));
+      if (user) void notifyProxiedMutation(user, [{ key: 'disciplines', op: 'remove', docId: id }]);
       toast.success('Discipline deleted successfully');
     } catch (err: any) {
       toast.error('Failed to delete discipline: ' + err.message);
@@ -261,16 +324,17 @@ export default function AdminDiscipline() {
         }
       }
 
-      await setDoc(doc(db, 'disciplines', selectedDisciplineForDepts.id), {
-        ...selectedDisciplineForDepts,
-        departments: updatedDepts
-      });
-
-      // Update local state for open dialog
       const updatedDisc = {
         ...selectedDisciplineForDepts,
         departments: updatedDepts
       };
+
+      await setDoc(doc(db, 'disciplines', selectedDisciplineForDepts.id), updatedDisc);
+      if (user) {
+        void notifyProxiedMutation(user, [{ key: 'disciplines', op: 'upsert', docId: selectedDisciplineForDepts.id, docData: updatedDisc }]);
+      }
+
+      // Update local state for open dialog
       setSelectedDisciplineForDepts(updatedDisc);
       
       // Update the general disciplines state to match
@@ -295,16 +359,17 @@ export default function AdminDiscipline() {
     }
 
     try {
-      await setDoc(doc(db, 'disciplines', discipline.id), {
+      const updatedDisc = {
         ...discipline,
         courses: updatedCourses
-      });
+      };
+      await setDoc(doc(db, 'disciplines', discipline.id), updatedDisc);
+      if (user) {
+        void notifyProxiedMutation(user, [{ key: 'disciplines', op: 'upsert', docId: discipline.id, docData: updatedDisc }]);
+      }
       
       // Update local state for active dialog
-      setSelectedDiscipline({
-        ...discipline,
-        courses: updatedCourses
-      });
+      setSelectedDiscipline(updatedDisc);
       toast.success('Course list updated');
     } catch (err: any) {
       toast.error('Failed to update course configuration: ' + err.message);

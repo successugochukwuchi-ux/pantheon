@@ -12,7 +12,8 @@ import { autoCorrectQuestionData, autoCorrectLatexSyntax, autoCorrectNoteContent
 import { takanoStore } from "./server/takanoStore.js";
 import { collection, doc, getDoc, getDocs, query, where } from "firebase/firestore";
 import { serverDb, ensureServerFirestoreAuth } from "./server/firebaseServer.js";
-import { mountMcpRoutes } from "./server/mcpHttp.js";
+import { mountMcpRoutes, resolveRequestOriginRestriction } from "./server/mcpHttp.js";
+import { mountAdminProxyRoutes } from "./server/adminReadProxy.js";
 import { resolveUserContextFromFirebaseIdToken, AuthenticatedUserContext } from "./server/mcpStore.js";
 import { resolveHermesConfigCached } from "./server/hermesNoteHealer.js";
 
@@ -157,11 +158,12 @@ async function startServer() {
     // X-XSS-Protection
     res.setHeader("X-XSS-Protection", "1; mode=block");
 
-    // CORS Headers (skip wildcard CORS for authenticated MCP, Admin MCP, and OAuth endpoints)
+    // CORS Headers (skip wildcard CORS for authenticated MCP, Admin MCP, Admin Proxy, and OAuth endpoints)
     const isMcpScopedRoute =
       req.path === "/mcp" ||
       req.path.startsWith("/mcp/") ||
       req.path.startsWith("/api/admin/mcp") ||
+      req.path.startsWith("/api/admin/proxy") ||
       req.path.startsWith("/oauth/") ||
       req.path.startsWith("/.well-known/oauth-") ||
       req.path === "/.well-known/openid-configuration";
@@ -190,6 +192,9 @@ async function startServer() {
 
   // Mount Level 4/5 Scoped Admin MCP Server (Remote HTTP + Token Mint/Revoke API)
   mountMcpRoutes(app);
+
+  // Mount Level 4/5 Scoped Admin Read-Proxy + Realtime SSE Hub
+  mountAdminProxyRoutes(app, resolveRequestOriginRestriction);
 
   // Pre-signup minimal referral code resolver (returns only UID, never PII)
   app.get("/api/referrals/resolve", async (req, res) => {

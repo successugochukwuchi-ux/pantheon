@@ -9,9 +9,15 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/
 import { toast } from 'sonner';
 import { Trash2, Phone, User, Check, AlertTriangle, ToggleLeft, ToggleRight, School, Plus, Pencil, Save, X } from 'lucide-react';
 import { CredentialSet } from '../services/credentialService';
+import {
+  fetchProxiedResource,
+  fetchProxiedDocOrNull,
+  notifyProxiedMutation,
+  ProxyBackendUnavailableError,
+} from '../lib/adminProxyClient';
 
 export default function AdminCredentials() {
-  const { profile } = useAuth();
+  const { user, profile } = useAuth();
   
   // Credentials states
   const [credentials, setCredentials] = useState<CredentialSet[]>([]);
@@ -28,15 +34,34 @@ export default function AdminCredentials() {
 
   const universityId = (profile?.At || 'futo').toLowerCase().trim();
 
-  const fetchCredentials = async () => {
+  const fetchCredentials = async (bypassBrowserCache = false) => {
     try {
-      const q = query(collection(db, 'credentialSets'), where('At', '==', universityId));
-      const snap = await getDocs(q);
-      const items = snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as CredentialSet));
+      let items: CredentialSet[] = [];
+      if (user) {
+        try {
+          const raw = await fetchProxiedResource<CredentialSet[]>(user, 'credentialSets', {
+            university: universityId,
+            bypassBrowserCache,
+          });
+          items = Array.isArray(raw)
+            ? raw.filter((c) => (c.At || '').toLowerCase().trim() === universityId)
+            : [];
+        } catch (proxyErr) {
+          if (!(proxyErr instanceof ProxyBackendUnavailableError)) throw proxyErr;
+          const q = query(collection(db, 'credentialSets'), where('At', '==', universityId));
+          const snap = await getDocs(q);
+          items = snap.docs.map(d => ({ id: d.id, ...d.data() } as CredentialSet));
+        }
+      } else {
+        const q = query(collection(db, 'credentialSets'), where('At', '==', universityId));
+        const snap = await getDocs(q);
+        items = snap.docs.map(d => ({ id: d.id, ...d.data() } as CredentialSet));
+      }
+
       setCredentials(items);
 
       // Auto-seed default credentials if none exist
-      if (snap.empty) {
+      if (items.length === 0) {
         const defaultSet: CredentialSet = {
           name: 'Main Support Line',
           whatsapp: '2348118429150',
@@ -44,7 +69,11 @@ export default function AdminCredentials() {
           At: universityId
         };
         const ref = await addDoc(collection(db, 'credentialSets'), defaultSet);
-        setCredentials([{ id: ref.id, ...defaultSet }]);
+        const created = { id: ref.id, ...defaultSet };
+        if (user) {
+          void notifyProxiedMutation(user, [{ key: 'credentialSets', op: 'upsert', docId: ref.id, docData: created }]);
+        }
+        setCredentials([created]);
       }
     } catch (err) {
       console.error("Error fetching credentials:", err);
@@ -54,14 +83,26 @@ export default function AdminCredentials() {
 
   const fetchUniversityDepartments = async () => {
     try {
-      const uniRef = doc(db, 'universities', universityId);
-      const snap = await getDoc(uniRef);
-      if (snap.exists()) {
-        const data = snap.data();
-        const rawDepts = Array.isArray(data.departments) ? data.departments : [];
+      let uniData: any = null;
+      if (user) {
+        try {
+          uniData = await fetchProxiedDocOrNull(user, 'universities', universityId);
+        } catch (proxyErr) {
+          if (!(proxyErr instanceof ProxyBackendUnavailableError)) throw proxyErr;
+          const snap = await getDoc(doc(db, 'universities', universityId));
+          if (snap.exists()) uniData = snap.data();
+        }
+      } else {
+        const snap = await getDoc(doc(db, 'universities', universityId));
+        if (snap.exists()) uniData = snap.data();
+      }
+
+      if (uniData) {
+        const rawDepts = Array.isArray(uniData.departments) ? uniData.departments : [];
         setDepartments(rawDepts.map((d: any) => (typeof d === 'string' ? d : d?.name || '')).filter(Boolean));
       } else {
         // Fallback or auto-create if missing
+        const uniRef = doc(db, 'universities', universityId);
         const defaultDeps = [
           'Computer Science',
           'Information Technology',
@@ -70,11 +111,15 @@ export default function AdminCredentials() {
           'Mechanical Engineering',
           'Electrical Engineering'
         ];
-        await setDoc(uniRef, {
+        const seedUni = {
           name: universityId === 'futo' ? 'Federal University of Technology, Owerri' : universityId.toUpperCase() + ' University',
           shortName: universityId.toUpperCase(),
           departments: defaultDeps
-        });
+        };
+        await setDoc(uniRef, seedUni);
+        if (user) {
+          void notifyProxiedMutation(user, [{ key: 'universities', op: 'upsert', docId: universityId, docData: seedUni }]);
+        }
         setDepartments(defaultDeps);
       }
     } catch (err) {
@@ -85,7 +130,7 @@ export default function AdminCredentials() {
   useEffect(() => {
     fetchCredentials();
     fetchUniversityDepartments();
-  }, [universityId]);
+  }, [universityId, user?.uid]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -101,11 +146,14 @@ export default function AdminCredentials() {
         enabled: true, // Enabled by default
         At: universityId
       };
-      await addDoc(collection(db, 'credentialSets'), newSet);
+      const ref = await addDoc(collection(db, 'credentialSets'), newSet);
+      if (user) {
+        await notifyProxiedMutation(user, [{ key: 'credentialSets', op: 'upsert', docId: ref.id, docData: newSet }]);
+      }
       toast.success("Credential set created successfully!");
       setName('');
       setWhatsapp('');
-      fetchCredentials();
+      fetchCredentials(true);
     } catch (err) {
       console.error("Failed to create credential set:", err);
       toast.error("Failed to save credentials");
@@ -127,11 +175,15 @@ export default function AdminCredentials() {
     }
 
     try {
+      const nextEnabled = !item.enabled;
       await updateDoc(doc(db, 'credentialSets', item.id), {
-        enabled: !item.enabled
+        enabled: nextEnabled
       });
-      toast.success(`Credential set ${!item.enabled ? 'enabled' : 'disabled'}`);
-      fetchCredentials();
+      if (user) {
+        await notifyProxiedMutation(user, [{ key: 'credentialSets', op: 'upsert', docId: item.id, docData: { ...item, enabled: nextEnabled } }]);
+      }
+      toast.success(`Credential set ${nextEnabled ? 'enabled' : 'disabled'}`);
+      fetchCredentials(true);
     } catch (err) {
       console.error("Failed to toggle credential status:", err);
       toast.error("Failed to update status");
@@ -151,8 +203,11 @@ export default function AdminCredentials() {
 
     try {
       await deleteDoc(doc(db, 'credentialSets', id));
+      if (user) {
+        await notifyProxiedMutation(user, [{ key: 'credentialSets', op: 'remove', docId: id }]);
+      }
       toast.success("Credential set deleted");
-      fetchCredentials();
+      fetchCredentials(true);
     } catch (err) {
       console.error("Failed to delete credential set:", err);
       toast.error("Failed to delete");
@@ -175,6 +230,7 @@ export default function AdminCredentials() {
       await updateDoc(doc(db, 'universities', universityId), {
         departments: updated
       });
+      if (user) void notifyProxiedMutation(user, [{ key: 'universities', op: 'invalidate' }]);
       setDepartments(updated);
       setNewDept('');
       toast.success("Department added successfully!");
@@ -202,6 +258,7 @@ export default function AdminCredentials() {
       await updateDoc(doc(db, 'universities', universityId), {
         departments: updated
       });
+      if (user) void notifyProxiedMutation(user, [{ key: 'universities', op: 'invalidate' }]);
       setDepartments(updated);
       setEditIndex(null);
       toast.success("Department updated successfully!");
@@ -222,6 +279,7 @@ export default function AdminCredentials() {
       await updateDoc(doc(db, 'universities', universityId), {
         departments: updated
       });
+      if (user) void notifyProxiedMutation(user, [{ key: 'universities', op: 'invalidate' }]);
       setDepartments(updated);
       toast.success(`Department "${deptToDelete}" deleted`);
     } catch (err) {
