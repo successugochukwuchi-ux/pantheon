@@ -2,6 +2,140 @@ import { collection, getDocs, doc, getDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { Course, Discipline, UserProfile } from '../types';
 
+export type StudentCourseExclusionReason =
+  | 'university_mismatch'
+  | 'disabled'
+  | 'no_disciplines'
+  | 'department_not_in_discipline'
+  | 'level_mismatch'
+  | 'semester_mismatch';
+
+export interface CourseVisibilityEvaluation {
+  course: Course;
+  visible: boolean;
+  reasons: StudentCourseExclusionReason[];
+  assignedDisciplines: Discipline[];
+  matchedDisciplines: Discipline[];
+  lockOrAllowByDiscipline: Record<string, 'allow' | 'lock'>;
+}
+
+export interface StudentCourseFilterParams {
+  department?: string | null;
+  academicLevel?: string | number | null;
+  universityId?: string | null;
+  currentSemester?: string | null;
+  applyLevelFilter?: boolean;
+}
+
+export function normalizeAcademicLevel(lvl: string | number | undefined | null): string {
+  if (!lvl) return '';
+  const s = String(lvl).toLowerCase().replace(/lvl|level/gi, '').trim();
+  const m = s.match(/\d+/);
+  return m ? m[0] : s;
+}
+
+export function normalizeSemesterValue(sem: string | undefined | null): string {
+  if (!sem) return '';
+  const s = String(sem).toLowerCase().trim();
+  if (s.includes('1') || s.includes('first') || s.includes('harmattan')) return '1st';
+  if (s.includes('2') || s.includes('second') || s.includes('rain')) return '2nd';
+  return s;
+}
+
+/**
+ * Pure synchronous evaluator that applies the exact Level 1 activated student
+ * course visibility rules using pre-loaded courses and disciplines (0 Firestore reads).
+ */
+export function evaluateCoursesForLevel1StudentSync(
+  allCourses: Course[],
+  disciplines: Discipline[],
+  params: StudentCourseFilterParams
+): CourseVisibilityEvaluation[] {
+  const userUni = (params.universityId || 'futo').toLowerCase().trim();
+  const userDept = (params.department || '').toLowerCase().trim();
+  const userLevelNorm = normalizeAcademicLevel(params.academicLevel || '100');
+  const activeSemesterNorm = normalizeSemesterValue(params.currentSemester || '1st');
+  const applyLevelFilter = params.applyLevelFilter ?? true;
+
+  return allCourses.map((course) => {
+    const reasons: StudentCourseExclusionReason[] = [];
+
+    // F. University (At) match
+    const courseUni = (course.At || 'futo').toLowerCase().trim();
+    if (courseUni !== userUni) {
+      reasons.push('university_mismatch');
+    }
+
+    // A. The course must be visible i.e. the field "disabled" must be false
+    if (course.disabled) {
+      reasons.push('disabled');
+    }
+
+    // B. The course is assigned to one or more disciplines ('allow' or 'lock')
+    const assignedDisciplines = disciplines.filter((d) => {
+      const opt = d.courses?.[course.id];
+      return opt === 'allow' || opt === 'lock';
+    });
+
+    if (assignedDisciplines.length === 0) {
+      reasons.push('no_disciplines');
+    }
+
+    // C. The user's department is a part of the same discipline as the course
+    const matchedDisciplines = userDept
+      ? assignedDisciplines.filter((d) =>
+          (d.departments || []).some((dept: any) => {
+            const deptName = typeof dept === 'string' ? dept : dept?.name || '';
+            return deptName.toLowerCase().trim() === userDept;
+          })
+        )
+      : [];
+
+    if (assignedDisciplines.length > 0 && matchedDisciplines.length === 0) {
+      reasons.push('department_not_in_discipline');
+    }
+
+    // D. Academic level match
+    const courseLevelNorm = normalizeAcademicLevel(course.level);
+    if (applyLevelFilter && userLevelNorm !== courseLevelNorm) {
+      reasons.push('level_mismatch');
+    }
+
+    // E. Active semester match
+    const courseSemesterNorm = normalizeSemesterValue(course.semester);
+    if (courseSemesterNorm !== activeSemesterNorm) {
+      reasons.push('semester_mismatch');
+    }
+
+    const lockOrAllowByDiscipline: Record<string, 'allow' | 'lock'> = {};
+    for (const d of matchedDisciplines) {
+      const opt = d.courses?.[course.id];
+      if (opt === 'allow' || opt === 'lock') {
+        lockOrAllowByDiscipline[d.id] = opt;
+      }
+    }
+
+    return {
+      course,
+      visible: reasons.length === 0,
+      reasons,
+      assignedDisciplines,
+      matchedDisciplines,
+      lockOrAllowByDiscipline,
+    };
+  });
+}
+
+export function filterCoursesForLevel1StudentSync(
+  allCourses: Course[],
+  disciplines: Discipline[],
+  params: StudentCourseFilterParams
+): Course[] {
+  return evaluateCoursesForLevel1StudentSync(allCourses, disciplines, params)
+    .filter((item) => item.visible)
+    .map((item) => item.course);
+}
+
 /**
  * Filter courses for students according to CCMAS curriculum discipline rules and levels.
  */
@@ -59,77 +193,13 @@ export async function getFilteredCoursesForStudent(
       activeSemester = '1st';
     }
 
-    const userDept = (profile.department || '').toLowerCase().trim();
-
-    // Normalization helper for level comparison
-    const normalizeLvl = (lvl: string | number | undefined | null): string => {
-      if (!lvl) return '';
-      const s = String(lvl).toLowerCase().replace(/lvl|level/gi, '').trim();
-      const m = s.match(/\d+/);
-      return m ? m[0] : s;
-    };
-
-    const userLevelNorm = normalizeLvl(profile.academicLevel || profile.level || '100');
-
-    // Normalization helper for semester comparison
-    const normalizeSemester = (sem: string | undefined | null): string => {
-      if (!sem) return '';
-      const s = String(sem).toLowerCase().trim();
-      if (s.includes('1') || s.includes('first') || s.includes('harmattan')) return '1st';
-      if (s.includes('2') || s.includes('second') || s.includes('rain')) return '2nd';
-      return s;
-    };
-
-    const activeSemesterNorm = normalizeSemester(activeSemester);
-
-    return visibleCourses.filter(course => {
-      // A. The course must be visible i.e the field "disabled" must be false
-      if (course.disabled) {
-        return false;
-      }
-
-      // B. The course is assigned to one or more disciplines.
-      const courseDisciplines = disciplines.filter(d => {
-        const opt = d.courses?.[course.id];
-        return opt === 'allow' || opt === 'lock';
-      });
-
-      if (courseDisciplines.length === 0) {
-        return false;
-      }
-
-      // C. The user's department is a part of the same discipline as the course
-      const hasSharedDiscipline = courseDisciplines.some(d =>
-        (d.departments || []).some((dept: any) => {
-          const deptName = typeof dept === 'string' ? dept : dept?.name || '';
-          return deptName.toLowerCase().trim() === userDept;
-        })
-      );
-
-      if (!hasSharedDiscipline) {
-        return false;
-      }
-
-      // D. The user is of the same level as the course i.e user's academiclevel matches the course's level
-      const courseLevelNorm = normalizeLvl(course.level);
-      if (applyLevelFilter && userLevelNorm !== courseLevelNorm) {
-        return false;
-      }
-
-      // E. The currentSemester matches the course's semester.
-      const courseSemesterNorm = normalizeSemester(course.semester);
-      if (courseSemesterNorm !== activeSemesterNorm) {
-        return false;
-      }
-
-      // F. The course must belong to the user's university (At)
-      if (course.At && profile.At && course.At.toLowerCase() !== profile.At.toLowerCase()) {
-        return false;
-      }
-
-      return true;
+    return filterCoursesForLevel1StudentSync(visibleCourses, disciplines, {
+      department: profile.department,
+      academicLevel: profile.academicLevel || profile.level || '100',
+      universityId: profile.At || 'futo',
+      currentSemester: activeSemester,
+      applyLevelFilter,
     });
-
   } catch (error) {
     console.error("Error filtering courses by discipline:", error);
     return [];

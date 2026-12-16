@@ -1983,10 +1983,17 @@ class AdminReadProxyEngine {
     }
     if (key === 'users') {
       this.adminProfileCache.delete(docId);
-      this.userLookupCache.set(`uid:${docId}`, {
+      const cachedEntry = {
         doc: cleanDoc,
         expiresAt: Date.now() + 5 * 60_000,
-      });
+      };
+      this.userLookupCache.set(`uid:${docId}`, cachedEntry);
+      if (cleanDoc.studentId) {
+        this.userLookupCache.set(`sid:${String(cleanDoc.studentId).trim()}`, cachedEntry);
+      }
+      if (cleanDoc.email) {
+        this.userLookupCache.set(`email:${String(cleanDoc.email).toLowerCase().trim()}`, cachedEntry);
+      }
     }
     for (const [slotKey, entry] of this.fallbackCache.entries()) {
       if (!slotKey.startsWith(`${key}::`)) continue;

@@ -21,7 +21,9 @@ export function isChunkLoadError(error: unknown): boolean {
     lower.includes('unable to preload css') ||
     lower.includes('loading chunk') ||
     lower.includes('loading css chunk') ||
-    lower.includes('chunkloaderror')
+    lower.includes('chunkloaderror') ||
+    lower.includes("reading 'usecontext'") ||
+    lower.includes('invalid hook call')
   );
 }
 

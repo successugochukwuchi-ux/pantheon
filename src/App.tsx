@@ -13,8 +13,9 @@ import {
   triggerChunkRecoveryReload,
 } from './lib/chunkRecovery';
 
-// Keep the initial landing route eager so "/" renders immediately without a second fetch waterfall
+// Keep Landing and Layout eager so "/" and the authenticated shell share the root React/Router graph
 import Landing from './pages/Landing';
+import { Layout } from './components/Layout';
 
 function lazyWithRetry<T extends ComponentType<any>>(
   factory: () => Promise<{ default: T }>
@@ -38,10 +39,7 @@ function lazyWithRetry<T extends ComponentType<any>>(
   });
 }
 
-// Lazy-load Layout and guards only when entering authenticated routes
-const Layout = lazyWithRetry(() =>
-  import('./components/Layout').then((m) => ({ default: m.Layout }))
-);
+// Lazy-load FluxGuard only when entering FLUX routes
 const FluxGuard = lazyWithRetry(() =>
   import('./components/FluxGuard').then((m) => ({ default: m.FluxGuard }))
 );

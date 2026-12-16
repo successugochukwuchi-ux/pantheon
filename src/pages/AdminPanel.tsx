@@ -77,7 +77,7 @@ import {
   Eye,
   EyeOff
 } from 'lucide-react';
-import { Course, UserLevel, Semester, Note, Question, ActivationCode, VerificationRequest, QuestionSheet, VideoQuestion, NotificationTarget, Announcement, TelegramConfig, AIConfig, NewsItem, LendingSettlement } from '../types';
+import { Course, Discipline, UserLevel, Semester, Note, Question, ActivationCode, VerificationRequest, QuestionSheet, VideoQuestion, NotificationTarget, Announcement, TelegramConfig, AIConfig, NewsItem, LendingSettlement } from '../types';
 import { sendTelegramAlert, testTelegramConnection } from '../services/telegramService';
 import { Routes, Route, useNavigate, useLocation, Navigate } from 'react-router-dom';
 import { NoteBuilder } from '../components/NoteBuilder';
@@ -91,6 +91,8 @@ import AdminMobileControl from '../components/AdminMobileControl';
 import { AdminBackup } from '../components/AdminBackup';
 import { VideoWorkshop } from '../components/VideoWorkshop';
 import { AdminFeedback } from '../components/admin/AdminFeedback';
+import { StudentCoursePreview, type PreviewUniversityRecord } from '../components/admin/StudentCoursePreview';
+import { AdminUserEditor } from '../components/admin/AdminUserEditor';
 import AdminMcpPanel from '../components/AdminMcpPanel';
 import VendorCommissionDashboard from '../components/VendorCommissionDashboard';
 import { CloudinaryUpload } from '../components/CloudinaryUpload';
@@ -272,6 +274,9 @@ export default function AdminPanel() {
 
   // Course Management State
   const [courses, setCourses] = useState<Course[]>([]);
+  const [disciplines, setDisciplines] = useState<Discipline[]>([]);
+  const [universities, setUniversities] = useState<PreviewUniversityRecord[]>([]);
+  const [loadingCoursePreviewMeta, setLoadingCoursePreviewMeta] = useState(false);
   const [newCourse, setNewCourse] = useState({ 
     code: '', 
     title: '', 
@@ -737,6 +742,8 @@ export default function AdminPanel() {
     }
 
     const needCourses = path.includes('/courses') || path.includes('/notes') || path.includes('/questions') || path.includes('/videos') || path.includes('/system') || path.includes('/mcp') || isOverview;
+    const needCoursePreviewMeta = path.includes('/courses');
+    const needUniversities = path.includes('/courses') || path.includes('/users');
     // Notice /mcp no longer eagerly preloads all notes or questionSheets; Heal tab & Proposal Inspector fetch on demand via proxy
     const needNotes = path.includes('/notes') || path.includes('/videos') || (isOverview && isLevel4Only);
     const needQuestionSheets = path.includes('/questions') || (isOverview && isLevel4Only);
@@ -749,6 +756,22 @@ export default function AdminPanel() {
         getDocs(collection(db, 'courses')).then((snapshot) => {
           applyCoursesData(snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Course)));
         }).catch((err) => handleFirestoreError(err, OperationType.LIST, 'courses'));
+      }
+      if (needCoursePreviewMeta && disciplines.length === 0) {
+        getDocs(collection(db, 'disciplines')).then((snapshot) => {
+          if (!cancelled) {
+            setDisciplines(snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Discipline)));
+          }
+        }).catch((err) => handleFirestoreError(err, OperationType.LIST, 'disciplines')).finally(() => {
+          if (!cancelled) setLoadingCoursePreviewMeta(false);
+        });
+      }
+      if (needUniversities && universities.length === 0) {
+        getDocs(collection(db, 'universities')).then((snapshot) => {
+          if (!cancelled) {
+            setUniversities(snapshot.docs.map(d => ({ id: d.id, ...d.data() } as PreviewUniversityRecord)));
+          }
+        }).catch((err) => handleFirestoreError(err, OperationType.LIST, 'universities'));
       }
       if (needNotes && notes.length === 0) {
         Promise.all([
@@ -793,6 +816,8 @@ export default function AdminPanel() {
 
     const keysToLoad: ProxyResourceKey[] = [];
     if (needCourses || needNotes || needQuestionSheets) keysToLoad.push('courses');
+    if (needCoursePreviewMeta) keysToLoad.push('disciplines');
+    if (needUniversities) keysToLoad.push('universities');
     if (needNotes) keysToLoad.push('notes');
     if (needQuestionSheets) keysToLoad.push('questionSheets');
     if (needAnnouncements) keysToLoad.push('announcements');
@@ -800,6 +825,10 @@ export default function AdminPanel() {
     if (needPins) keysToLoad.push('activationCodes');
 
     if (keysToLoad.length === 0) return;
+
+    if (needCoursePreviewMeta && disciplines.length === 0) {
+      setLoadingCoursePreviewMeta(true);
+    }
 
     void (async () => {
       try {
@@ -809,6 +838,15 @@ export default function AdminPanel() {
         const effectiveCourses: Course[] = Array.isArray(boot.courses) ? boot.courses : courses;
         if (needCourses && Array.isArray(boot.courses)) {
           applyCoursesData(boot.courses);
+        }
+        if (needCoursePreviewMeta) {
+          if (Array.isArray(boot.disciplines)) {
+            setDisciplines(boot.disciplines as Discipline[]);
+          }
+          setLoadingCoursePreviewMeta(false);
+        }
+        if (needUniversities && Array.isArray(boot.universities)) {
+          setUniversities(boot.universities as PreviewUniversityRecord[]);
         }
         if (needNotes && Array.isArray(boot.notes)) {
           applyNotesData(boot.notes, effectiveCourses);
@@ -830,6 +868,16 @@ export default function AdminPanel() {
         if (needCourses) {
           unsubs.push(subscribeProxiedResource<Course[]>(user, 'courses', (list) => applyCoursesData(list)));
         }
+        if (needCoursePreviewMeta) {
+          unsubs.push(subscribeProxiedResource<Discipline[]>(user, 'disciplines', (list) => {
+            if (!cancelled && Array.isArray(list)) setDisciplines(list);
+          }));
+        }
+        if (needUniversities) {
+          unsubs.push(subscribeProxiedResource<PreviewUniversityRecord[]>(user, 'universities', (list) => {
+            if (!cancelled && Array.isArray(list)) setUniversities(list);
+          }));
+        }
         if (needNotes) {
           unsubs.push(subscribeProxiedResource<Note[]>(user, 'notes', (list) => applyNotesData(list, effectiveCourses)));
         }
@@ -848,6 +896,8 @@ export default function AdminPanel() {
       } catch (err) {
         if (!cancelled && err instanceof ProxyBackendUnavailableError) {
           loadViaDirectFallback();
+        } else if (!cancelled && needCoursePreviewMeta) {
+          setLoadingCoursePreviewMeta(false);
         }
       }
     })();
@@ -3881,6 +3931,13 @@ export default function AdminPanel() {
               </Card>
             </div>
 
+            <AdminUserEditor
+              adminUser={user}
+              adminCampus={profile?.At || 'futo'}
+              isLevel5={isLevel5}
+              universities={universities}
+            />
+
             <Card>
               <CardHeader>
                 <CardTitle className="flex items-center gap-2">
@@ -4017,6 +4074,16 @@ export default function AdminPanel() {
                 </CardFooter>
               </form>
             </Card>
+
+            <StudentCoursePreview
+              courses={courses}
+              disciplines={disciplines}
+              universities={universities}
+              globalSemester={systemConfig?.currentSemester}
+              adminUniversityId={profile?.At || 'futo'}
+              isLevel5={isLevel5}
+              loadingDisciplines={loadingCoursePreviewMeta}
+            />
 
             <div className="grid gap-4">
               <h3 className="text-lg font-semibold flex items-center gap-2 px-1">
