@@ -69,6 +69,14 @@ export type ProxySystemDocKey =
 
 export type ProxyResourceKey = ProxyCollectionKey | ProxySystemDocKey;
 
+export type ServerInternalCollectionKey =
+  | ProxyCollectionKey
+  | 'mcp_token_verifiers'
+  | 'mcp_oauth_clients'
+  | 'mcp_scope_feeds';
+
+export type ServerWatcherKey = ServerInternalCollectionKey | ProxySystemDocKey;
+
 export interface ProxyAdminActor {
   uid: string;
   email: string;
@@ -211,8 +219,8 @@ const COLLECTION_TTL_MS: Record<ProxyCollectionKey, number> = {
 };
 
 const SYSTEM_DOC_TTL_MS = 5 * 60_000;
-const LISTENER_IDLE_CLEANUP_MS = 20 * 60_000;
-const PROFILE_AUTH_CACHE_TTL_MS = 60_000;
+const LISTENER_IDLE_CLEANUP_MS = 45 * 60_000;
+const PROFILE_AUTH_CACHE_TTL_MS = 5 * 60_000;
 
 interface SseSubscriber {
   id: string;
@@ -227,7 +235,7 @@ interface SseSubscriber {
 }
 
 interface LiveWatcherState {
-  key: ProxyResourceKey;
+  key: ServerWatcherKey;
   docsMap: Map<string, StoredDoc>;
   systemDoc: StoredDoc | null;
   ready: boolean;
@@ -355,11 +363,14 @@ export function sanitizeSystemDocForActor(
 }
 
 class AdminReadProxyEngine {
-  private liveWatchers = new Map<ProxyResourceKey, LiveWatcherState>();
+  private liveWatchers = new Map<ServerWatcherKey, LiveWatcherState>();
   private fallbackCache = new Map<string, CachedSlice>(); // key = `${resourceKey}::${scopeKey}`
   private inFlight = new Map<string, Promise<any>>();
   private subcollectionCache = new Map<string, { items: StoredDoc[]; expiresAt: number }>();
+  private singleDocCache = new Map<string, { doc: StoredDoc | null; expiresAt: number }>();
   private userLookupCache = new Map<string, { doc: StoredDoc | null; expiresAt: number }>();
+  private questionsBySheetIndex = new Map<string, StoredDoc[]>();
+  private questionsIndexDirty = true;
 
   // Auth profile cache so repeated proxy calls/navigation don't re-read users/{uid} every second
   private adminProfileCache = new Map<
@@ -405,6 +416,9 @@ class AdminReadProxyEngine {
     }
     for (const [k, entry] of this.userLookupCache.entries()) {
       if (entry.expiresAt < now) this.userLookupCache.delete(k);
+    }
+    for (const [k, entry] of this.singleDocCache.entries()) {
+      if (entry.expiresAt < now) this.singleDocCache.delete(k);
     }
     if (this.sseClients.size === 0) {
       for (const [key, watcher] of this.liveWatchers.entries()) {
@@ -701,7 +715,7 @@ class AdminReadProxyEngine {
     return copy;
   }
 
-  private startLiveWatcher(key: ProxyResourceKey): LiveWatcherState | null {
+  private startLiveWatcher(key: ServerWatcherKey): LiveWatcherState | null {
     const existing = this.liveWatchers.get(key);
     if (existing) {
       existing.lastAccessedAt = Date.now();
@@ -777,6 +791,9 @@ class AdminReadProxyEngine {
                   serializeAdminDocData({ id: d.id, ...d.data() }) as StoredDoc
                 );
               }
+              if (key === 'questions') {
+                this.questionsIndexDirty = true;
+              }
               state.ready = true;
               this.metrics.firestoreLiveReads += Math.max(1, snap.docs.length);
               resolveReady();
@@ -800,6 +817,14 @@ class AdminReadProxyEngine {
                 state.docsMap.set(change.doc.id, serialized);
                 patchEvents.push({ op: 'upsert', id: change.doc.id, doc: serialized });
               }
+            }
+
+            if (key === 'questions') {
+              this.questionsIndexDirty = true;
+            }
+
+            if (!isValidProxyResourceKey(key)) {
+              return;
             }
 
             if (patchEvents.length > 25) {
@@ -832,7 +857,7 @@ class AdminReadProxyEngine {
     }
   }
 
-  private buildAdminQuery(adminDb: FirebaseFirestore.Firestore, key: ProxyCollectionKey) {
+  private buildAdminQuery(adminDb: FirebaseFirestore.Firestore, key: ServerInternalCollectionKey) {
     if (key === 'mcp_audit_logs') {
       return adminDb.collection('mcp_audit_logs').orderBy('createdAt', 'desc').limit(100);
     }
@@ -1497,36 +1522,7 @@ class AdminReadProxyEngine {
     // Verify Level 4 campus lock on parent note first
     await this.getSingleDocForActor('notes', cleanId, actor);
 
-    const cacheKey = `videoQuestions:${cleanId}`;
-    const now = Date.now();
-    const cached = this.subcollectionCache.get(cacheKey);
-    if (cached && cached.expiresAt > now) {
-      this.metrics.proxyCacheHits += 1;
-      this.metrics.estimatedReadsSaved += Math.max(1, cached.items.length);
-      return cached.items;
-    }
-
-    let items: StoredDoc[] = [];
-    const adminDb = getAdminFirestore();
-    if (adminDb) {
-      try {
-        const snap = await adminDb.collection(`notes/${cleanId}/videoQuestions`).get();
-        this.metrics.firestoreLiveReads += Math.max(1, snap.docs.length);
-        items = snap.docs.map((d) => serializeAdminDocData({ id: d.id, ...d.data() }) as StoredDoc);
-      } catch (err: any) {
-        if (isCredentialOrIamError(err)) markAdminFirestoreError(err);
-        else throw err;
-      }
-    }
-    if (items.length === 0) {
-      await ensureServerFirestoreAuth();
-      const snap = await getDocs(collection(serverDb, `notes/${cleanId}/videoQuestions`));
-      this.metrics.firestoreLiveReads += Math.max(1, snap.docs.length);
-      items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, any>) }) as StoredDoc);
-    }
-
-    this.subcollectionCache.set(cacheKey, { items, expiresAt: now + 5 * 60_000 });
-    return items;
+    return this.getServerVideoQuestions(cleanId);
   }
 
   // =========================================================================
@@ -1583,8 +1579,374 @@ class AdminReadProxyEngine {
     return null;
   }
 
+  // =========================================================================
+  // Server-Internal Zero-Read Shared Watcher & Cache API (used by MCP & Healer)
+  // =========================================================================
+
+  async getServerCollection(
+    key: ServerInternalCollectionKey,
+    options?: {
+      fallbackLoader?: () => Promise<StoredDoc[]>;
+      fallbackTtlMs?: number;
+    }
+  ): Promise<StoredDoc[] | null> {
+    const watcher = this.startLiveWatcher(key);
+    if (watcher) {
+      try {
+        await watcher.readyPromise;
+        watcher.lastAccessedAt = Date.now();
+        const items = Array.from(watcher.docsMap.values());
+        this.metrics.proxyCacheHits += 1;
+        this.metrics.estimatedReadsSaved += Math.max(1, items.length);
+        return items;
+      } catch {
+        // Admin SDK unavailable — transparently fall through to shared RAM cache
+      }
+    }
+
+    const now = Date.now();
+    const allSlot = this.fallbackCache.get(`${key}::ALL`);
+    if (allSlot && allSlot.expiresAt > now) {
+      this.metrics.proxyCacheHits += 1;
+      this.metrics.estimatedReadsSaved += Math.max(1, allSlot.items.length);
+      return allSlot.items;
+    }
+
+    if (SERVER_DB_READABLE_KEYS.has(key as ProxyResourceKey)) {
+      return this.coalesce(`serverFallback:${key}`, async () => {
+        const items = await this.fetchCollectionViaServerDb(key as ProxyCollectionKey);
+        const ttl = options?.fallbackTtlMs || COLLECTION_TTL_MS[key as ProxyCollectionKey] || 10 * 60_000;
+        const tNow = Date.now();
+        this.fallbackCache.set(`${key}::ALL`, {
+          scopeKey: 'ALL',
+          items,
+          fetchedAt: tNow,
+          expiresAt: tNow + ttl,
+        });
+        if (key === 'questions') {
+          this.questionsIndexDirty = true;
+        }
+        return items;
+      });
+    }
+
+    if (options?.fallbackLoader) {
+      return this.coalesce(`serverFallbackLoader:${key}`, async () => {
+        const items = await options.fallbackLoader!();
+        const ttl = options.fallbackTtlMs || COLLECTION_TTL_MS[key as ProxyCollectionKey] || 5 * 60_000;
+        const tNow = Date.now();
+        this.fallbackCache.set(`${key}::ALL`, {
+          scopeKey: 'ALL',
+          items,
+          fetchedAt: tNow,
+          expiresAt: tNow + ttl,
+        });
+        return items;
+      });
+    }
+
+    return null;
+  }
+
+  getServerSingleDocIfWarm(key: ServerInternalCollectionKey, docId: string): StoredDoc | null {
+    const cleanId = String(docId || '').trim();
+    if (!cleanId) return null;
+    const watcher = this.liveWatchers.get(key);
+    if (watcher?.ready) {
+      watcher.lastAccessedAt = Date.now();
+      return watcher.docsMap.get(cleanId) || null;
+    }
+    const now = Date.now();
+    const allSlot = this.fallbackCache.get(`${key}::ALL`);
+    if (allSlot && allSlot.expiresAt > now) {
+      return allSlot.items.find((d) => d.id === cleanId) || null;
+    }
+    const single = this.singleDocCache.get(`${key}::${cleanId}`);
+    if (single && single.expiresAt > now) {
+      return single.doc;
+    }
+    return null;
+  }
+
+  async getServerSingleDoc(
+    key: ServerInternalCollectionKey,
+    docId: string,
+    options?: {
+      startWatcher?: boolean;
+      fallbackLoader?: () => Promise<StoredDoc | null>;
+      ttlMs?: number;
+    }
+  ): Promise<StoredDoc | null> {
+    const cleanId = String(docId || '').trim();
+    if (!cleanId) return null;
+
+    if (options?.startWatcher !== false) {
+      const col = await this.getServerCollection(key);
+      if (col) {
+        const hit = col.find((d) => d.id === cleanId) || null;
+        return hit;
+      }
+    }
+
+    const singleKey = `${key}::${cleanId}`;
+    const singleCached = this.singleDocCache.get(singleKey);
+    if (singleCached && singleCached.expiresAt > Date.now()) {
+      this.metrics.proxyCacheHits += 1;
+      this.metrics.estimatedReadsSaved += 1;
+      return singleCached.doc;
+    }
+
+    const warm = this.getServerSingleDocIfWarm(key, cleanId);
+    if (warm) {
+      this.metrics.proxyCacheHits += 1;
+      this.metrics.estimatedReadsSaved += 1;
+      return warm;
+    }
+
+    const ttlMs = options?.ttlMs ?? 5 * 60_000;
+
+    return this.coalesce(`serverSingle:${singleKey}`, async () => {
+      const adminDb = getAdminFirestore();
+      if (adminDb) {
+        try {
+          const snap = await adminDb.collection(key).doc(cleanId).get();
+          this.metrics.firestoreLiveReads += 1;
+          const found = snap.exists
+            ? (serializeAdminDocData({ id: snap.id, ...snap.data() }) as StoredDoc)
+            : null;
+          if (found) {
+            this.upsertIntoCaches(key, cleanId, found);
+          } else {
+            this.singleDocCache.set(singleKey, { doc: null, expiresAt: Date.now() + Math.min(ttlMs, 30_000) });
+          }
+          return found;
+        } catch (err: any) {
+          if (isCredentialOrIamError(err)) markAdminFirestoreError(err);
+          else throw err;
+        }
+      }
+
+      if (options?.fallbackLoader) {
+        const found = await options.fallbackLoader();
+        if (found) {
+          this.upsertIntoCaches(key, cleanId, found);
+          this.singleDocCache.set(singleKey, { doc: found, expiresAt: Date.now() + ttlMs });
+        } else {
+          this.singleDocCache.set(singleKey, { doc: null, expiresAt: Date.now() + Math.min(ttlMs, 30_000) });
+        }
+        return found;
+      }
+
+      if (SERVER_DB_READABLE_KEYS.has(key as ProxyResourceKey)) {
+        await ensureServerFirestoreAuth();
+        const snap = await getDoc(doc(serverDb, key, cleanId));
+        this.metrics.firestoreLiveReads += 1;
+        if (!snap.exists()) {
+          this.singleDocCache.set(singleKey, { doc: null, expiresAt: Date.now() + Math.min(ttlMs, 30_000) });
+          return null;
+        }
+        const found = { id: snap.id, ...(snap.data() as Record<string, any>) } as StoredDoc;
+        this.upsertIntoCaches(key, cleanId, found);
+        this.singleDocCache.set(singleKey, { doc: found, expiresAt: Date.now() + ttlMs });
+        return found;
+      }
+
+      return null;
+    });
+  }
+
+  async getServerSystemDoc(key: ProxySystemDocKey): Promise<StoredDoc | null> {
+    const docId = key.slice('system:'.length);
+    const watcher = this.startLiveWatcher(key);
+    if (watcher) {
+      try {
+        await watcher.readyPromise;
+        watcher.lastAccessedAt = Date.now();
+        this.metrics.proxyCacheHits += 1;
+        this.metrics.estimatedReadsSaved += 1;
+        return watcher.systemDoc;
+      } catch {}
+    }
+
+    const slotKey = `${key}::ALL`;
+    const now = Date.now();
+    const cached = this.fallbackCache.get(slotKey);
+    if (cached && cached.expiresAt > now) {
+      this.metrics.proxyCacheHits += 1;
+      this.metrics.estimatedReadsSaved += 1;
+      return cached.systemDoc ?? null;
+    }
+
+    if (SERVER_DB_READABLE_KEYS.has(key)) {
+      return this.coalesce(`serverFallback:${slotKey}`, async () => {
+        await ensureServerFirestoreAuth();
+        const snap = await getDoc(doc(serverDb, 'system', docId));
+        this.metrics.firestoreLiveReads += 1;
+        const result = snap.exists()
+          ? ({ id: snap.id, ...(snap.data() as Record<string, any>) } as StoredDoc)
+          : null;
+        const tNow = Date.now();
+        this.fallbackCache.set(slotKey, {
+          scopeKey: 'ALL',
+          items: [],
+          systemDoc: result,
+          fetchedAt: tNow,
+          expiresAt: tNow + SYSTEM_DOC_TTL_MS,
+        });
+        return result;
+      });
+    }
+
+    return null;
+  }
+
+  async getServerUserById(uid: string): Promise<StoredDoc | null> {
+    const cleanUid = String(uid || '').trim();
+    if (!cleanUid) return null;
+
+    const cacheKey = `uid:${cleanUid}`;
+    const now = Date.now();
+    const cached = this.userLookupCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      this.metrics.proxyCacheHits += 1;
+      this.metrics.estimatedReadsSaved += 1;
+      return cached.doc;
+    }
+
+    const usersWatcher = this.liveWatchers.get('users');
+    if (usersWatcher?.ready && usersWatcher.docsMap.has(cleanUid)) {
+      usersWatcher.lastAccessedAt = now;
+      const docData = usersWatcher.docsMap.get(cleanUid) || null;
+      this.userLookupCache.set(cacheKey, { doc: docData, expiresAt: now + 5 * 60_000 });
+      this.metrics.proxyCacheHits += 1;
+      this.metrics.estimatedReadsSaved += 1;
+      return docData;
+    }
+
+    return this.coalesce(`serverUser:${cleanUid}`, async () => {
+      let userDoc: StoredDoc | null = null;
+      const adminDb = getAdminFirestore();
+      if (adminDb) {
+        try {
+          const snap = await adminDb.collection('users').doc(cleanUid).get();
+          this.metrics.firestoreLiveReads += 1;
+          if (snap.exists) {
+            userDoc = serializeAdminDocData({ id: snap.id, ...snap.data() }) as StoredDoc;
+          }
+        } catch (err: any) {
+          if (isCredentialOrIamError(err)) markAdminFirestoreError(err);
+          else throw err;
+        }
+      }
+      if (!userDoc) {
+        try {
+          await ensureServerFirestoreAuth();
+          const snap = await getDoc(doc(serverDb, 'users', cleanUid));
+          this.metrics.firestoreLiveReads += 1;
+          if (snap.exists()) {
+            userDoc = { id: snap.id, ...(snap.data() as Record<string, any>) } as StoredDoc;
+          }
+        } catch {
+          // Non-fatal fallback; caller decides if profile missing
+        }
+      }
+      this.userLookupCache.set(cacheKey, { doc: userDoc, expiresAt: Date.now() + 5 * 60_000 });
+      return userDoc;
+    });
+  }
+
+  private ensureQuestionsBySheetIndex(docs: StoredDoc[]): Map<string, StoredDoc[]> {
+    if (!this.questionsIndexDirty && this.questionsBySheetIndex.size > 0) {
+      return this.questionsBySheetIndex;
+    }
+    const index = new Map<string, StoredDoc[]>();
+    for (const q of docs) {
+      const sid = String(q.sheetId || '').trim();
+      if (!sid) continue;
+      const list = index.get(sid) || [];
+      list.push(q);
+      index.set(sid, list);
+    }
+    for (const list of index.values()) {
+      list.sort((a, b) => (a.order || 0) - (b.order || 0));
+    }
+    this.questionsBySheetIndex = index;
+    this.questionsIndexDirty = false;
+    return this.questionsBySheetIndex;
+  }
+
+  async getServerQuestionsForSheet(
+    sheetId: string,
+    legacyFallbackLoader?: () => Promise<StoredDoc[]>
+  ): Promise<StoredDoc[]> {
+    const cleanId = String(sheetId || '').trim();
+    if (!cleanId) return [];
+
+    const allQuestions = await this.getServerCollection('questions').catch(() => null);
+    if (allQuestions) {
+      const idx = this.ensureQuestionsBySheetIndex(allQuestions);
+      return [...(idx.get(cleanId) || [])];
+    }
+
+    const cacheKey = `sheetQuestions:${cleanId}`;
+    const now = Date.now();
+    const cached = this.subcollectionCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      this.metrics.proxyCacheHits += 1;
+      this.metrics.estimatedReadsSaved += Math.max(1, cached.items.length);
+      return cached.items;
+    }
+
+    if (legacyFallbackLoader) {
+      return this.coalesce(`serverSheetQs:${cleanId}`, async () => {
+        const items = await legacyFallbackLoader();
+        this.subcollectionCache.set(cacheKey, { items, expiresAt: Date.now() + 5 * 60_000 });
+        return items;
+      });
+    }
+    return [];
+  }
+
+  async getServerVideoQuestions(noteId: string): Promise<StoredDoc[]> {
+    const cleanId = String(noteId || '').trim();
+    if (!cleanId) return [];
+    const cacheKey = `videoQuestions:${cleanId}`;
+    const now = Date.now();
+    const cached = this.subcollectionCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      this.metrics.proxyCacheHits += 1;
+      this.metrics.estimatedReadsSaved += Math.max(1, cached.items.length);
+      return cached.items;
+    }
+
+    return this.coalesce(`serverVideoQs:${cleanId}`, async () => {
+      let items: StoredDoc[] = [];
+      let loadedFromAdmin = false;
+      const adminDb = getAdminFirestore();
+      if (adminDb) {
+        try {
+          const snap = await adminDb.collection(`notes/${cleanId}/videoQuestions`).get();
+          this.metrics.firestoreLiveReads += Math.max(1, snap.docs.length);
+          items = snap.docs.map((d) => serializeAdminDocData({ id: d.id, ...d.data() }) as StoredDoc);
+          loadedFromAdmin = true;
+        } catch (err: any) {
+          if (isCredentialOrIamError(err)) markAdminFirestoreError(err);
+          else throw err;
+        }
+      }
+      if (!loadedFromAdmin) {
+        await ensureServerFirestoreAuth();
+        const snap = await getDocs(collection(serverDb, `notes/${cleanId}/videoQuestions`));
+        this.metrics.firestoreLiveReads += Math.max(1, snap.docs.length);
+        items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, any>) }) as StoredDoc);
+      }
+      this.subcollectionCache.set(cacheKey, { items, expiresAt: Date.now() + 10 * 60_000 });
+      return items;
+    });
+  }
+
   seedFallbackCollection(
-    key: ProxyCollectionKey,
+    key: ServerInternalCollectionKey,
     scopeKey: string, // 'ALL' or 'campus:<uni>'
     items: StoredDoc[]
   ): void {
@@ -1594,26 +1956,46 @@ class AdminReadProxyEngine {
     if (existing && existing.expiresAt > now + 30_000 && existing.items.length >= items.length) {
       return;
     }
-    const ttl = COLLECTION_TTL_MS[key] || 5 * 60_000;
+    const ttl = COLLECTION_TTL_MS[key as ProxyCollectionKey] || 5 * 60_000;
     this.fallbackCache.set(slotKey, {
       scopeKey,
       items: items.map((d) => ({ ...d })),
       fetchedAt: now,
       expiresAt: now + ttl,
     });
+    if (key === 'questions') {
+      this.questionsIndexDirty = true;
+    }
   }
 
-  private upsertIntoCaches(key: ProxyCollectionKey, docId: string, docData: StoredDoc): void {
+  private upsertIntoCaches(key: ServerInternalCollectionKey, docId: string, docData: StoredDoc): void {
     const cleanDoc: StoredDoc = { ...docData, id: docId };
     const watcher = this.liveWatchers.get(key);
     if (watcher) {
       watcher.docsMap.set(docId, cleanDoc);
     }
+    this.singleDocCache.set(`${key}::${docId}`, {
+      doc: cleanDoc,
+      expiresAt: Date.now() + 5 * 60_000,
+    });
+    if (key === 'questions') {
+      this.questionsIndexDirty = true;
+    }
+    if (key === 'users') {
+      this.adminProfileCache.delete(docId);
+      this.userLookupCache.set(`uid:${docId}`, {
+        doc: cleanDoc,
+        expiresAt: Date.now() + 5 * 60_000,
+      });
+    }
     for (const [slotKey, entry] of this.fallbackCache.entries()) {
       if (!slotKey.startsWith(`${key}::`)) continue;
       if (entry.scopeKey.startsWith('campus:')) {
         const campus = entry.scopeKey.slice('campus:'.length);
-        if (DIRECT_CAMPUS_SCOPED_COLLECTIONS.has(key) && normalizeCampus(cleanDoc.At) !== campus) {
+        if (
+          DIRECT_CAMPUS_SCOPED_COLLECTIONS.has(key as ProxyCollectionKey) &&
+          normalizeCampus(cleanDoc.At) !== campus
+        ) {
           continue;
         }
       }
@@ -1626,10 +2008,18 @@ class AdminReadProxyEngine {
     }
   }
 
-  private removeFromCaches(key: ProxyCollectionKey, docId: string): void {
+  private removeFromCaches(key: ServerInternalCollectionKey, docId: string): void {
     const watcher = this.liveWatchers.get(key);
     if (watcher) {
       watcher.docsMap.delete(docId);
+    }
+    this.singleDocCache.delete(`${key}::${docId}`);
+    if (key === 'questions') {
+      this.questionsIndexDirty = true;
+    }
+    if (key === 'users') {
+      this.adminProfileCache.delete(docId);
+      this.userLookupCache.delete(`uid:${docId}`);
     }
     for (const [slotKey, entry] of this.fallbackCache.entries()) {
       if (!slotKey.startsWith(`${key}::`)) continue;
@@ -1637,15 +2027,45 @@ class AdminReadProxyEngine {
     }
   }
 
-  private invalidateFallbackKey(key: ProxyResourceKey, actor?: ProxyAdminActor): void {
+  private invalidateFallbackKey(key: ServerWatcherKey, actor?: ProxyAdminActor): void {
     for (const slotKey of Array.from(this.fallbackCache.keys())) {
       if (!slotKey.startsWith(`${key}::`)) continue;
       if (!actor || actor.isOverseer || slotKey === `${key}::campus:${actor.campus}`) {
         this.fallbackCache.delete(slotKey);
       }
     }
+    for (const singleKey of Array.from(this.singleDocCache.keys())) {
+      if (singleKey.startsWith(`${key}::`)) {
+        this.singleDocCache.delete(singleKey);
+      }
+    }
+    if (key === 'questions') {
+      this.questionsIndexDirty = true;
+    }
     if (key === 'users' || key === 'users_recent' || key === 'users_screenshot') {
       this.userLookupCache.clear();
+      if (!actor) {
+        this.adminProfileCache.clear();
+      }
+    }
+  }
+
+  async notifyServerInternalMutation(input: {
+    key: ServerInternalCollectionKey;
+    op: 'upsert' | 'remove' | 'invalidate';
+    docId?: string;
+    docData?: Record<string, any> | null;
+  }): Promise<void> {
+    if (input.op === 'invalidate' || !input.docId) {
+      this.invalidateFallbackKey(input.key);
+      return;
+    }
+    if (input.op === 'remove') {
+      this.removeFromCaches(input.key, input.docId);
+      return;
+    }
+    if (input.op === 'upsert' && input.docData) {
+      this.upsertIntoCaches(input.key, input.docId, { id: input.docId, ...input.docData });
     }
   }
 

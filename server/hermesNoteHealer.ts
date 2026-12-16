@@ -6,6 +6,7 @@ import {
   getFirebaseProjectConfig,
   serverDb,
 } from './firebaseServer.js';
+import { adminReadProxy } from './adminReadProxy.js';
 import {
   autoCorrectLatexSyntax,
   autoCorrectMathExpression,
@@ -68,13 +69,14 @@ interface HermesConfigCacheEntry {
   fetchedAt: number;
 }
 
-const HERMES_CONFIG_TTL_MS = 120_000;
+const HERMES_CONFIG_TTL_MS = 300_000;
 let hermesConfigCache: HermesConfigCacheEntry | null = null;
 let hermesConfigInFlight: Promise<Record<string, any> | null> | null = null;
 
 export function invalidateHermesConfigCache(): void {
   hermesConfigCache = null;
   hermesConfigInFlight = null;
+  void adminReadProxy.notifyMutation({ key: 'system:hermes', op: 'invalidate' });
 }
 
 function isPrivateOrDisallowedHostname(hostname: string): boolean {
@@ -193,6 +195,12 @@ async function fetchHermesDocViaAdminRest(adminIdToken: string): Promise<Record<
 }
 
 async function fetchHermesDocCached(adminIdToken?: string): Promise<Record<string, any> | null> {
+  const proxyDoc = await adminReadProxy.getServerSystemDoc('system:hermes').catch(() => null);
+  if (proxyDoc) {
+    hermesConfigCache = { data: proxyDoc, fetchedAt: Date.now() };
+    return proxyDoc;
+  }
+
   const now = Date.now();
   if (
     hermesConfigCache &&

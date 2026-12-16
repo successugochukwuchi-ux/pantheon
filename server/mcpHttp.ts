@@ -269,6 +269,12 @@ export function mountMcpRoutes(app: Express): void {
         docId: generated.tokenRecord.tokenId,
         docData: generated.tokenRecord,
       });
+      void adminReadProxy.notifyServerInternalMutation({
+        key: 'mcp_token_verifiers',
+        op: 'upsert',
+        docId: generated.tokenRecord.tokenHash,
+        docData: verifierRecord,
+      });
 
       return res.json({
         success: true,
@@ -292,6 +298,7 @@ export function mountMcpRoutes(app: Express): void {
 
       invalidateMcpTokenAuthCache(tokenId);
       const closedCount = await closeSessionsForTokenId(tokenId);
+      const revokedAt = new Date().toISOString();
       await mcpStore.appendAuditLog({
         eventType: 'token_revoked',
         tokenId,
@@ -299,14 +306,29 @@ export function mountMcpRoutes(app: Express): void {
         At: admin.campus,
         targetSummary: `Revoked MCP token ${tokenId} (closed ${closedCount} active HTTP request(s))`,
         status: 'ok',
-        createdAt: new Date().toISOString(),
+        createdAt: revokedAt,
       });
+
+      const warmTok = adminReadProxy.getServerSingleDocIfWarm('mcp_tokens', tokenId);
+      if (warmTok?.tokenHash) {
+        void adminReadProxy.notifyServerInternalMutation({
+          key: 'mcp_token_verifiers',
+          op: 'upsert',
+          docId: String(warmTok.tokenHash),
+          docData: { isRevoked: true, revokedAt, revokedBy: admin.uid },
+        });
+      } else {
+        void adminReadProxy.notifyServerInternalMutation({
+          key: 'mcp_token_verifiers',
+          op: 'invalidate',
+        });
+      }
 
       void adminReadProxy.notifyMutation({
         key: 'mcp_tokens',
         op: 'upsert',
         docId: tokenId,
-        docData: { isRevoked: true, revokedAt: new Date().toISOString(), revokedBy: admin.uid },
+        docData: { isRevoked: true, revokedAt, revokedBy: admin.uid },
       });
 
       return res.json({ success: true, closedSessions: closedCount });
@@ -322,8 +344,14 @@ export function mountMcpRoutes(app: Express): void {
       const { courseId, resetAuthCache } = req.body || {};
       mcpStore.invalidateCatalogCache(courseId ? String(courseId) : undefined);
       invalidateHermesConfigCache();
+      if (!courseId) {
+        for (const key of ['courses', 'notes', 'questionSheets', 'questions', 'disciplines', 'mcp_proposals'] as const) {
+          void adminReadProxy.notifyMutation({ key, op: 'invalidate' });
+        }
+      }
       if (resetAuthCache) {
         invalidateMcpTokenAuthCache();
+        void adminReadProxy.notifyServerInternalMutation({ key: 'mcp_token_verifiers', op: 'invalidate' });
       }
       return res.json({
         success: true,

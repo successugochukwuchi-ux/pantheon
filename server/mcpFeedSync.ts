@@ -489,6 +489,7 @@ async function ensureCampusFeedRecord(
 
 // Track recently synced scopes/tokens in memory to keep repeated status polls near-zero reads/writes
 const recentFeedSyncAtByScope = new Map<string, number>();
+const lastFeedResultByScope = new Map<string, { result: SyncedFeedResult; expiresAt: number }>();
 const stampedTokenSignatureCache = new Map<string, string>();
 const syncInFlightByScope = new Map<string, Promise<SyncedFeedResult>>();
 
@@ -504,10 +505,17 @@ export async function ensureScopeFeedsSyncedForAdmin(
 ): Promise<SyncedFeedResult> {
   const cleanCampus = sanitizeFeedCampusId(admin.campus);
   const scopeKey = admin.isOverseer ? 'overseer:all' : `campus:${cleanCampus}`;
+  const freshnessMs = options?.freshnessWindowMs ?? 15 * 60 * 1000;
 
   if (options?.forceBackfill) {
     recentFeedSyncAtByScope.delete(scopeKey);
+    lastFeedResultByScope.delete(scopeKey);
     stampedTokenSignatureCache.clear();
+  } else {
+    const cachedResult = lastFeedResultByScope.get(scopeKey);
+    if (cachedResult && cachedResult.expiresAt > Date.now()) {
+      return cachedResult.result;
+    }
   }
 
   const inFlight = syncInFlightByScope.get(scopeKey);
@@ -516,7 +524,6 @@ export async function ensureScopeFeedsSyncedForAdmin(
   }
 
   const run = async (): Promise<SyncedFeedResult> => {
-    const freshnessMs = options?.freshnessWindowMs ?? 15 * 60 * 1000;
     const existingFeedsByCampus = new Map<string, Record<string, any> & { id: string }>();
 
     if (admin.isOverseer) {
@@ -689,12 +696,22 @@ export async function ensureScopeFeedsSyncedForAdmin(
       }
     }
 
-    return {
+    const result: SyncedFeedResult = {
       campusFeedHash: homeFeed.feedHash,
       ...(admin.isOverseer ? { campusFeedMap: feedMap } : {}),
       backfilledProposalsCount,
       updatedTokenVerifiersCount,
     };
+    lastFeedResultByScope.set(scopeKey, {
+      result: {
+        campusFeedHash: result.campusFeedHash,
+        ...(result.campusFeedMap ? { campusFeedMap: result.campusFeedMap } : {}),
+        backfilledProposalsCount: 0,
+        updatedTokenVerifiersCount: 0,
+      },
+      expiresAt: Date.now() + freshnessMs,
+    });
+    return result;
   };
 
   const promise = run().finally(() => {

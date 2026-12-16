@@ -209,12 +209,10 @@ export async function resolveUserContextFromFirebaseIdToken(
   idToken: string
 ): Promise<AuthenticatedUserContext> {
   const verified = await verifyFirebaseIdToken(idToken);
-  await ensureServerFirestoreAuth();
-  const userSnap = await getDoc(doc(serverDb, 'users', verified.uid));
-  if (!userSnap.exists()) {
+  const profile = (await adminReadProxy.getServerUserById(verified.uid)) as UserProfile | null;
+  if (!profile) {
     throw new Error('User profile was not found.');
   }
-  const profile = userSnap.data() as UserProfile;
   if (profile.isBanned) {
     throw new Error('Account has been suspended.');
   }
@@ -256,12 +254,10 @@ export async function resolveAdminContextFromFirebaseIdToken(
   campus: string;
 }> {
   const verified = await verifyFirebaseIdToken(idToken);
-  await ensureServerFirestoreAuth();
-  const userSnap = await getDoc(doc(serverDb, 'users', verified.uid));
-  if (!userSnap.exists()) {
+  const profile = (await adminReadProxy.getServerUserById(verified.uid)) as UserProfile | null;
+  if (!profile) {
     throw new Error('Admin user profile was not found in Firestore.');
   }
-  const profile = userSnap.data() as UserProfile;
   const check = isAdminProfileEligible(profile, verified.email);
   if (!check.eligible || !check.level) {
     throw new Error('Access denied: only active Level 4 or Level 5 administrators may use MCP.');
@@ -339,13 +335,15 @@ export function generateScopedMcpTokenPayload(params: {
   return { rawToken, tokenRecord, verifierRecord };
 }
 
-const TOKEN_AUTH_CACHE_TTL_MS = 60_000;
-const COURSES_CACHE_TTL_MS = 180_000;
-const NOTES_CACHE_TTL_MS = 120_000;
-const SHEETS_CACHE_TTL_MS = 120_000;
-const DISCIPLINES_CACHE_TTL_MS = 300_000;
-const COURSE_SCOPED_CACHE_TTL_MS = 90_000;
-const PROPOSALS_CACHE_TTL_MS = 15_000;
+const TOKEN_AUTH_CACHE_TTL_MS = 5 * 60_000;
+const COURSES_CACHE_TTL_MS = 10 * 60_000;
+const NOTES_CACHE_TTL_MS = 10 * 60_000;
+const SHEETS_CACHE_TTL_MS = 10 * 60_000;
+const DISCIPLINES_CACHE_TTL_MS = 15 * 60_000;
+const COURSE_SCOPED_CACHE_TTL_MS = 5 * 60_000;
+const PROPOSALS_CACHE_TTL_MS = 120_000;
+const READ_AUDIT_DEBOUNCE_MS = 3 * 60_000;
+const TOKEN_TOUCH_DEBOUNCE_MS = 10 * 60_000;
 
 interface CacheEntry<T> {
   value: T;
@@ -373,8 +371,8 @@ export function invalidateMcpTokenAuthCache(tokenIdOrHash?: string): void {
 /**
  * Authenticates an incoming MCP bearer token against mcp_token_verifiers/{sha256(token)}
  * and re-validates the issuing admin's live Level 4/5 profile and campus scope.
- * Uses a 60s in-memory TTL cache (invalidated immediately on token revocation) so
- * stateless multi-call MCP sessions do not burn 2 Firestore reads per JSON-RPC request.
+ * Uses Admin Read Proxy's live watcher + 5m RAM cache (with instant warm revocation checks)
+ * so multi-call MCP sessions consume 0 repeated Firestore reads.
  */
 export async function authenticateMcpBearerToken(rawToken: string): Promise<McpSessionContext> {
   const cleaned = String(rawToken || '').trim();
@@ -390,18 +388,45 @@ export async function authenticateMcpBearerToken(rawToken: string): Promise<McpS
       tokenAuthCache.delete(tokenHash);
       throw new Error('This MCP access token has expired.');
     }
+    const warmVerifier = adminReadProxy.getServerSingleDocIfWarm('mcp_token_verifiers', tokenHash);
+    if (warmVerifier && warmVerifier.isRevoked) {
+      tokenAuthCache.delete(tokenHash);
+      throw new Error('This MCP access token has been revoked by an administrator.');
+    }
+    const warmUser = adminReadProxy.getServerSingleDocIfWarm('users', cached.ctx.adminUid);
+    if (warmUser) {
+      const check = isAdminProfileEligible(warmUser as UserProfile);
+      if (!check.eligible || !check.level) {
+        tokenAuthCache.delete(tokenHash);
+        throw new Error('Token owner is no longer an active Level 4 or Level 5 administrator.');
+      }
+      if (!check.isOverseer && check.campus !== cached.ctx.scopedCampus) {
+        tokenAuthCache.delete(tokenHash);
+        throw new Error('Token campus scope no longer matches administrator campus.');
+      }
+    }
     mcpStore.recordCacheHit(2);
     return cached.ctx;
   }
 
-  await ensureServerFirestoreAuth();
-  const verifierSnap = await getDoc(doc(serverDb, 'mcp_token_verifiers', tokenHash));
-  mcpStore.recordLiveReads(1);
-  if (!verifierSnap.exists()) {
+  const verifierDoc = await adminReadProxy.getServerSingleDoc('mcp_token_verifiers', tokenHash, {
+    startWatcher: true,
+    ttlMs: TOKEN_AUTH_CACHE_TTL_MS,
+    fallbackLoader: async () => {
+      await ensureServerFirestoreAuth();
+      const verifierSnap = await getDoc(doc(serverDb, 'mcp_token_verifiers', tokenHash));
+      mcpStore.recordLiveReads(1);
+      return verifierSnap.exists()
+        ? { id: verifierSnap.id, ...(verifierSnap.data() as Record<string, any>) }
+        : null;
+    },
+  });
+
+  if (!verifierDoc) {
     throw new Error('Invalid MCP access token.');
   }
 
-  const v = verifierSnap.data() as any;
+  const v = verifierDoc as any;
   if (v.isRevoked) {
     throw new Error('This MCP access token has been revoked by an administrator.');
   }
@@ -410,13 +435,13 @@ export async function authenticateMcpBearerToken(rawToken: string): Promise<McpS
     throw new Error('This MCP access token has expired.');
   }
 
-  // Re-verify live admin record so demoted/banned admins lose MCP access immediately
-  const userSnap = await getDoc(doc(serverDb, 'users', String(v.adminUid || '')));
-  mcpStore.recordLiveReads(1);
-  if (!userSnap.exists()) {
+  // Re-verify admin record via shared 5m single-doc cache so demoted/banned admins lose access cleanly
+  const userProfile = (await adminReadProxy.getServerUserById(
+    String(v.adminUid || '')
+  )) as UserProfile | null;
+  if (!userProfile) {
     throw new Error('Token owner profile no longer exists.');
   }
-  const userProfile = userSnap.data() as UserProfile;
   const check = isAdminProfileEligible(userProfile);
   if (!check.eligible || !check.level) {
     throw new Error('Token owner is no longer an active Level 4 or Level 5 administrator.');
@@ -457,7 +482,7 @@ export async function authenticateMcpBearerToken(rawToken: string): Promise<McpS
   };
 
   // Shorter auth cache TTL when campusFeedHash isn't stamped yet so newly synced feeds take effect quickly
-  const authTtl = campusFeedHash ? TOKEN_AUTH_CACHE_TTL_MS : 5_000;
+  const authTtl = campusFeedHash ? TOKEN_AUTH_CACHE_TTL_MS : 10_000;
   tokenAuthCache.set(tokenHash, {
     ctx,
     tokenExpiresAtMs,
@@ -480,6 +505,8 @@ export class McpFirestoreStore {
   private notesByCourseCache = new Map<string, CacheEntry<Note[]>>();
   private sheetsByCourseCache = new Map<string, CacheEntry<QuestionSheet[]>>();
   private proposalsCache = new Map<string, CacheEntry<McpProposal[]>>();
+  private recentReadAuditAt = new Map<string, number>();
+  private recentTokenTouchAt = new Map<string, number>();
 
   private inFlight = new Map<string, Promise<any>>();
 
@@ -546,12 +573,12 @@ export class McpFirestoreStore {
   }
 
   async listAllCourses(): Promise<Course[]> {
-    const now = Date.now();
-    const proxyWarm = adminReadProxy.getWarmAllCollection('courses');
-    if (proxyWarm) {
-      this.recordCacheHit(Math.max(1, proxyWarm.length));
-      return proxyWarm as Course[];
+    const proxyCol = await adminReadProxy.getServerCollection('courses').catch(() => null);
+    if (proxyCol) {
+      this.recordCacheHit(Math.max(1, proxyCol.length));
+      return proxyCol as Course[];
     }
+    const now = Date.now();
     if (this.coursesCache && this.coursesCache.expiresAt > now) {
       this.recordCacheHit(Math.max(1, this.coursesCache.value.length));
       return this.coursesCache.value;
@@ -584,13 +611,13 @@ export class McpFirestoreStore {
   }
 
   private async getCourseByIdCached(courseId: string): Promise<Course | null> {
-    const now = Date.now();
-    const proxyWarm = adminReadProxy.getWarmAllCollection('courses');
-    if (proxyWarm) {
-      const hit = (proxyWarm as Course[]).find((c) => c.id === courseId) || null;
+    const proxyCol = await adminReadProxy.getServerCollection('courses').catch(() => null);
+    if (proxyCol) {
+      const hit = (proxyCol as Course[]).find((c) => c.id === courseId) || null;
       this.recordCacheHit(1);
       return hit;
     }
+    const now = Date.now();
     if (this.coursesCache && this.coursesCache.expiresAt > now) {
       const hit = this.coursesCache.value.find((c) => c.id === courseId) || null;
       this.recordCacheHit(1);
@@ -628,12 +655,12 @@ export class McpFirestoreStore {
   }
 
   async listDisciplines(): Promise<Discipline[]> {
-    const now = Date.now();
-    const proxyWarm = adminReadProxy.getWarmAllCollection('disciplines');
-    if (proxyWarm) {
-      this.recordCacheHit(Math.max(1, proxyWarm.length));
-      return proxyWarm as Discipline[];
+    const proxyCol = await adminReadProxy.getServerCollection('disciplines').catch(() => null);
+    if (proxyCol) {
+      this.recordCacheHit(Math.max(1, proxyCol.length));
+      return proxyCol as Discipline[];
     }
+    const now = Date.now();
     if (this.disciplinesCache && this.disciplinesCache.expiresAt > now) {
       this.recordCacheHit(Math.max(1, this.disciplinesCache.value.length));
       return this.disciplinesCache.value;
@@ -653,12 +680,12 @@ export class McpFirestoreStore {
   }
 
   async listAllNotes(): Promise<Note[]> {
-    const now = Date.now();
-    const proxyWarm = adminReadProxy.getWarmAllCollection('notes');
-    if (proxyWarm) {
-      this.recordCacheHit(Math.max(1, proxyWarm.length));
-      return proxyWarm as Note[];
+    const proxyCol = await adminReadProxy.getServerCollection('notes').catch(() => null);
+    if (proxyCol) {
+      this.recordCacheHit(Math.max(1, proxyCol.length));
+      return proxyCol as Note[];
     }
+    const now = Date.now();
     if (this.notesCache && this.notesCache.expiresAt > now) {
       this.recordCacheHit(Math.max(1, this.notesCache.value.length));
       return this.notesCache.value;
@@ -675,13 +702,13 @@ export class McpFirestoreStore {
   }
 
   async listNotesForCourse(courseId: string): Promise<Note[]> {
-    const now = Date.now();
-    const proxyWarm = adminReadProxy.getWarmAllCollection('notes');
-    if (proxyWarm) {
-      const filtered = (proxyWarm as Note[]).filter((n) => n.courseId === courseId);
+    const proxyCol = await adminReadProxy.getServerCollection('notes').catch(() => null);
+    if (proxyCol) {
+      const filtered = (proxyCol as Note[]).filter((n) => n.courseId === courseId);
       this.recordCacheHit(Math.max(1, filtered.length));
       return filtered;
     }
+    const now = Date.now();
     if (this.notesCache && this.notesCache.expiresAt > now) {
       const filtered = this.notesCache.value.filter((n) => n.courseId === courseId);
       this.recordCacheHit(Math.max(1, filtered.length));
@@ -711,9 +738,9 @@ export class McpFirestoreStore {
     noteId: string
   ): Promise<{ note: Note; course: Course | null; effectiveCampus: string }> {
     let note: Note | null = null;
-    const proxyWarm = adminReadProxy.getWarmAllCollection('notes');
-    if (proxyWarm) {
-      note = (proxyWarm as Note[]).find((n) => n.id === noteId) || null;
+    const proxyCol = await adminReadProxy.getServerCollection('notes').catch(() => null);
+    if (proxyCol) {
+      note = (proxyCol as Note[]).find((n) => n.id === noteId) || null;
       if (note) this.recordCacheHit(1);
     }
     if (!note) {
@@ -736,20 +763,17 @@ export class McpFirestoreStore {
   }
 
   async listVideoQuestions(noteId: string): Promise<VideoQuestion[]> {
-    await ensureServerFirestoreAuth();
-    const snap = await getDocs(collection(serverDb, `notes/${noteId}/videoQuestions`));
-    const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as VideoQuestion));
-    this.recordLiveReads(list.length || 1);
-    return list;
+    const items = await adminReadProxy.getServerVideoQuestions(noteId);
+    return items as VideoQuestion[];
   }
 
   async listAllQuestionSheets(): Promise<QuestionSheet[]> {
-    const now = Date.now();
-    const proxyWarm = adminReadProxy.getWarmAllCollection('questionSheets');
-    if (proxyWarm) {
-      this.recordCacheHit(Math.max(1, proxyWarm.length));
-      return proxyWarm as QuestionSheet[];
+    const proxyCol = await adminReadProxy.getServerCollection('questionSheets').catch(() => null);
+    if (proxyCol) {
+      this.recordCacheHit(Math.max(1, proxyCol.length));
+      return proxyCol as QuestionSheet[];
     }
+    const now = Date.now();
     if (this.sheetsCache && this.sheetsCache.expiresAt > now) {
       this.recordCacheHit(Math.max(1, this.sheetsCache.value.length));
       return this.sheetsCache.value;
@@ -766,6 +790,12 @@ export class McpFirestoreStore {
   }
 
   async listSheetsForCourse(courseId: string): Promise<QuestionSheet[]> {
+    const proxyCol = await adminReadProxy.getServerCollection('questionSheets').catch(() => null);
+    if (proxyCol) {
+      const filtered = (proxyCol as QuestionSheet[]).filter((s) => s.courseId === courseId);
+      this.recordCacheHit(Math.max(1, filtered.length));
+      return filtered;
+    }
     const now = Date.now();
     if (this.sheetsCache && this.sheetsCache.expiresAt > now) {
       const filtered = this.sheetsCache.value.filter((s) => s.courseId === courseId);
@@ -795,13 +825,21 @@ export class McpFirestoreStore {
     ctx: McpSessionContext,
     sheetId: string
   ): Promise<{ sheet: QuestionSheet; questions: Question[]; course: Course | null; effectiveCampus: string }> {
-    await ensureServerFirestoreAuth();
-    const snap = await getDoc(doc(serverDb, 'questionSheets', sheetId));
-    this.recordLiveReads(1);
-    if (!snap.exists()) {
-      throw new Error(`QuestionSheet "${sheetId}" not found.`);
+    let sheet: QuestionSheet | null = null;
+    const proxyCol = await adminReadProxy.getServerCollection('questionSheets').catch(() => null);
+    if (proxyCol) {
+      sheet = (proxyCol as QuestionSheet[]).find((s) => s.id === sheetId) || null;
+      if (sheet) this.recordCacheHit(1);
     }
-    const sheet = { id: snap.id, ...snap.data() } as QuestionSheet;
+    if (!sheet) {
+      await ensureServerFirestoreAuth();
+      const snap = await getDoc(doc(serverDb, 'questionSheets', sheetId));
+      this.recordLiveReads(1);
+      if (!snap.exists()) {
+        throw new Error(`QuestionSheet "${sheetId}" not found.`);
+      }
+      sheet = { id: snap.id, ...snap.data() } as QuestionSheet;
+    }
     const course = sheet.courseId ? await this.getCourseByIdCached(sheet.courseId) : null;
     const effectiveCampus = normalizeCampus(sheet.At || course?.At);
     if (!ctx.isOverseer && effectiveCampus !== ctx.scopedCampus) {
@@ -818,14 +856,17 @@ export class McpFirestoreStore {
     if (Array.isArray(sheet.questions) && sheet.questions.length > 0) {
       return [...sheet.questions].sort((a, b) => (a.order || 0) - (b.order || 0));
     }
-    await ensureServerFirestoreAuth();
-    const q = query(collection(serverDb, 'questions'), where('sheetId', '==', sheet.id));
-    const snap = await getDocs(q);
-    const list = snap.docs
-      .map((d) => ({ id: d.id, ...d.data() } as Question))
-      .sort((a, b) => (a.order || 0) - (b.order || 0));
-    this.recordLiveReads(list.length || 1);
-    return list;
+    const items = await adminReadProxy.getServerQuestionsForSheet(sheet.id, async () => {
+      await ensureServerFirestoreAuth();
+      const q = query(collection(serverDb, 'questions'), where('sheetId', '==', sheet.id));
+      const snap = await getDocs(q);
+      const list = snap.docs
+        .map((d) => ({ id: d.id, ...d.data() } as Question))
+        .sort((a, b) => (a.order || 0) - (b.order || 0));
+      this.recordLiveReads(list.length || 1);
+      return list;
+    });
+    return (items as Question[]).sort((a, b) => (a.order || 0) - (b.order || 0));
   }
 
   private sanitizeProposalForOutput(p: McpProposal): McpProposal {
@@ -963,7 +1004,6 @@ export class McpFirestoreStore {
     ctx: McpSessionContext,
     proposalId: string
   ): Promise<McpProposal> {
-    await ensureServerFirestoreAuth();
     const cleanId = String(proposalId || '').trim();
     if (!cleanId) {
       throw new Error('proposalId is required.');
@@ -971,19 +1011,30 @@ export class McpFirestoreStore {
 
     let found: McpProposal | null = null;
 
-    // 0. Check shared Admin Read-Proxy warm store first (0 reads)
-    const proxyProposals = adminReadProxy.getWarmScopedProposals(
-      ctx.isOverseer ? null : ctx.scopedCampus
-    );
-    if (proxyProposals) {
-      const hit = proxyProposals.find((p) => p.id === cleanId) as McpProposal | undefined;
-      if (hit && (ctx.isOverseer || normalizeCampus(hit.At) === ctx.scopedCampus)) {
+    // 0. Check/start shared Admin Read-Proxy watcher first (0 reads once warm)
+    const serverProposals = await adminReadProxy.getServerCollection('mcp_proposals').catch(() => null);
+    if (serverProposals) {
+      const hit = (serverProposals as McpProposal[]).find((p) => p.id === cleanId);
+      if (hit) {
         found = hit;
         this.recordCacheHit(1);
       }
     }
 
-    // 1. Check warm proposal cache first to save reads
+    // 1. Check warm local/proxy proposal caches if shared watcher wasn't available
+    if (!found) {
+      const proxyProposals = adminReadProxy.getWarmScopedProposals(
+        ctx.isOverseer ? null : ctx.scopedCampus
+      );
+      if (proxyProposals) {
+        const hit = proxyProposals.find((p) => p.id === cleanId) as McpProposal | undefined;
+        if (hit && (ctx.isOverseer || normalizeCampus(hit.At) === ctx.scopedCampus)) {
+          found = hit;
+          this.recordCacheHit(1);
+        }
+      }
+    }
+
     const now = Date.now();
     if (!found) {
       for (const entry of this.proposalsCache.values()) {
@@ -999,8 +1050,9 @@ export class McpFirestoreStore {
       }
     }
 
-    // 2. Check shared scope feeds + token staged mirror
-    if (!found) {
+    // 2. Check shared scope feeds + token staged mirror (only needed when Admin SDK watcher isn't warm)
+    if (!found && !serverProposals) {
+      await ensureServerFirestoreAuth();
       const { hashes } = this.resolveReadableFeedHashes(ctx);
       for (const feedHash of hashes) {
         try {
@@ -1019,6 +1071,7 @@ export class McpFirestoreStore {
     // 3. Direct mcp_proposals fallback
     if (!found) {
       try {
+        await ensureServerFirestoreAuth();
         const directSnap = await getDoc(doc(serverDb, 'mcp_proposals', cleanId));
         this.recordLiveReads(1);
         if (directSnap.exists()) {
@@ -1047,6 +1100,21 @@ export class McpFirestoreStore {
     requestedUniversity?: string
   ): Promise<McpProposal[]> {
     const { hashes, targetCampusFilter } = this.resolveReadableFeedHashes(ctx, requestedUniversity);
+
+    // 0. Prefer shared Admin SDK live watcher on mcp_proposals (0 extra reads across all scopes/tools)
+    const serverProposals = await adminReadProxy.getServerCollection('mcp_proposals').catch(() => null);
+    if (serverProposals) {
+      let items = serverProposals as McpProposal[];
+      if (targetCampusFilter) {
+        items = items.filter((p) => normalizeCampus(p.At) === targetCampusFilter);
+      }
+      items = [...items].sort((a, b) =>
+        (b.updatedAt || b.createdAt || '').localeCompare(a.updatedAt || a.createdAt || '')
+      );
+      this.recordCacheHit(Math.max(1, items.length));
+      return items;
+    }
+
     const proxyWarm = adminReadProxy.getWarmScopedProposals(targetCampusFilter);
     if (proxyWarm && proxyWarm.length > 0) {
       this.recordCacheHit(Math.max(1, proxyWarm.length));
@@ -1118,8 +1186,13 @@ export class McpFirestoreStore {
 
       this.proposalsCache.set(cacheKey, {
         value: items,
-        expiresAt: Date.now() + 30_000,
+        expiresAt: Date.now() + PROPOSALS_CACHE_TTL_MS,
       });
+      adminReadProxy.seedFallbackCollection(
+        'mcp_proposals',
+        targetCampusFilter ? `campus:${targetCampusFilter}` : 'ALL',
+        items
+      );
 
       return items;
     });
@@ -1451,6 +1524,31 @@ export class McpFirestoreStore {
 
   async appendAuditLog(entry: Omit<McpAuditLog, 'id'>): Promise<void> {
     try {
+      const toolName = String((entry as any).toolName || '').trim();
+      const isMutatingTool =
+        toolName.startsWith('propose_') ||
+        toolName === 'update_pending_proposal' ||
+        toolName === 'delete_staged_proposal';
+      const isReadOnlyToolCall =
+        entry.eventType === 'tool_call' && entry.status === 'ok' && !isMutatingTool;
+
+      if (isReadOnlyToolCall) {
+        const now = Date.now();
+        const debounceKey = `${entry.tokenId || 'anon'}::${toolName || entry.targetSummary || ''}`;
+        const lastLoggedAt = this.recentReadAuditAt.get(debounceKey) || 0;
+        if (now - lastLoggedAt < READ_AUDIT_DEBOUNCE_MS) {
+          return;
+        }
+        this.recentReadAuditAt.set(debounceKey, now);
+        if (this.recentReadAuditAt.size > 500) {
+          for (const [k, ts] of this.recentReadAuditAt.entries()) {
+            if (now - ts >= READ_AUDIT_DEBOUNCE_MS) {
+              this.recentReadAuditAt.delete(k);
+            }
+          }
+        }
+      }
+
       await ensureServerFirestoreAuth();
       const added = await addDoc(collection(serverDb, 'mcp_audit_logs'), entry);
       void adminReadProxy.notifyMutation({
@@ -1466,9 +1564,15 @@ export class McpFirestoreStore {
 
   async touchTokenLastUsed(tokenHash: string): Promise<void> {
     try {
+      const now = Date.now();
+      const lastTouched = this.recentTokenTouchAt.get(tokenHash) || 0;
+      if (now - lastTouched < TOKEN_TOUCH_DEBOUNCE_MS) {
+        return;
+      }
+      this.recentTokenTouchAt.set(tokenHash, now);
       await ensureServerFirestoreAuth();
       await updateDoc(doc(serverDb, 'mcp_token_verifiers', tokenHash), {
-        lastUsedAt: new Date().toISOString(),
+        lastUsedAt: new Date(now).toISOString(),
       });
     } catch {
       // Non-fatal: verifier update may be restricted to admins under Firestore rules

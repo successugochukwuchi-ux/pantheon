@@ -21,9 +21,14 @@ import {
   sha256Hex,
 } from './mcpStore.js';
 import { takanoStore } from './takanoStore.js';
+import { adminReadProxy } from './adminReadProxy.js';
 import type { UserProfile } from '../src/types/index.js';
 
 const EPHEMERAL_OAUTH_KEY = crypto.randomBytes(32);
+const OAUTH_REFRESH_CACHE_TTL_MS = 60_000;
+const OAUTH_REFRESH_TOUCH_DEBOUNCE_MS = 10 * 60_000;
+const oauthRefreshCache = new Map<string, { data: any; expiresAt: number }>();
+const recentRefreshTouchAt = new Map<string, number>();
 
 function getOAuthEncryptionKey(): Buffer {
   const configured = String(process.env.MCP_TOKEN_SECRET || '').trim();
@@ -230,6 +235,12 @@ export function mountMcpOAuthRoutes(
 
       await ensureServerFirestoreAuth();
       await setDoc(doc(serverDb, 'mcp_oauth_clients', clientId), record);
+      void adminReadProxy.notifyServerInternalMutation({
+        key: 'mcp_oauth_clients',
+        op: 'upsert',
+        docId: clientId,
+        docData: record,
+      });
 
       return res.status(201).json({
         client_id: clientId,
@@ -297,12 +308,20 @@ export function mountMcpOAuthRoutes(
       if (!clientId || !/^[a-zA-Z0-9_-]+$/.test(clientId)) {
         return res.status(400).json({ success: false, error: 'Invalid clientId.' });
       }
-      await ensureServerFirestoreAuth();
-      const snap = await getDoc(doc(serverDb, 'mcp_oauth_clients', clientId));
-      if (!snap.exists()) {
+      const data = await adminReadProxy.getServerSingleDoc('mcp_oauth_clients', clientId, {
+        startWatcher: true,
+        ttlMs: 10 * 60_000,
+        fallbackLoader: async () => {
+          await ensureServerFirestoreAuth();
+          const snap = await getDoc(doc(serverDb, 'mcp_oauth_clients', clientId));
+          return snap.exists()
+            ? ({ id: snap.id, ...(snap.data() as Record<string, any>) } as any)
+            : null;
+        },
+      });
+      if (!data) {
         return res.status(404).json({ success: false, error: 'OAuth client is not registered.' });
       }
-      const data = snap.data() as any;
       return res.json({
         success: true,
         client: {
@@ -350,12 +369,20 @@ export function mountMcpOAuthRoutes(
         return res.status(400).json({ success: false, error: 'PKCE S256 code_challenge is required.' });
       }
 
-      await ensureServerFirestoreAuth();
-      const clientSnap = await getDoc(doc(serverDb, 'mcp_oauth_clients', cleanClientId));
-      if (!clientSnap.exists()) {
+      const clientData = await adminReadProxy.getServerSingleDoc('mcp_oauth_clients', cleanClientId, {
+        startWatcher: true,
+        ttlMs: 10 * 60_000,
+        fallbackLoader: async () => {
+          await ensureServerFirestoreAuth();
+          const clientSnap = await getDoc(doc(serverDb, 'mcp_oauth_clients', cleanClientId));
+          return clientSnap.exists()
+            ? ({ id: clientSnap.id, ...(clientSnap.data() as Record<string, any>) } as any)
+            : null;
+        },
+      });
+      if (!clientData) {
         return res.status(404).json({ success: false, error: 'OAuth client is no longer registered.' });
       }
-      const clientData = clientSnap.data() as any;
       const registeredUris: string[] = Array.isArray(clientData.redirectUris) ? clientData.redirectUris : [];
       if (!registeredUris.includes(cleanRedirectUri)) {
         return res.status(400).json({
@@ -469,8 +496,28 @@ export function mountMcpOAuthRoutes(
         ),
       ]);
 
-      invalidateMcpTokenAuthCache();
-      mcpStore.invalidateProposalsCache();
+      void adminReadProxy.notifyMutation({
+        key: 'mcp_tokens',
+        op: 'upsert',
+        docId: generated.tokenRecord.tokenId,
+        docData: generated.tokenRecord,
+      });
+      void adminReadProxy.notifyServerInternalMutation({
+        key: 'mcp_token_verifiers',
+        op: 'upsert',
+        docId: generated.tokenRecord.tokenHash,
+        docData: verifierToPersist,
+      });
+
+      if (
+        feedSync &&
+        (feedSync.updatedTokenVerifiersCount > 0 || feedSync.backfilledProposalsCount > 0)
+      ) {
+        invalidateMcpTokenAuthCache();
+        mcpStore.invalidateProposalsCache();
+      } else {
+        invalidateMcpTokenAuthCache(generated.tokenRecord.tokenHash);
+      }
 
       await mcpStore.appendAuditLog({
         eventType: 'token_minted',
@@ -589,16 +636,31 @@ export function mountMcpOAuthRoutes(
         }
 
         const refreshHash = sha256Hex(refreshToken);
-        const refSnap = await getDoc(doc(serverDb, 'mcp_oauth_refresh', refreshHash));
-        if (!refSnap.exists()) {
-          return res.status(400).json({ error: 'invalid_grant', error_description: 'Refresh token not found.' });
+        const nowMs = Date.now();
+        let refData: any = null;
+        const cachedRef = oauthRefreshCache.get(refreshHash);
+        if (cachedRef && cachedRef.expiresAt > nowMs) {
+          refData = cachedRef.data;
+        } else {
+          const refSnap = await getDoc(doc(serverDb, 'mcp_oauth_refresh', refreshHash));
+          if (!refSnap.exists()) {
+            return res.status(400).json({ error: 'invalid_grant', error_description: 'Refresh token not found.' });
+          }
+          refData = refSnap.data() as any;
+          if (!refData.isRevoked) {
+            oauthRefreshCache.set(refreshHash, {
+              data: refData,
+              expiresAt: nowMs + OAUTH_REFRESH_CACHE_TTL_MS,
+            });
+          }
         }
 
-        const refData = refSnap.data() as any;
         if (refData.isRevoked) {
+          oauthRefreshCache.delete(refreshHash);
           return res.status(400).json({ error: 'invalid_grant', error_description: 'Refresh token has been revoked.' });
         }
-        if (refData.expiresAt && new Date(refData.expiresAt).getTime() <= Date.now()) {
+        if (refData.expiresAt && new Date(refData.expiresAt).getTime() <= nowMs) {
+          oauthRefreshCache.delete(refreshHash);
           return res.status(400).json({ error: 'invalid_grant', error_description: 'Refresh token expired.' });
         }
 
@@ -616,23 +678,40 @@ export function mountMcpOAuthRoutes(
           return res.status(400).json({ error: 'invalid_grant', error_description: 'client_id mismatch.' });
         }
 
-        // Verify underlying MCP verifier and issuing admin are still active
-        const verifierSnap = await getDoc(doc(serverDb, 'mcp_token_verifiers', payload.tokenHash));
-        if (!verifierSnap.exists() || verifierSnap.data()?.isRevoked) {
+        // Verify underlying MCP verifier and issuing admin via shared proxy cache (0 extra reads when warm)
+        const verifierDoc = await adminReadProxy.getServerSingleDoc(
+          'mcp_token_verifiers',
+          payload.tokenHash,
+          {
+            startWatcher: true,
+            fallbackLoader: async () => {
+              const verifierSnap = await getDoc(doc(serverDb, 'mcp_token_verifiers', payload.tokenHash));
+              return verifierSnap.exists()
+                ? ({ id: verifierSnap.id, ...(verifierSnap.data() as Record<string, any>) } as any)
+                : null;
+            },
+          }
+        );
+        if (!verifierDoc || verifierDoc.isRevoked) {
+          oauthRefreshCache.delete(refreshHash);
           return res.status(400).json({ error: 'invalid_grant', error_description: 'Linked MCP token was revoked.' });
         }
-        const userSnap = await getDoc(doc(serverDb, 'users', payload.adminUid));
-        if (!userSnap.exists()) {
+        const userProfile = (await adminReadProxy.getServerUserById(payload.adminUid)) as UserProfile | null;
+        if (!userProfile) {
           return res.status(400).json({ error: 'invalid_grant', error_description: 'Issuing administrator no longer exists.' });
         }
-        const check = isAdminProfileEligible(userSnap.data() as UserProfile);
+        const check = isAdminProfileEligible(userProfile);
         if (!check.eligible) {
           return res.status(400).json({ error: 'invalid_grant', error_description: 'Administrator privileges revoked.' });
         }
 
-        await updateDoc(doc(serverDb, 'mcp_oauth_refresh', refreshHash), {
-          lastUsedAt: new Date().toISOString(),
-        }).catch(() => {});
+        const lastTouch = recentRefreshTouchAt.get(refreshHash) || 0;
+        if (nowMs - lastTouch >= OAUTH_REFRESH_TOUCH_DEBOUNCE_MS) {
+          recentRefreshTouchAt.set(refreshHash, nowMs);
+          await updateDoc(doc(serverDb, 'mcp_oauth_refresh', refreshHash), {
+            lastUsedAt: new Date(nowMs).toISOString(),
+          }).catch(() => {});
+        }
 
         return res.json({
           access_token: payload.rawToken,
@@ -667,6 +746,7 @@ export function mountMcpOAuthRoutes(
         await ensureServerFirestoreAuth();
         const hash = sha256Hex(token);
         if (token.startsWith('clref_')) {
+          oauthRefreshCache.delete(hash);
           await updateDoc(doc(serverDb, 'mcp_oauth_refresh', hash), {
             isRevoked: true,
             revokedAt: new Date().toISOString(),
@@ -694,15 +774,28 @@ export function mountMcpOAuthRoutes(
       const idToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
       const admin = await resolveAdminContextFromFirebaseIdToken(idToken);
 
-      const docs = await firestoreRestRunQuery(
-        'mcp_oauth_clients',
-        idToken,
-        admin.isOverseer ? undefined : admin.campus
-      ).catch(async () => {
-        // Fallback when client records created via public DCR lack `At` field
-        if (!admin.isOverseer) return [];
-        return [];
-      });
+      let docs: Array<Record<string, any> & { id: string }> | null = null;
+      const serverClients = await adminReadProxy.getServerCollection('mcp_oauth_clients').catch(() => null);
+      if (serverClients) {
+        docs = admin.isOverseer
+          ? serverClients
+          : serverClients.filter((d) => Boolean(d.At) && normalizeCampus(d.At) === admin.campus);
+      } else if (admin.isOverseer) {
+        docs = await adminReadProxy
+          .getServerCollection('mcp_oauth_clients', {
+            fallbackTtlMs: 5 * 60_000,
+            fallbackLoader: () => firestoreRestRunQuery('mcp_oauth_clients', idToken, undefined, 200),
+          })
+          .catch(() => null);
+      }
+
+      if (!docs) {
+        docs = await firestoreRestRunQuery(
+          'mcp_oauth_clients',
+          idToken,
+          admin.isOverseer ? undefined : admin.campus
+        ).catch(() => []);
+      }
 
       const clients = docs
         .map((d) => ({
@@ -735,6 +828,11 @@ export function mountMcpOAuthRoutes(
       }
 
       await firestoreRestDeleteDoc('mcp_oauth_clients', clientId, idToken);
+      void adminReadProxy.notifyServerInternalMutation({
+        key: 'mcp_oauth_clients',
+        op: 'remove',
+        docId: clientId,
+      });
       await mcpStore.appendAuditLog({
         eventType: 'token_revoked',
         adminUid: admin.uid,
