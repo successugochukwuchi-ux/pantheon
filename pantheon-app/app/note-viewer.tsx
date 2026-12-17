@@ -1111,7 +1111,7 @@ export default function NoteViewerScreen() {
                         s.hermesBubble, 
                         m.role === 'user' 
                           ? [s.hermesUser, { backgroundColor: C.surfaceDark, alignSelf: 'flex-end', maxWidth: '85%' }] 
-                          : [s.hermesBot, { backgroundColor: C.surface, borderColor: C.border, borderWidth: 1, alignSelf: 'flex-start', maxWidth: '92%', width: 'auto', padding: 0 }] 
+                          : [s.hermesBot, { backgroundColor: C.surface, borderColor: C.border, borderWidth: 1, alignSelf: 'stretch', width: '100%', maxWidth: '100%', padding: 0, overflow: 'hidden' }] 
                       ]}
                     >
                       {m.role === 'user' ? (
@@ -1123,7 +1123,11 @@ export default function NoteViewerScreen() {
                           {m.content}
                         </MathText>
                       ) : (
-                        <HermesMessageContent content={m.content} C={C} />
+                        <HermesMessageContent
+                          content={m.content}
+                          C={C}
+                          isStreaming={hermesLoading && i === hermesChat.length - 1}
+                        />
                       )}
                     </View>
                   );

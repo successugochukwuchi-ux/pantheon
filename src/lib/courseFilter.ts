@@ -7,6 +7,7 @@ export type StudentCourseExclusionReason =
   | 'disabled'
   | 'no_disciplines'
   | 'department_not_in_discipline'
+  | 'departmental_restriction'
   | 'level_mismatch'
   | 'semester_mismatch';
 
@@ -25,6 +26,14 @@ export interface StudentCourseFilterParams {
   universityId?: string | null;
   currentSemester?: string | null;
   applyLevelFilter?: boolean;
+}
+
+export function normalizeDepartmentTarget(dept: string | undefined | null): string {
+  const clean = String(dept || '').toLowerCase().trim();
+  if (!clean || clean === 'general' || clean === 'all' || clean === 'all departments') {
+    return '';
+  }
+  return clean;
 }
 
 export function normalizeAcademicLevel(lvl: string | number | undefined | null): string {
@@ -95,13 +104,20 @@ export function evaluateCoursesForLevel1StudentSync(
       reasons.push('department_not_in_discipline');
     }
 
-    // D. Academic level match
+    // D. Departmental exclusivity: if marked as departmental for a specific department,
+    // no other department may see it even within the same discipline.
+    const courseTargetDept = normalizeDepartmentTarget(course.department);
+    if (courseTargetDept && (!userDept || courseTargetDept !== userDept)) {
+      reasons.push('departmental_restriction');
+    }
+
+    // E. Academic level match
     const courseLevelNorm = normalizeAcademicLevel(course.level);
     if (applyLevelFilter && userLevelNorm !== courseLevelNorm) {
       reasons.push('level_mismatch');
     }
 
-    // E. Active semester match
+    // G. Active semester match
     const courseSemesterNorm = normalizeSemesterValue(course.semester);
     if (courseSemesterNorm !== activeSemesterNorm) {
       reasons.push('semester_mismatch');

@@ -9,7 +9,7 @@
 import { collection, query, where, getDocs } from 'firebase/firestore';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { auth, db } from './firebase';
-import { getFilteredCoursesForStudent, setDisciplinesCache } from './courseFilter';
+import { getFilteredCoursesForStudent, setDisciplinesCache, ensureDisciplinesCached } from './courseFilter';
 import { getBackendUrls } from './backendConfig';
 import {
   saveCompleteCourseLocal,
@@ -285,6 +285,11 @@ export async function checkAndApplyAcademicUpdates(
 
     if (Array.isArray(renderPayload.disciplines) && renderPayload.disciplines.length > 0) {
       setDisciplinesCache(renderPayload.disciplines);
+    } else {
+      const ensured = await ensureDisciplinesCached();
+      if (ensured.length === 0) {
+        throw new Error('Could not load curriculum disciplines. Will retry shortly.');
+      }
     }
 
     const fsCourses = Array.isArray(renderPayload.courses) ? renderPayload.courses : [];
@@ -566,7 +571,17 @@ export async function checkAndApplyAcademicUpdates(
   if (onProgress) onProgress('Fetching academic course catalog...');
 
   const coursesQuery = query(collection(db, 'courses'), where('semester', '==', activeSemester));
-  const coursesSnapshot = await getDocs(coursesQuery);
+  const [coursesSnapshot, ensuredDisciplines] = await Promise.all([
+    getDocs(coursesQuery),
+    ensureDisciplinesCached(),
+  ]);
+
+  const isPrivilegedRole =
+    ['3', '4', '5'].includes(String(profile?.level || '')) ||
+    String(profile?.permissionLevel || '') === '5';
+  if (!isPrivilegedRole && ensuredDisciplines.length === 0) {
+    throw new Error('Could not load curriculum disciplines. Will retry shortly.');
+  }
 
   const fsCourses: any[] = coursesSnapshot.docs.map((d: any) => ({
     id: d.id,

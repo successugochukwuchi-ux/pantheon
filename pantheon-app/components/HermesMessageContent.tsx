@@ -1,5 +1,6 @@
-import React, { useMemo } from 'react';
-import { View, Text } from 'react-native';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Platform, ScrollView, Text, View } from 'react-native';
+import { WebView } from 'react-native-webview';
 import { NoteRenderer } from './NoteRenderer';
 import {
   formatLatexFormula,
@@ -7,6 +8,13 @@ import {
   parseMathSegments,
   renderTextWithScripts,
 } from './MathText';
+import {
+  buildHermesHtmlDocument,
+  hasRichMathOrTables,
+  HermesBlock,
+  parseHermesMarkdownBlocks,
+  TableAlignment,
+} from '../lib/hermesMarkdown';
 import { F } from './Theme';
 
 export { formatLatexFormula as formatLatexMath, autoWrapLatexMath };
@@ -54,7 +62,24 @@ export function extractReadableQuestionText(raw: string): string {
   return trimmed;
 }
 
-export const HermesMessageContent = React.memo(function HermesMessageContent({ content, C }: { content: string; C: any }) {
+function estimateVisualCellLength(cell: string): number {
+  return String(cell || '')
+    .replace(/\$|\\[a-zA-Z]+|[{}]/g, '')
+    .trim().length;
+}
+
+export const HermesMessageContent = React.memo(function HermesMessageContent({
+  content,
+  C,
+  isStreaming = false,
+}: {
+  content: string;
+  C: any;
+  isStreaming?: boolean;
+}) {
+  const [webViewReady, setWebViewReady] = useState(false);
+  const [webViewHeight, setWebViewHeight] = useState(140);
+
   const isStructuredNote = useMemo(() => {
     if (!content) return false;
     if (content.includes('<PLX>') || content.includes('</PLX>')) return true;
@@ -66,61 +91,26 @@ export const HermesMessageContent = React.memo(function HermesMessageContent({ c
     }
   }, [content]);
 
-  const { lines, displayMathBlocks } = useMemo(() => {
-    if (!content) return { lines: [] as string[], displayMathBlocks: [] as string[] };
+  const blocks: HermesBlock[] = useMemo(() => {
+    if (!content || isStructuredNote) return [];
+    return parseHermesMarkdownBlocks(content);
+  }, [content, isStructuredNote]);
 
-    let s = String(content).replace(/\r\n/g, '\n');
+  const shouldUseRichWebView = useMemo(() => {
+    if (isStreaming || isStructuredNote || Platform.OS === 'web') return false;
+    return hasRichMathOrTables(blocks);
+  }, [isStreaming, isStructuredNote, blocks]);
 
-    // Normalize JSON double-escaped backslashes before LaTeX commands (e.g. \\frac -> \frac, \\sqrt -> \sqrt)
-    s = s.replace(/\\\\([a-zA-Z]{2,}|[\(\[\)\]])/g, '\\$1');
+  const htmlDocument = useMemo(() => {
+    if (!shouldUseRichWebView) return '';
+    return buildHermesHtmlDocument(content, C);
+  }, [shouldUseRichWebView, content, C]);
 
-    const blocks: string[] = [];
-    const addDisplayBlock = (formula: string) => {
-      const id = blocks.length;
-      blocks.push(formula.trim());
-      return `\n@@HERMES_DISPLAY_MATH_${id}@@\n`;
-    };
-
-    // 1. Extract \[ ... \] display math blocks (single-line or multi-line)
-    s = s.replace(/\\\[([\s\S]*?)\\\]/g, (_, inner) => addDisplayBlock(inner));
-
-    // 2. Extract $$ ... $$ display math blocks
-    s = s.replace(/\$\$([\s\S]*?)\$\$/g, (full, inner, offset, fullStr) => {
-      const isMultiLine = inner.includes('\n');
-      // Check if it sits alone on its line or has substantial math
-      const lineStart = fullStr.lastIndexOf('\n', offset - 1) + 1;
-      const lineEndIdx = fullStr.indexOf('\n', offset + full.length);
-      const lineEnd = lineEndIdx === -1 ? fullStr.length : lineEndIdx;
-      const beforeOnLine = fullStr.slice(lineStart, offset).trim();
-      const afterOnLine = fullStr.slice(offset + full.length, lineEnd).trim();
-
-      if (isMultiLine || (!beforeOnLine && !afterOnLine) || (!afterOnLine && inner.trim().length > 12)) {
-        return addDisplayBlock(inner);
-      }
-      // Inline $$...$$ inside a sentence -> normalize to single-line $...$
-      return `$${inner.replace(/\s*\n\s*/g, ' ').trim()}$`;
-    });
-
-    // 3. Extract naked multi-line LaTeX environments (\begin{aligned}...\end{aligned}, \begin{cases}...\end{cases}, etc.)
-    s = s.replace(
-      /\\begin\{(aligned|align\*?|eqnarray\*?|gather\*?|multline\*?|split|equation\*?|cases|dcases|rcases|(?:p|b|B|v|V|small)?matrix|array)\}[\s\S]*?\\end\{\1\}/g,
-      match => addDisplayBlock(match)
-    );
-
-    // 4. Normalize multi-line inline \( ... \) into single-line $ ... $
-    s = s.replace(/\\\(([\s\S]*?)\\\)/g, (_, inner) => `$${inner.replace(/\s*\n\s*/g, ' ').trim()}$`);
-
-    // 5. Run autoWrapLatexMath so naked \frac{...}{...}, \sqrt{...}, etc. are properly delimited
-    s = autoWrapLatexMath(s);
-
-    // Collapse 3+ consecutive newlines into 2
-    s = s.replace(/\n{3,}/g, '\n\n');
-
-    return {
-      lines: s.split('\n'),
-      displayMathBlocks: blocks,
-    };
-  }, [content]);
+  useEffect(() => {
+    if (!shouldUseRichWebView) {
+      setWebViewReady(false);
+    }
+  }, [shouldUseRichWebView, htmlDocument]);
 
   if (isStructuredNote) {
     return (
@@ -133,10 +123,6 @@ export const HermesMessageContent = React.memo(function HermesMessageContent({ c
     );
   }
 
-  /**
-   * Renders a text chunk (which may contain inline $...$ math or bare LaTeX)
-   * using MathText's recursive parser and script renderer.
-   */
   const renderMathAwareChunk = (
     chunkText: string,
     keyPrefix: string,
@@ -179,17 +165,10 @@ export const HermesMessageContent = React.memo(function HermesMessageContent({ c
     });
   };
 
-  /**
-   * Renders inline markdown (**bold**, *italic*, `code`) AND inline LaTeX math ($...$).
-   * Protects math and code spans BEFORE splitting markdown so that:
-   * 1) '*' inside math formulas ($2 * x$) never breaks math delimiters
-   * 2) Math inside bold (**Step 1: Find $\frac{dy}{dx}$**) is fully parsed and rendered
-   */
   const renderFormattedText = (text: string, keyPrefix: string, textStyle: any) => {
     const baseFontSize = textStyle?.fontSize || 14.5;
     const isHeadingBold = textStyle?.fontFamily === F.bold;
 
-    // Step 1: Temporarily protect inline code (`...`) and inline math ($...$, $$...$$, \(...\), \[...\])
     const mathTokens: string[] = [];
     const codeTokens: string[] = [];
 
@@ -201,7 +180,7 @@ export const HermesMessageContent = React.memo(function HermesMessageContent({ c
 
     tokenized = tokenized.replace(
       /(\$\$[^\$\n]+?\$\$|\$[^\$\n]+?\$|\\\[[^\n]+?\\\]|\\\([^\n]+?\\\))/g,
-      match => {
+      (match) => {
         const id = mathTokens.length;
         mathTokens.push(match);
         return `@@HRM_MATH_${id}@@`;
@@ -211,7 +190,6 @@ export const HermesMessageContent = React.memo(function HermesMessageContent({ c
     const restoreMathTokens = (str: string): string =>
       str.replace(/@@HRM_MATH_(\d+)@@/g, (_, id) => mathTokens[Number(id)] || '');
 
-    // Step 2: Split by code tokens, **bold**, and *italic*
     const parts = tokenized.split(/(@@HRM_CODE_\d+@@|\*\*[\s\S]+?\*\*|\*[^*\n]+?\*)/g);
 
     return (
@@ -223,10 +201,10 @@ export const HermesMessageContent = React.memo(function HermesMessageContent({ c
           const codeMatch = part.match(/^@@HRM_CODE_(\d+)@@$/);
           if (codeMatch) {
             const rawCode = codeTokens[Number(codeMatch[1])] || '';
-            // If the LLM wrapped a LaTeX expression inside backticks (e.g. `\frac{a}{b}`), format it as math
-            const looksLikeLatex = /\\(?:frac|dfrac|tfrac|sqrt|alpha|beta|gamma|delta|theta|lambda|pi|sigma|omega|int|sum|prod|lim|pm|times|div|cdot|leq|geq|neq|approx|equiv|rightarrow|to|implies|iff|in|subset|cup|cap)\b|\^\{|_\{/.test(
-              rawCode
-            );
+            const looksLikeLatex =
+              /\\(?:frac|dfrac|tfrac|sqrt|alpha|beta|gamma|delta|theta|lambda|pi|sigma|omega|nu|mu|int|sum|prod|lim|pm|times|div|cdot|leq|geq|neq|approx|equiv|rightarrow|to|implies|iff|in|subset|cup|cap)\b|\^\{|_\{/.test(
+                rawCode
+              );
             if (looksLikeLatex) {
               const formattedCodeMath = formatLatexFormula(rawCode);
               return (
@@ -295,10 +273,10 @@ export const HermesMessageContent = React.memo(function HermesMessageContent({ c
         key={key}
         style={{
           marginVertical: 8,
-          paddingVertical: 10,
+          paddingVertical: 11,
           paddingHorizontal: 14,
-          backgroundColor: C.activeBg || C.tabBg,
-          borderRadius: 10,
+          backgroundColor: C.bg,
+          borderRadius: 12,
           borderWidth: 1,
           borderColor: C.border,
           alignSelf: 'stretch',
@@ -310,7 +288,7 @@ export const HermesMessageContent = React.memo(function HermesMessageContent({ c
           style={{
             fontFamily: F.bold,
             fontSize: 15.5,
-            color: C.activeText || C.ink,
+            color: C.ink,
             letterSpacing: 0.4,
             textAlign: 'center',
             lineHeight: 24,
@@ -322,178 +300,357 @@ export const HermesMessageContent = React.memo(function HermesMessageContent({ c
     );
   };
 
-  return (
-    <View style={{ width: '100%', paddingHorizontal: 12, paddingVertical: 10 }}>
-      {lines.map((line: string, lineIdx: number) => {
-        const trimmed = line.trim();
-        if (!trimmed) {
-          return <View key={lineIdx} style={{ height: 6 }} />;
-        }
+  const renderNativeTable = (
+    headers: string[],
+    alignments: TableAlignment[],
+    rows: string[][],
+    key: string | number
+  ) => {
+    const colCount = Math.max(1, headers.length);
+    const maxLengths = headers.map((h, colIdx) => {
+      let max = estimateVisualCellLength(h);
+      for (const r of rows) {
+        max = Math.max(max, estimateVisualCellLength(r[colIdx] || ''));
+      }
+      return max;
+    });
 
-        // 1. Extracted multi-line / standalone Display Math block
-        const displayBlockMatch = trimmed.match(/^@@HERMES_DISPLAY_MATH_(\d+)@@$/);
-        if (displayBlockMatch) {
-          const blockFormula = displayMathBlocks[Number(displayBlockMatch[1])] || '';
-          return renderDisplayMathCard(blockFormula, `dmath-${lineIdx}`);
-        }
+    const isTwoColSymbolDesc = colCount === 2 && maxLengths[0] <= 14 && maxLengths[1] > 18;
+    const colWidths = maxLengths.map((len, idx) => {
+      if (colCount === 1) return 260;
+      if (isTwoColSymbolDesc) {
+        return idx === 0 ? Math.max(76, Math.min(118, len * 8 + 26)) : 220;
+      }
+      return Math.max(82, Math.min(190, len * 7.5 + 24));
+    });
 
-        // 2. Horizontal rule (---, ***, ___)
-        if (/^([-*_])\1{2,}$/.test(trimmed)) {
-          return (
+    const getCellAlign = (idx: number): 'left' | 'center' | 'right' => alignments[idx] || 'left';
+    const headerBg = C.tabBg || C.activeBg;
+    const zebraBg = 'rgba(128, 128, 165, 0.06)';
+
+    return (
+      <View
+        key={key}
+        style={{
+          marginVertical: 10,
+          borderRadius: 12,
+          borderWidth: 1,
+          borderColor: C.border,
+          backgroundColor: C.bg,
+          overflow: 'hidden',
+        }}
+      >
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={{ flexGrow: 1, minWidth: '100%' }}
+        >
+          <View style={{ flex: 1, minWidth: '100%' }}>
+            {/* Header Row */}
             <View
-              key={lineIdx}
-              style={{
-                height: 1,
-                backgroundColor: C.border,
-                marginVertical: 8,
-              }}
-            />
-          );
-        }
-
-        // 3. Markdown Headings (#, ##, ###, ####) with full math and inline formatting support
-        const headingMatch = trimmed.match(/^(#{1,4})\s+(.*)/);
-        if (headingMatch) {
-          const level = headingMatch[1].length;
-          const headingText = headingMatch[2];
-          const fontSize = level === 1 ? 16.5 : level === 2 ? 15.5 : 14.5;
-          return (
-            <View key={lineIdx} style={{ marginBottom: 5, marginTop: level <= 2 ? 6 : 3 }}>
-              {renderFormattedText(headingText, `h-${lineIdx}`, {
-                fontFamily: F.bold,
-                fontSize,
-                lineHeight: fontSize + 7,
-                color: C.ink,
-              })}
-            </View>
-          );
-        }
-
-        // 4. Single-line standalone Display Math ($...$ or $$...$$)
-        const isStandaloneSingleLineMath =
-          /^\s*(\$\$|\\\[)\s*([\s\S]+?)\s*(\$\$|\\\])\s*$/.test(trimmed) ||
-          (/^\s*\$\s*([^$]+?)\s*\$\s*$/.test(trimmed) &&
-            (trimmed.includes('\\') ||
-              trimmed.includes('=') ||
-              trimmed.includes('^') ||
-              trimmed.includes('_') ||
-              trimmed.includes('frac') ||
-              trimmed.includes('sqrt')));
-
-        if (isStandaloneSingleLineMath) {
-          return renderDisplayMathCard(trimmed, `smath-${lineIdx}`);
-        }
-
-        // 5. Blockquotes (> ...)
-        if (trimmed.startsWith('> ')) {
-          return (
-            <View
-              key={lineIdx}
-              style={{
-                borderLeftWidth: 3,
-                borderLeftColor: C.activeText || C.ink,
-                paddingLeft: 10,
-                paddingVertical: 2,
-                marginVertical: 4,
-              }}
-            >
-              {renderFormattedText(trimmed.slice(2), `quote-${lineIdx}`, {
-                fontFamily: F.body,
-                fontSize: 14.5,
-                lineHeight: 22,
-                color: C.inkMid || C.ink,
-              })}
-            </View>
-          );
-        }
-
-        // 6. Bullet lists (- , * , • ) including indented bullets
-        const bulletMatch = line.match(/^(\s*)(?:[-*•])\s+(.*)/);
-        if (bulletMatch) {
-          const indentSpaces = bulletMatch[1].length;
-          const bulletContent = bulletMatch[2];
-          return (
-            <View
-              key={lineIdx}
               style={{
                 flexDirection: 'row',
-                alignItems: 'flex-start',
-                marginBottom: 4,
-                paddingLeft: 4 + Math.min(indentSpaces * 4, 24),
+                backgroundColor: headerBg,
+                borderBottomWidth: 1.5,
+                borderBottomColor: C.border,
               }}
             >
-              <Text
-                style={{
-                  color: C.activeText || C.ink,
-                  fontSize: 15,
-                  marginRight: 6,
-                  lineHeight: 22,
-                }}
-              >
-                •
-              </Text>
-              <View style={{ flex: 1 }}>
-                {renderFormattedText(bulletContent, `bullet-${lineIdx}`, {
-                  fontFamily: F.body,
-                  fontSize: 14.5,
-                  lineHeight: 22,
-                  color: C.ink,
-                })}
-              </View>
-            </View>
-          );
-        }
+              {headers.map((header, cIdx) => {
+                const flexStyle =
+                  isTwoColSymbolDesc && cIdx === 1
+                    ? { flex: 1, minWidth: colWidths[cIdx] }
+                    : isTwoColSymbolDesc && cIdx === 0
+                    ? { width: colWidths[cIdx], flexShrink: 0 }
+                    : { flex: 1, minWidth: colWidths[cIdx] };
 
-        // 7. Numbered lists (1. , 1) , **1.** )
-        const numMatch = trimmed.match(/^(?:\*\*(\d+)[.)]\*\*|(\d+)[.)])\s+(.*)/);
-        if (numMatch) {
-          const numLabel = numMatch[1] || numMatch[2];
-          const numContent = numMatch[3];
-          return (
-            <View
-              key={lineIdx}
-              style={{
-                flexDirection: 'row',
-                alignItems: 'flex-start',
-                marginBottom: 4,
-                paddingLeft: 4,
-              }}
-            >
-              <Text
-                style={{
-                  fontFamily: F.bold,
-                  color: C.inkMid || C.ink,
-                  fontSize: 14,
-                  marginRight: 6,
-                  lineHeight: 22,
-                }}
-              >
-                {numLabel}.
-              </Text>
-              <View style={{ flex: 1 }}>
-                {renderFormattedText(numContent, `num-${lineIdx}`, {
-                  fontFamily: F.body,
-                  fontSize: 14.5,
-                  lineHeight: 22,
-                  color: C.ink,
-                })}
-              </View>
+                return (
+                  <View
+                    key={`th-${cIdx}`}
+                    style={[
+                      flexStyle,
+                      {
+                        paddingVertical: 9,
+                        paddingHorizontal: 10,
+                        borderRightWidth: cIdx < colCount - 1 ? 1 : 0,
+                        borderRightColor: C.border,
+                        justifyContent: 'center',
+                      },
+                    ]}
+                  >
+                    {renderFormattedText(header, `th-${key}-${cIdx}`, {
+                      fontFamily: F.bold,
+                      fontSize: 12.5,
+                      lineHeight: 18,
+                      color: C.ink,
+                      textAlign: getCellAlign(cIdx),
+                    })}
+                  </View>
+                );
+              })}
             </View>
-          );
-        }
 
-        // 8. Standard paragraph line
-        return (
-          <View key={lineIdx} style={{ marginBottom: 4 }}>
-            {renderFormattedText(line, `p-${lineIdx}`, {
-              fontFamily: F.body,
-              fontSize: 14.5,
-              lineHeight: 22,
-              color: C.ink,
+            {/* Body Rows */}
+            {rows.map((row, rIdx) => {
+              const isLast = rIdx === rows.length - 1;
+              return (
+                <View
+                  key={`tr-${rIdx}`}
+                  style={{
+                    flexDirection: 'row',
+                    backgroundColor: rIdx % 2 === 1 ? zebraBg : 'transparent',
+                    borderBottomWidth: isLast ? 0 : 1,
+                    borderBottomColor: C.border,
+                  }}
+                >
+                  {headers.map((_, cIdx) => {
+                    const flexStyle =
+                      isTwoColSymbolDesc && cIdx === 1
+                        ? { flex: 1, minWidth: colWidths[cIdx] }
+                        : isTwoColSymbolDesc && cIdx === 0
+                        ? { width: colWidths[cIdx], flexShrink: 0 }
+                        : { flex: 1, minWidth: colWidths[cIdx] };
+
+                    return (
+                      <View
+                        key={`td-${rIdx}-${cIdx}`}
+                        style={[
+                          flexStyle,
+                          {
+                            paddingVertical: 8,
+                            paddingHorizontal: 10,
+                            borderRightWidth: cIdx < colCount - 1 ? 1 : 0,
+                            borderRightColor: C.border,
+                            justifyContent: 'center',
+                          },
+                        ]}
+                      >
+                        {renderFormattedText(row[cIdx] || '', `td-${key}-${rIdx}-${cIdx}`, {
+                          fontFamily: cIdx === 0 ? F.bold : F.body,
+                          fontSize: 13.5,
+                          lineHeight: 20,
+                          color: cIdx === 0 ? C.ink : C.inkMid || C.ink,
+                          textAlign: getCellAlign(cIdx),
+                        })}
+                      </View>
+                    );
+                  })}
+                </View>
+              );
             })}
           </View>
-        );
+        </ScrollView>
+      </View>
+    );
+  };
+
+  const renderNativeContent = () => (
+    <View style={{ width: '100%', paddingHorizontal: 13, paddingVertical: 11 }}>
+      {blocks.map((block, bIdx) => {
+        switch (block.type) {
+          case 'spacer':
+            return <View key={bIdx} style={{ height: 5 }} />;
+          case 'hr':
+            return (
+              <View
+                key={bIdx}
+                style={{
+                  height: 1,
+                  backgroundColor: C.border,
+                  marginVertical: 9,
+                }}
+              />
+            );
+          case 'heading': {
+            const fontSize = block.level === 1 ? 16.5 : block.level === 2 ? 15.5 : 14.5;
+            return (
+              <View key={bIdx} style={{ marginBottom: 5, marginTop: block.level <= 2 ? 6 : 3 }}>
+                {renderFormattedText(block.text, `h-${bIdx}`, {
+                  fontFamily: F.bold,
+                  fontSize,
+                  lineHeight: fontSize + 7,
+                  color: C.ink,
+                })}
+              </View>
+            );
+          }
+          case 'display_math':
+            return renderDisplayMathCard(block.formula, `dm-${bIdx}`);
+          case 'table':
+            return renderNativeTable(block.headers, block.alignments, block.rows, `tbl-${bIdx}`);
+          case 'code':
+            return (
+              <View
+                key={bIdx}
+                style={{
+                  marginVertical: 6,
+                  padding: 10,
+                  borderRadius: 10,
+                  backgroundColor: C.bg,
+                  borderWidth: 1,
+                  borderColor: C.border,
+                }}
+              >
+                <Text style={{ fontFamily: 'monospace', fontSize: 12.5, color: C.ink }}>
+                  {block.code}
+                </Text>
+              </View>
+            );
+          case 'blockquote':
+            return (
+              <View
+                key={bIdx}
+                style={{
+                  borderLeftWidth: 3,
+                  borderLeftColor: C.activeText || C.ink,
+                  paddingLeft: 10,
+                  paddingVertical: 2,
+                  marginVertical: 4,
+                }}
+              >
+                {renderFormattedText(block.text, `bq-${bIdx}`, {
+                  fontFamily: F.body,
+                  fontSize: 14.5,
+                  lineHeight: 22,
+                  color: C.inkMid || C.ink,
+                })}
+              </View>
+            );
+          case 'bullet_list':
+            return (
+              <View key={bIdx} style={{ marginVertical: 2 }}>
+                {block.items.map((item, iIdx) => (
+                  <View
+                    key={iIdx}
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'flex-start',
+                      marginBottom: 4,
+                      paddingLeft: 4 + Math.min(item.indent * 4, 24),
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: C.activeText || C.ink,
+                        fontSize: 15,
+                        marginRight: 6,
+                        lineHeight: 22,
+                      }}
+                    >
+                      •
+                    </Text>
+                    <View style={{ flex: 1 }}>
+                      {renderFormattedText(item.text, `bl-${bIdx}-${iIdx}`, {
+                        fontFamily: F.body,
+                        fontSize: 14.5,
+                        lineHeight: 22,
+                        color: C.ink,
+                      })}
+                    </View>
+                  </View>
+                ))}
+              </View>
+            );
+          case 'numbered_list':
+            return (
+              <View key={bIdx} style={{ marginVertical: 2 }}>
+                {block.items.map((item, iIdx) => (
+                  <View
+                    key={iIdx}
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'flex-start',
+                      marginBottom: 4,
+                      paddingLeft: 4,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontFamily: F.bold,
+                        color: C.inkMid || C.ink,
+                        fontSize: 14,
+                        marginRight: 6,
+                        lineHeight: 22,
+                      }}
+                    >
+                      {item.label}.
+                    </Text>
+                    <View style={{ flex: 1 }}>
+                      {renderFormattedText(item.text, `nl-${bIdx}-${iIdx}`, {
+                        fontFamily: F.body,
+                        fontSize: 14.5,
+                        lineHeight: 22,
+                        color: C.ink,
+                      })}
+                    </View>
+                  </View>
+                ))}
+              </View>
+            );
+          case 'paragraph':
+            return (
+              <View key={bIdx} style={{ marginBottom: 4 }}>
+                {renderFormattedText(block.text, `p-${bIdx}`, {
+                  fontFamily: F.body,
+                  fontSize: 14.5,
+                  lineHeight: 22,
+                  color: C.ink,
+                })}
+              </View>
+            );
+          default:
+            return null;
+        }
       })}
+    </View>
+  );
+
+  if (!shouldUseRichWebView) {
+    return renderNativeContent();
+  }
+
+  return (
+    <View style={{ width: '100%', overflow: 'hidden' }}>
+      {!webViewReady && renderNativeContent()}
+      <View
+        style={
+          webViewReady
+            ? { width: '100%', height: webViewHeight }
+            : {
+                position: 'absolute',
+                top: 0,
+                left: 0,
+                right: 0,
+                height: 220,
+                opacity: 0,
+              }
+        }
+        pointerEvents={webViewReady ? 'auto' : 'none'}
+      >
+        <WebView
+          originWhitelist={['*']}
+          source={{ html: htmlDocument }}
+          style={{ flex: 1, backgroundColor: 'transparent' }}
+          scrollEnabled={false}
+          nestedScrollEnabled={true}
+          showsVerticalScrollIndicator={false}
+          showsHorizontalScrollIndicator={false}
+          overScrollMode="never"
+          javaScriptEnabled={true}
+          domStorageEnabled={true}
+          onMessage={(event) => {
+            try {
+              const data = JSON.parse(event.nativeEvent.data);
+              if (typeof data?.height === 'number' && data.height > 0) {
+                const nextH = Math.ceil(data.height) + 2;
+                setWebViewHeight((prev) => (Math.abs(prev - nextH) >= 2 ? nextH : prev));
+                if (data.type === 'ready' || !webViewReady) {
+                  setWebViewReady(true);
+                }
+              }
+            } catch {}
+          }}
+        />
+      </View>
     </View>
   );
 });

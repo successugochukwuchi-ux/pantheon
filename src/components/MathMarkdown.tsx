@@ -121,17 +121,17 @@ export const customPlxComponents: Record<string, React.ComponentType<any>> = {
   ),
   table_data: ({ children }) => <div className="overflow-x-auto my-4">{children}</div>,
   table: ({ children }) => (
-    <div className="overflow-x-auto my-4 border border-slate-200 dark:border-slate-700 rounded-lg shadow-sm">
-      <table className="w-full text-left border-collapse text-sm">{children}</table>
+    <div className="overflow-x-auto my-3 border border-border rounded-xl shadow-xs bg-background/80">
+      <table className="w-full text-left border-collapse text-[13px]">{children}</table>
     </div>
   ),
   thead: ({ children }) => (
-    <thead className="bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 font-semibold border-b border-slate-200 dark:border-slate-700">{children}</thead>
+    <thead className="bg-muted/80 text-foreground font-semibold border-b border-border">{children}</thead>
   ),
-  tbody: ({ children }) => <tbody className="divide-y divide-slate-200 dark:divide-slate-800">{children}</tbody>,
-  tr: ({ children }) => <tr className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors">{children}</tr>,
-  th: ({ children }) => <th className="p-3 border-r border-slate-200 dark:border-slate-700 last:border-r-0 font-bold">{children}</th>,
-  td: ({ children }) => <td className="p-3 border-r border-slate-200 dark:border-slate-700 last:border-r-0">{children}</td>,
+  tbody: ({ children }) => <tbody className="divide-y divide-border [&>tr:nth-child(even)]:bg-muted/35">{children}</tbody>,
+  tr: ({ children }) => <tr className="hover:bg-muted/50 transition-colors">{children}</tr>,
+  th: ({ children }) => <th className="px-3 py-2 border-r border-border last:border-r-0 font-bold whitespace-nowrap">{children}</th>,
+  td: ({ children }) => <td className="px-3 py-2 border-r border-border last:border-r-0 align-middle">{children}</td>,
   ques: ({ children }) => (
     <div className="my-4 p-4 rounded-xl border border-indigo-200 dark:border-indigo-900/50 bg-indigo-50/50 dark:bg-indigo-950/20">
       {children}

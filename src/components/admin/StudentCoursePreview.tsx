@@ -18,6 +18,7 @@ import { DEPARTMENTS } from '../../constants/departments';
 import {
   evaluateCoursesForLevel1StudentSync,
   normalizeAcademicLevel,
+  normalizeDepartmentTarget,
   normalizeSemesterValue,
   type CourseVisibilityEvaluation,
   type StudentCourseExclusionReason,
@@ -46,6 +47,7 @@ const REASON_LABELS: Record<StudentCourseExclusionReason, string> = {
   disabled: 'Course is disabled',
   no_disciplines: 'Not assigned to any discipline',
   department_not_in_discipline: 'Department not in course discipline',
+  departmental_restriction: 'Departmental course for another department',
   level_mismatch: 'Academic level mismatch',
   semester_mismatch: 'Different semester',
   university_mismatch: 'Different university',
@@ -256,6 +258,12 @@ export function StudentCoursePreview({
         parts.push(
           names.length > 0
             ? `Department not in course discipline (${names.join(', ')})`
+            : REASON_LABELS[reason]
+        );
+      } else if (reason === 'departmental_restriction') {
+        parts.push(
+          item.course.department
+            ? `Departmental course (${item.course.department} only)`
             : REASON_LABELS[reason]
         );
       } else {
@@ -527,6 +535,9 @@ export function StudentCoursePreview({
                             return mode === 'lock' ? `${d.name} (Locked)` : d.name;
                           })
                           .join(', ')}
+                        {normalizeDepartmentTarget(course.department)
+                          ? ` • Departmental (${course.department})`
+                          : ''}
                       </p>
                     ) : (
                       <p className="pl-6 text-xs text-amber-700 dark:text-amber-400">

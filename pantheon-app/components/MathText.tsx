@@ -1,5 +1,6 @@
 import React, { useMemo } from 'react';
 import { Text, TextProps, TextStyle, StyleProp, StyleSheet, Platform } from 'react-native';
+import { separateGluedLatexCommands, cleanMathExpressionLatex } from '../lib/hermesMarkdown';
 
 const SUPERSCRIPTS: Record<string, string> = {
   '0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴',
@@ -448,6 +449,9 @@ export function formatLatexFormula(formula: string, depth = 0): string {
   // while preserving \\ when used as a row break (followed by space, newline, or end)
   f = f.replace(/\\\\([a-zA-Z]{2,}|[\(\[\)\]])/g, '\\$1');
 
+  // Fix glued LaTeX commands (\inftyu -> \infty u) and Unicode+TeX combos inside formulas
+  f = cleanMathExpressionLatex(f);
+
   // Strip any accidental internal dollar signs
   f = f.replace(/(?<!\\)\$/g, '');
   f = f.replace(/\\\$/g, '$');
@@ -852,6 +856,7 @@ export function autoWrapLatexMath(text: string): string {
 
   // Normalize JSON double-escaped backslashes before LaTeX commands and delimiters
   s = s.replace(/\\\\([a-zA-Z]{2,}|[\(\[\)\]])/g, '\\$1');
+  s = separateGluedLatexCommands(s);
 
   // Convert \( ... \) -> $ ... $ and \[ ... \] -> $$ ... $$
   s = s.replace(/\\\[([\s\S]*?)\\\]/g, (_, inner) => `$$${inner}$$`);

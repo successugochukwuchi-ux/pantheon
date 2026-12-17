@@ -439,6 +439,12 @@ export function autoCorrectMathExpression(math: string): string {
   const { protectedStr, tokens: textTokens } = protectLatexTextBlocks(m, 'MATHEXPRTXT');
   m = protectedStr;
 
+  // Separate glued LaTeX commands (e.g. \inftyu -> \infty u, \thetady -> \theta dy)
+  m = m.replace(
+    /\\(infty|partial|nabla|approx|equiv|propto|delta|theta|alpha|beta|gamma|lambda|sigma|omega|Delta|Theta|Lambda|Sigma|Omega)([a-zA-Z]+)/g,
+    (_, cmd, tail) => `\\${cmd} ${tail}`
+  );
+
   // 3. Normalize Unicode symbols
   m = normalizeUnicodeMathSymbols(m);
 

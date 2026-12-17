@@ -88,7 +88,6 @@ export function AutoDownloader() {
         return;
       }
 
-      lastCheckAtRef.current = Date.now();
       syncingRef.current = true;
 
       const showFullModal = isDifferentUser || scopeChanged || isInitialOrEmpty;
@@ -112,6 +111,7 @@ export function AutoDownloader() {
         { forceFull: showFullModal }
       );
 
+      lastCheckAtRef.current = Date.now();
       setDownloadPercent(100);
       setDownloadStatus(
         result.hasUpdates ? 'Academic materials updated!' : 'All courses up to date.'

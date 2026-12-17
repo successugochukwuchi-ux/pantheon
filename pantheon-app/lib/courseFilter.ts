@@ -6,10 +6,35 @@ import { sortCoursesAlphabetically } from './noteCache';
 let memoryDisciplines: any[] | null = null;
 let memoryDisciplinesTime = 0;
 let memorySemester: string | null = null;
+let inFlightDisciplinesPromise: Promise<any[]> | null = null;
 const MEMORY_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const DISCIPLINES_FETCH_TIMEOUT_MS = 12000; // 12 seconds so fresh logins after data wipe don't prematurely fail
+
+export function normalizeDepartmentTarget(dept: string | undefined | null): string {
+  const clean = String(dept || '').toLowerCase().trim();
+  if (!clean || clean === 'general' || clean === 'all' || clean === 'all departments') {
+    return '';
+  }
+  return clean;
+}
+
+function normalizeLvl(lvl: string | number | undefined | null): string {
+  if (!lvl) return '';
+  const s = String(lvl).toLowerCase().replace(/lvl|level/gi, '').trim();
+  const m = s.match(/\d+/);
+  return m ? m[0] : s;
+}
+
+function normalizeSemester(sem: string | undefined | null): string {
+  if (!sem) return '';
+  const s = String(sem).toLowerCase().trim();
+  if (s.includes('1') || s.includes('first') || s.includes('harmattan')) return '1st';
+  if (s.includes('2') || s.includes('second') || s.includes('rain')) return '2nd';
+  return s;
+}
 
 export function setDisciplinesCache(disciplines: any[]): void {
-  if (!Array.isArray(disciplines)) return;
+  if (!Array.isArray(disciplines) || disciplines.length === 0) return;
   const now = Date.now();
   memoryDisciplines = disciplines;
   memoryDisciplinesTime = now;
@@ -23,28 +48,43 @@ export function invalidateDisciplinesCache(): void {
   AsyncStorage.multiRemove(['colearn_disciplines_cache', 'colearn_disciplines_cache_ts']).catch(() => {});
 }
 
-async function getDisciplinesCached(): Promise<any[]> {
-  const now = Date.now();
-  if (memoryDisciplines && now - memoryDisciplinesTime < MEMORY_CACHE_TTL_MS) {
-    return memoryDisciplines;
+async function fetchFreshDisciplines(): Promise<any[]> {
+  if (inFlightDisciplinesPromise) {
+    return inFlightDisciplinesPromise;
   }
 
-  const fetchFresh = async () => {
+  inFlightDisciplinesPromise = (async () => {
     try {
       const disciplineSnap = await Promise.race([
         getDocs(collection(db, 'disciplines')),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Network timeout')), 3000)),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('Disciplines fetch timeout')), DISCIPLINES_FETCH_TIMEOUT_MS)
+        ),
       ]);
       const fresh = (disciplineSnap as any).docs.map((d: any) => ({ id: d.id, ...d.data() }));
-      setDisciplinesCache(fresh);
-      return fresh;
+      if (fresh.length > 0) {
+        setDisciplinesCache(fresh);
+        return fresh;
+      }
+      return memoryDisciplines || [];
     } catch {
       return memoryDisciplines || [];
+    } finally {
+      inFlightDisciplinesPromise = null;
     }
-  };
+  })();
+
+  return inFlightDisciplinesPromise;
+}
+
+async function getDisciplinesCached(): Promise<any[]> {
+  const now = Date.now();
+  if (memoryDisciplines && memoryDisciplines.length > 0 && now - memoryDisciplinesTime < MEMORY_CACHE_TTL_MS) {
+    return memoryDisciplines;
+  }
 
   // Try AsyncStorage first so warm cold-starts consume 0 Firestore reads
-  if (!memoryDisciplines) {
+  if (!memoryDisciplines || memoryDisciplines.length === 0) {
     try {
       const [cached, tsRaw] = await Promise.all([
         AsyncStorage.getItem('colearn_disciplines_cache'),
@@ -56,9 +96,9 @@ async function getDisciplinesCached(): Promise<any[]> {
         if (Array.isArray(parsed) && parsed.length > 0) {
           memoryDisciplines = parsed;
           memoryDisciplinesTime = cachedTs > 0 ? cachedTs : now;
-          // Only refresh in background if cache is older than 24h; Render sync updates it sooner on mutations
+          // Refresh quietly only if cache is older than 24h
           if (!cachedTs || now - cachedTs >= MEMORY_CACHE_TTL_MS) {
-            fetchFresh();
+            void fetchFreshDisciplines();
           }
           return memoryDisciplines;
         }
@@ -66,12 +106,96 @@ async function getDisciplinesCached(): Promise<any[]> {
     } catch {}
   }
 
-  if (memoryDisciplines && memoryDisciplines.length > 0) {
-    fetchFresh();
-    return memoryDisciplines;
+  return await fetchFreshDisciplines();
+}
+
+export async function ensureDisciplinesCached(): Promise<any[]> {
+  const cached = await getDisciplinesCached();
+  if (cached.length > 0) return cached;
+  return await fetchFreshDisciplines();
+}
+
+/**
+ * Pure synchronous filter applying exact CCMAS discipline + departmental exclusivity rules:
+ * - Course must match campus, enabled status, academic level (when enabled), and active semester.
+ * - Course must belong ('allow' or 'lock') to a discipline that contains the student's department.
+ * - If a course is marked as departmental for a specific department, ONLY that department sees it
+ *   (and it still must belong to the student's discipline).
+ */
+export function filterCoursesForLevel1StudentSync(
+  visibleCourses: any[],
+  disciplines: any[],
+  params: {
+    department?: string | null;
+    academicLevel?: string | number | null;
+    universityId?: string | null;
+    activeSemester: string;
+    applyLevelFilter?: boolean;
+  }
+): any[] {
+  if (!Array.isArray(disciplines) || disciplines.length === 0) {
+    return [];
   }
 
-  return await fetchFresh();
+  const userDept = (params.department || '').toLowerCase().trim();
+  if (!userDept) return [];
+
+  const userUni = (params.universityId || 'futo').toLowerCase().trim();
+  const userLevelNorm = normalizeLvl(params.academicLevel || '100');
+  const activeSemesterNorm = normalizeSemester(params.activeSemester);
+  const applyLevelFilter = params.applyLevelFilter ?? true;
+
+  const filtered = visibleCourses.filter((course) => {
+    if (course.disabled === 1 || course.disabled === true) {
+      return false;
+    }
+
+    const courseUni = (course.At || 'futo').toLowerCase().trim();
+    if (userUni !== courseUni) {
+      return false;
+    }
+
+    // 1. Course must be assigned to at least one discipline that contains the student's department
+    const courseDisciplines = disciplines.filter((d) => {
+      const opt = d.courses?.[course.id];
+      return opt === 'allow' || opt === 'lock';
+    });
+
+    const hasSharedDiscipline = courseDisciplines.some((d) =>
+      (d.departments || []).some((dept: any) => {
+        const deptName = typeof dept === 'string' ? dept : dept?.name || '';
+        return deptName.toLowerCase().trim() === userDept;
+      })
+    );
+
+    if (!hasSharedDiscipline) {
+      return false;
+    }
+
+    // 2. Departmental exclusivity: if targeted at a specific department, hide from all other departments
+    // even within the same discipline.
+    const courseTargetDept = normalizeDepartmentTarget(course.department);
+    if (courseTargetDept && courseTargetDept !== userDept) {
+      return false;
+    }
+
+    // 3. Level and semester checks
+    if (applyLevelFilter) {
+      const courseLevelNorm = normalizeLvl(course.level);
+      if (userLevelNorm !== courseLevelNorm) {
+        return false;
+      }
+    }
+
+    const courseSemesterNorm = normalizeSemester(course.semester);
+    if (courseSemesterNorm !== activeSemesterNorm) {
+      return false;
+    }
+
+    return true;
+  });
+
+  return sortCoursesAlphabetically(filtered);
 }
 
 /**
@@ -84,16 +208,21 @@ export async function getFilteredCoursesForStudent(
   applyLevelFilter = true,
   currentSemester?: string
 ): Promise<any[]> {
-  const isLevel5 = profile?.level === '5' || profile?.permissionLevel === '5' || profile?.email?.toLowerCase() === 'successugochukwuchi@gmail.com';
+  const isLevel5 =
+    profile?.level === '5' ||
+    profile?.permissionLevel === '5' ||
+    profile?.email?.toLowerCase() === 'successugochukwuchi@gmail.com';
   const isLevel4 = profile?.level === '4' || profile?.permissionLevel === '4' || isLevel5;
   const userUni = (profile?.At || 'futo').toLowerCase().trim();
 
   // If not Level 5 superadmin, restrict courses to user's university
   const uniCourses = isLevel5
     ? allCourses
-    : allCourses.filter(course => (course.At || 'futo').toLowerCase().trim() === userUni);
+    : allCourses.filter((course) => (course.At || 'futo').toLowerCase().trim() === userUni);
 
-  const visibleCourses = uniCourses.filter(course => isLevel4 || !(course.disabled === 1 || course.disabled === true));
+  const visibleCourses = uniCourses.filter(
+    (course) => isLevel4 || !(course.disabled === 1 || course.disabled === true)
+  );
 
   if (!profile) return [];
 
@@ -126,12 +255,15 @@ export async function getFilteredCoursesForStudent(
         try {
           const configSnap = await Promise.race([
             getDoc(doc(db, 'system', 'config')),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('Network timeout')), 2000)),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('Network timeout')), 4000)),
           ]);
           if ((configSnap as any).exists()) {
             activeSemester = (configSnap as any).data().currentSemester || '1st';
             memorySemester = activeSemester || null;
-            AsyncStorage.setItem('colearn_system_config_cache', JSON.stringify({ currentSemester: activeSemester })).catch(() => {});
+            AsyncStorage.setItem(
+              'colearn_system_config_cache',
+              JSON.stringify({ currentSemester: activeSemester })
+            ).catch(() => {});
           }
         } catch {}
       }
@@ -143,74 +275,13 @@ export async function getFilteredCoursesForStudent(
       activeSemester = '1st';
     }
 
-    const userDept = (profile.department || '').toLowerCase().trim();
-
-    const normalizeLvl = (lvl: string | number | undefined | null): string => {
-      if (!lvl) return '';
-      const s = String(lvl).toLowerCase().replace(/lvl|level/gi, '').trim();
-      const m = s.match(/\d+/);
-      return m ? m[0] : s;
-    };
-
-    const userLevelNorm = normalizeLvl(profile.academicLevel || profile.level || '100');
-
-    const normalizeSemester = (sem: string | undefined | null): string => {
-      if (!sem) return '';
-      const s = String(sem).toLowerCase().trim();
-      if (s.includes('1') || s.includes('first') || s.includes('harmattan')) return '1st';
-      if (s.includes('2') || s.includes('second') || s.includes('rain')) return '2nd';
-      return s;
-    };
-
-    const activeSemesterNorm = normalizeSemester(activeSemester);
-
-    const filtered = visibleCourses.filter(course => {
-      if (course.disabled === 1 || course.disabled === true) {
-        return false;
-      }
-
-      const courseDisciplines = disciplines.filter(d => {
-        const opt = d.courses?.[course.id];
-        return opt === 'allow' || opt === 'lock';
-      });
-
-      const isDirectDeptMatch = course.department && course.department.toLowerCase().trim() === userDept;
-
-      let hasSharedDiscipline = false;
-      if (disciplines.length > 0) {
-        hasSharedDiscipline = courseDisciplines.some(d =>
-          (d.departments || []).some((dept: string) => dept.toLowerCase().trim() === userDept)
-        );
-      } else {
-        hasSharedDiscipline = isDirectDeptMatch;
-      }
-
-      if (!hasSharedDiscipline && !isDirectDeptMatch) {
-        return false;
-      }
-
-      if (applyLevelFilter) {
-        const courseLevelNorm = normalizeLvl(course.level);
-        if (userLevelNorm !== courseLevelNorm) {
-          return false;
-        }
-      }
-
-      const courseSemesterNorm = normalizeSemester(course.semester);
-      if (courseSemesterNorm !== activeSemesterNorm) {
-        return false;
-      }
-
-      const userUni = (profile.At || 'futo').toLowerCase().trim();
-      const courseUni = (course.At || 'futo').toLowerCase().trim();
-      if (userUni !== courseUni) {
-        return false;
-      }
-
-      return true;
+    return filterCoursesForLevel1StudentSync(visibleCourses, disciplines, {
+      department: profile.department,
+      academicLevel: profile.academicLevel || profile.level || '100',
+      universityId: profile.At || 'futo',
+      activeSemester,
+      applyLevelFilter,
     });
-
-    return sortCoursesAlphabetically(filtered);
   } catch (error) {
     console.error('Error filtering courses by discipline:', error);
     return [];

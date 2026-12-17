@@ -937,10 +937,11 @@ export default function PastQuestionsScreen() {
                                 backgroundColor: C.surface,
                                 borderColor: C.border,
                                 borderWidth: 1,
-                                alignSelf: 'flex-start',
-                                maxWidth: '92%',
-                                width: 'auto',
+                                alignSelf: 'stretch',
+                                width: '100%',
+                                maxWidth: '100%',
                                 padding: 0,
+                                overflow: 'hidden',
                               },
                             ],
                       ]}
@@ -954,7 +955,11 @@ export default function PastQuestionsScreen() {
                           {m.content}
                         </MathText>
                       ) : (
-                        <HermesMessageContent content={m.content} C={C} />
+                        <HermesMessageContent
+                          content={m.content}
+                          C={C}
+                          isStreaming={hermesLoading && i === hermesChat.length - 1}
+                        />
                       )}
                     </View>
                   );

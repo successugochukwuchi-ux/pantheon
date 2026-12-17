@@ -357,7 +357,7 @@ export function AIAssistant({ noteContent, noteTitle }: AIAssistantProps) {
                                 </p>
                               </div>
                             ) : (
-                              <div className="max-w-[88%] rounded-2xl rounded-tl-none px-3.5 py-2.5 text-sm bg-muted text-foreground">
+                              <div className="max-w-[92%] rounded-2xl rounded-tl-none px-3.5 py-2.5 text-sm bg-muted text-foreground overflow-hidden">
                                 {m.content === '' && isLoading && i === messages.length - 1 ? (
                                   <div className="flex items-center gap-2 py-0.5 text-xs text-muted-foreground select-none">
                                     <span className="flex space-x-1 items-center">
@@ -370,7 +370,7 @@ export function AIAssistant({ noteContent, noteTitle }: AIAssistantProps) {
                                 ) : (
                                   <div className="relative">
                                     <div className="markdown-body prose dark:prose-invert prose-sm max-w-none break-words">
-                                      <MathMarkdown content={m.content} />
+                                      <MathMarkdown content={m.content} className="block w-full" />
                                     </div>
                                     {isLoading && i === messages.length - 1 && (
                                       <span 
