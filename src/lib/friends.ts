@@ -2,10 +2,14 @@ import {
   collection,
   deleteDoc,
   doc,
+  DocumentReference,
+  DocumentSnapshot,
   getDoc,
+  getDocFromServer,
   getDocs,
   query,
   setDoc,
+  updateDoc,
   where,
 } from 'firebase/firestore';
 import { db } from '../firebase';
@@ -17,8 +21,26 @@ const PLACEHOLDER_DM_MESSAGES = new Set([
   'friendship established',
 ]);
 
+function cleanUid(uid: string | undefined | null): string {
+  return String(uid || '').trim();
+}
+
+async function getDocServerFirst(ref: DocumentReference): Promise<DocumentSnapshot> {
+  try {
+    return await getDocFromServer(ref);
+  } catch (err: any) {
+    const code = String(err?.code || '');
+    if (code === 'unavailable' || code === 'failed-precondition' || !code) {
+      return await getDoc(ref);
+    }
+    throw err;
+  }
+}
+
 export function sortedPair(uidA: string, uidB: string): [string, string] {
-  return uidA < uidB ? [uidA, uidB] : [uidB, uidA];
+  const a = cleanUid(uidA);
+  const b = cleanUid(uidB);
+  return a < b ? [a, b] : [b, a];
 }
 
 export function getFriendRequestDocId(uidA: string, uidB: string): string {
@@ -69,6 +91,7 @@ export function deduplicateDmChats<
     createdAt?: string;
   }
 >(chats: T[], currentUid: string): T[] {
+  const cleanCurrent = cleanUid(currentUid);
   const nonDm: T[] = [];
   const dmByOtherUid = new Map<string, T[]>();
 
@@ -77,7 +100,7 @@ export function deduplicateDmChats<
       nonDm.push(chat);
       continue;
     }
-    const otherUid = (chat.uids || []).find((id) => id !== currentUid);
+    const otherUid = (chat.uids || []).find((id) => id !== cleanCurrent);
     if (!otherUid) continue;
     const list = dmByOtherUid.get(otherUid) || [];
     list.push(chat);
@@ -98,21 +121,17 @@ export async function getOrCreateDmChat(
   otherUid: string,
   initialMessage = 'Chat started'
 ): Promise<{ id: string; created: boolean; data: any }> {
-  const q = query(collection(db, 'chats'), where('uids', 'array-contains', currentUid));
-  const snap = await getDocs(q);
-  const existingDms = snap.docs
-    .map((d) => ({ id: d.id, ...(d.data() as any) }))
-    .filter((d) => d.type === 'dm' && Array.isArray(d.uids) && d.uids.includes(otherUid));
-
-  const primary = pickPrimaryDmChat(existingDms);
-  if (primary) {
-    return { id: primary.id, created: false, data: primary };
+  const me = cleanUid(currentUid);
+  const other = cleanUid(otherUid);
+  if (!me || !other || me === other) {
+    throw new Error('Invalid DM participant.');
   }
 
-  const dmId = getDmChatDocId(currentUid, otherUid);
+  const dmId = getDmChatDocId(me, other);
   const dmRef = doc(db, 'chats', dmId);
-  const existingDoc = await getDoc(dmRef);
-  if (existingDoc.exists()) {
+
+  const existingDoc = await getDocServerFirst(dmRef).catch(() => null);
+  if (existingDoc && existingDoc.exists()) {
     return {
       id: existingDoc.id,
       created: false,
@@ -120,18 +139,43 @@ export async function getOrCreateDmChat(
     };
   }
 
+  const q = query(collection(db, 'chats'), where('uids', 'array-contains', me));
+  const snap = await getDocs(q).catch(() => null);
+  const existingDms = snap
+    ? snap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as any) }))
+        .filter((d) => d.type === 'dm' && Array.isArray(d.uids) && d.uids.includes(other))
+    : [];
+
+  const primary = pickPrimaryDmChat(existingDms);
+  if (primary) {
+    return { id: primary.id, created: false, data: primary };
+  }
+
   const now = new Date().toISOString();
   const payload = {
     type: 'dm' as const,
-    uids: sortedPair(currentUid, otherUid),
+    uids: sortedPair(me, other),
     lastMessage: initialMessage,
-    lastSenderId: currentUid,
+    lastSenderId: me,
     createdAt: now,
     lastUpdatedAt: now,
   };
-  await setDoc(dmRef, payload);
 
-  return { id: dmId, created: true, data: { id: dmId, ...payload } };
+  try {
+    await setDoc(dmRef, payload);
+    return { id: dmId, created: true, data: { id: dmId, ...payload } };
+  } catch (err) {
+    const retryDoc = await getDocServerFirst(dmRef).catch(() => null);
+    if (retryDoc && retryDoc.exists()) {
+      return {
+        id: retryDoc.id,
+        created: false,
+        data: { id: retryDoc.id, ...retryDoc.data() },
+      };
+    }
+    throw err;
+  }
 }
 
 export async function sendFriendRequest({
@@ -148,13 +192,21 @@ export async function sendFriendRequest({
   status: 'sent' | 'already_friends' | 'already_sent' | 'already_received' | 'declined';
   requestId: string;
 }> {
-  if (!fromUid || !toUid || fromUid === toUid) {
+  const cleanFrom = cleanUid(fromUid);
+  const cleanTo = cleanUid(toUid);
+  if (!cleanFrom || !cleanTo || cleanFrom === cleanTo) {
     throw new Error('Invalid friend request target.');
   }
 
-  const fQuery = query(collection(db, 'friendships'), where('uids', 'array-contains', fromUid));
+  const detFriendshipId = getFriendshipDocId(cleanFrom, cleanTo);
+  const detFriendshipSnap = await getDocServerFirst(doc(db, 'friendships', detFriendshipId)).catch(() => null);
+  if (detFriendshipSnap && detFriendshipSnap.exists()) {
+    return { status: 'already_friends', requestId: detFriendshipSnap.id };
+  }
+
+  const fQuery = query(collection(db, 'friendships'), where('uids', 'array-contains', cleanFrom));
   const fSnap = await getDocs(fQuery);
-  const existingFriendship = fSnap.docs.find((d) => (d.data().uids || []).includes(toUid));
+  const existingFriendship = fSnap.docs.find((d) => (d.data().uids || []).includes(cleanTo));
   if (existingFriendship) {
     return { status: 'already_friends', requestId: existingFriendship.id };
   }
@@ -163,16 +215,16 @@ export async function sendFriendRequest({
     getDocs(
       query(
         collection(db, 'friend_requests'),
-        where('fromUid', '==', fromUid),
-        where('toUid', '==', toUid),
+        where('fromUid', '==', cleanFrom),
+        where('toUid', '==', cleanTo),
         where('status', '==', 'pending')
       )
     ),
     getDocs(
       query(
         collection(db, 'friend_requests'),
-        where('fromUid', '==', toUid),
-        where('toUid', '==', fromUid),
+        where('fromUid', '==', cleanTo),
+        where('toUid', '==', cleanFrom),
         where('status', '==', 'pending')
       )
     ),
@@ -185,31 +237,31 @@ export async function sendFriendRequest({
     return { status: 'already_received', requestId: recvSnap.docs[0].id };
   }
 
-  const reqId = getFriendRequestDocId(fromUid, toUid);
+  const reqId = getFriendRequestDocId(cleanFrom, cleanTo);
   const reqRef = doc(db, 'friend_requests', reqId);
-  const existingReqDoc = await getDoc(reqRef);
+  const existingReqDoc = await getDocServerFirst(reqRef).catch(() => getDoc(reqRef));
 
   if (existingReqDoc.exists()) {
     const data = existingReqDoc.data();
     if (data.status === 'pending') {
       return {
-        status: data.fromUid === fromUid ? 'already_sent' : 'already_received',
+        status: data.fromUid === cleanFrom ? 'already_sent' : 'already_received',
         requestId: reqId,
       };
     }
-    if (data.status === 'declined' && data.fromUid === fromUid) {
+    if ((data.status === 'declined' || data.status === 'rejected') && data.fromUid === cleanFrom) {
       return { status: 'declined', requestId: reqId };
     }
-    if (data.toUid === fromUid || data.status !== 'declined') {
+    if (data.toUid === cleanFrom) {
       await deleteDoc(reqRef).catch(() => {});
     }
   }
 
   await setDoc(reqRef, {
-    fromUid,
+    fromUid: cleanFrom,
     fromName: fromName || 'User',
     fromPhoto: fromPhoto || '',
-    toUid,
+    toUid: cleanTo,
     status: 'pending',
     createdAt: new Date().toISOString(),
   });
@@ -226,15 +278,19 @@ export async function cancelFriendRequest({
   toUid: string;
   requestId?: string;
 }): Promise<void> {
+  const cleanCurrent = cleanUid(currentUid);
+  const cleanTo = cleanUid(toUid);
+  if (!cleanCurrent || !cleanTo) return;
+
   const sentSnap = await getDocs(
     query(
       collection(db, 'friend_requests'),
-      where('fromUid', '==', currentUid),
-      where('toUid', '==', toUid)
+      where('fromUid', '==', cleanCurrent),
+      where('toUid', '==', cleanTo)
     )
   );
   const idsToDelete = new Set<string>();
-  if (requestId) idsToDelete.add(requestId);
+  if (requestId) idsToDelete.add(requestId.trim());
   sentSnap.docs.forEach((d) => idsToDelete.add(d.id));
 
   await Promise.all(
@@ -251,48 +307,99 @@ export async function acceptFriendRequest({
   fromUid: string;
   requestId?: string;
 }): Promise<{ friendshipId: string; chatId: string }> {
-  const now = new Date().toISOString();
-  const pair = sortedPair(currentUid, fromUid);
-
-  const fQuery = query(collection(db, 'friendships'), where('uids', 'array-contains', currentUid));
-  const fSnap = await getDocs(fQuery);
-  const existingFriendship = fSnap.docs.find((d) => (d.data().uids || []).includes(fromUid));
-
-  let friendshipId = existingFriendship?.id;
-  if (!friendshipId) {
-    friendshipId = getFriendshipDocId(currentUid, fromUid);
-    await setDoc(doc(db, 'friendships', friendshipId), {
-      uids: pair,
-      createdAt: now,
-    });
+  const cleanCurrent = cleanUid(currentUid);
+  const cleanFrom = cleanUid(fromUid);
+  if (!cleanCurrent || !cleanFrom || cleanCurrent === cleanFrom) {
+    throw new Error('Invalid friend request user ID.');
   }
 
-  const { id: chatId } = await getOrCreateDmChat(currentUid, fromUid, 'Friendship established');
+  const now = new Date().toISOString();
+  const pair = sortedPair(cleanCurrent, cleanFrom);
+  const detFriendshipId = getFriendshipDocId(cleanCurrent, cleanFrom);
+  const detFriendshipRef = doc(db, 'friendships', detFriendshipId);
+
+  let friendshipId: string | undefined;
+  const detFriendshipSnap = await getDocServerFirst(detFriendshipRef).catch(() => null);
+  if (detFriendshipSnap && detFriendshipSnap.exists()) {
+    friendshipId = detFriendshipSnap.id;
+  } else {
+    const fQuery = query(collection(db, 'friendships'), where('uids', 'array-contains', cleanCurrent));
+    const fSnap = await getDocs(fQuery).catch(() => null);
+    const existingFriendship = fSnap?.docs.find((d) => (d.data().uids || []).includes(cleanFrom));
+    friendshipId = existingFriendship?.id;
+  }
+
+  if (!friendshipId) {
+    friendshipId = detFriendshipId;
+    try {
+      await setDoc(detFriendshipRef, {
+        uids: pair,
+        createdAt: now,
+      });
+    } catch (err) {
+      const retrySnap = await getDocServerFirst(detFriendshipRef).catch(() => null);
+      if (!retrySnap || !retrySnap.exists()) {
+        throw err;
+      }
+    }
+  }
+
+  let chatId = getDmChatDocId(cleanCurrent, cleanFrom);
+  try {
+    const dmRes = await getOrCreateDmChat(cleanCurrent, cleanFrom, 'Friendship established');
+    chatId = dmRes.id;
+  } catch (dmErr) {
+    console.warn('DM creation failed after establishing friendship, retrying lookup:', dmErr);
+    const fallbackSnap = await getDocServerFirst(doc(db, 'chats', chatId)).catch(() => null);
+    if (!fallbackSnap || !fallbackSnap.exists()) {
+      chatId = '';
+    }
+  }
 
   const [inboundSnap, outboundSnap] = await Promise.all([
     getDocs(
       query(
         collection(db, 'friend_requests'),
-        where('fromUid', '==', fromUid),
-        where('toUid', '==', currentUid)
+        where('fromUid', '==', cleanFrom),
+        where('toUid', '==', cleanCurrent)
       )
-    ),
+    ).catch(() => null),
     getDocs(
       query(
         collection(db, 'friend_requests'),
-        where('fromUid', '==', currentUid),
-        where('toUid', '==', fromUid)
+        where('fromUid', '==', cleanCurrent),
+        where('toUid', '==', cleanFrom)
       )
-    ),
+    ).catch(() => null),
   ]);
 
-  const idsToDelete = new Set<string>();
-  if (requestId) idsToDelete.add(requestId);
-  inboundSnap.docs.forEach((d) => idsToDelete.add(d.id));
-  outboundSnap.docs.forEach((d) => idsToDelete.add(d.id));
+  const inboundIds = new Set<string>();
+  const allIdsToDelete = new Set<string>();
+  const cleanReqId = requestId?.trim();
+  if (cleanReqId) {
+    inboundIds.add(cleanReqId);
+    allIdsToDelete.add(cleanReqId);
+  }
+  const detReqId = getFriendRequestDocId(cleanCurrent, cleanFrom);
+  allIdsToDelete.add(detReqId);
+
+  inboundSnap?.docs.forEach((d) => {
+    inboundIds.add(d.id);
+    allIdsToDelete.add(d.id);
+  });
+  outboundSnap?.docs.forEach((d) => allIdsToDelete.add(d.id));
 
   await Promise.all(
-    Array.from(idsToDelete).map((id) => deleteDoc(doc(db, 'friend_requests', id)).catch(() => {}))
+    Array.from(allIdsToDelete).map(async (id) => {
+      const ref = doc(db, 'friend_requests', id);
+      try {
+        await deleteDoc(ref);
+      } catch {
+        if (inboundIds.has(id) || id === detReqId) {
+          await updateDoc(ref, { status: 'accepted' }).catch(() => {});
+        }
+      }
+    })
   );
 
   return { friendshipId, chatId };
@@ -307,18 +414,30 @@ export async function rejectFriendRequest({
   fromUid: string;
   requestId?: string;
 }): Promise<void> {
+  const cleanCurrent = cleanUid(currentUid);
+  const cleanFrom = cleanUid(fromUid);
+  if (!cleanCurrent || !cleanFrom) return;
+
   const inboundSnap = await getDocs(
     query(
       collection(db, 'friend_requests'),
-      where('fromUid', '==', fromUid),
-      where('toUid', '==', currentUid)
+      where('fromUid', '==', cleanFrom),
+      where('toUid', '==', cleanCurrent)
     )
-  );
+  ).catch(() => null);
+
   const idsToDelete = new Set<string>();
-  if (requestId) idsToDelete.add(requestId);
-  inboundSnap.docs.forEach((d) => idsToDelete.add(d.id));
+  if (requestId?.trim()) idsToDelete.add(requestId.trim());
+  inboundSnap?.docs.forEach((d) => idsToDelete.add(d.id));
 
   await Promise.all(
-    Array.from(idsToDelete).map((id) => deleteDoc(doc(db, 'friend_requests', id)).catch(() => {}))
+    Array.from(idsToDelete).map(async (id) => {
+      const ref = doc(db, 'friend_requests', id);
+      try {
+        await deleteDoc(ref);
+      } catch {
+        await updateDoc(ref, { status: 'declined' }).catch(() => {});
+      }
+    })
   );
 }

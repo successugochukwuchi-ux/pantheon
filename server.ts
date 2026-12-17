@@ -13,7 +13,7 @@ import { takanoStore } from "./server/takanoStore.js";
 import { collection, doc, getDoc, getDocs, query, where } from "firebase/firestore";
 import { serverDb, ensureServerFirestoreAuth } from "./server/firebaseServer.js";
 import { mountMcpRoutes, resolveRequestOriginRestriction } from "./server/mcpHttp.js";
-import { mountAdminProxyRoutes } from "./server/adminReadProxy.js";
+import { mountAdminProxyRoutes, adminReadProxy } from "./server/adminReadProxy.js";
 import { resolveUserContextFromFirebaseIdToken, AuthenticatedUserContext } from "./server/mcpStore.js";
 import { resolveHermesConfigCached } from "./server/hermesNoteHealer.js";
 
@@ -195,6 +195,34 @@ async function startServer() {
 
   // Mount Level 4/5 Scoped Admin Read-Proxy + Realtime SSE Hub
   mountAdminProxyRoutes(app, resolveRequestOriginRestriction);
+
+  // Compressed, authenticated mobile academic delta sync (near-0 Firestore reads & low Render RAM)
+  app.get("/api/mobile/academic-sync", compression(), async (req, res) => {
+    try {
+      const userCtx = await requireAuthenticatedUser(req);
+      const sinceMs = Math.max(0, Number(req.query.since || 0) || 0);
+      const atParam = String(req.query.at || req.query.At || userCtx.campus || "futo").trim();
+      const semesterParam = String(req.query.semester || "").trim();
+      const courseIdsRaw = String(req.query.courseIds || "").trim();
+      const courseIds = courseIdsRaw
+        ? courseIdsRaw.split(",").map((s) => s.trim()).filter(Boolean)
+        : undefined;
+
+      const delta = await adminReadProxy.getMobileAcademicDelta({
+        sinceMs,
+        at: atParam,
+        semester: semesterParam || undefined,
+        courseIds,
+      });
+
+      return res.json({ success: true, ...delta });
+    } catch (err: any) {
+      return res.status(err?.statusCode || 500).json({
+        success: false,
+        error: err?.message || "Failed to sync academic updates.",
+      });
+    }
+  });
 
   // Pre-signup minimal referral code resolver (returns only UID, never PII)
   app.get("/api/referrals/resolve", async (req, res) => {

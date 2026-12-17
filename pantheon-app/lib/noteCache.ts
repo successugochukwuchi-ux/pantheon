@@ -227,3 +227,19 @@ export function clearAllCourseCaches(): void {
   notesByCourseMemoryCache.clear();
   noteByIdMemoryCache.clear();
 }
+
+export async function clearAllCourseCachesAsync(): Promise<void> {
+  clearAllCourseCaches();
+  try {
+    const keys = await AsyncStorage.getAllKeys();
+    const toRemove = keys.filter(
+      (k) =>
+        k.startsWith('colearn_courses_cache_') ||
+        k.startsWith('colearn_course_notes_') ||
+        k.startsWith('colearn_note_item_')
+    );
+    if (toRemove.length > 0) {
+      await AsyncStorage.multiRemove(toRemove);
+    }
+  } catch {}
+}

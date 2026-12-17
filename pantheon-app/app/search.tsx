@@ -20,6 +20,7 @@ import { collection, query, limit, getDocs } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
+import { getInitialStudentDirectory, searchUsers, SearchableUser } from '../lib/userSearch';
 
 const StudentDirectoryCard = React.memo(function StudentDirectoryCard({
   item,
@@ -67,78 +68,84 @@ export default function SearchResultsScreen() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   const [search, setSearch] = useState('');
-  const [results, setResults] = useState<any[]>([]);
+  const [directory, setDirectory] = useState<SearchableUser[]>([]);
+  const [results, setResults] = useState<SearchableUser[]>([]);
   const [searching, setSearching] = useState(false);
 
-  const cachedUsersRef = useRef<{ at: string; list: any[] }>({ at: '', list: [] });
-  const myAt = (profile?.At || '').toLowerCase();
+  const searchSeqRef = useRef(0);
+  const myAt = (profile?.At || '').toLowerCase().trim();
+  const excludeSelf = useMemo(
+    () => (profile?.uid ? new Set<string>([profile.uid]) : undefined),
+    [profile?.uid]
+  );
 
-  // Load some students in directory originally
+  // Load initial student directory (uses 3-min cached user pool up to 1000 accounts)
   useEffect(() => {
     let cancelled = false;
     async function loadInitialDirectory() {
-      if (cachedUsersRef.current.at === myAt && cachedUsersRef.current.list.length > 0) {
-        setResults(cachedUsersRef.current.list.filter(u => u.id !== profile?.uid));
-        return;
-      }
       setSearching(true);
       try {
-        const snapshot = await getDocs(query(collection(db, 'users'), limit(50)));
-        const list = snapshot.docs
-          .map(doc => ({ id: doc.id, ...doc.data() } as any))
-          .filter(u => u.id !== profile?.uid && (!myAt || !u.At || String(u.At).toLowerCase() === myAt));
-        cachedUsersRef.current = { at: myAt, list };
-        if (!cancelled) setResults(list);
+        const list = await getInitialStudentDirectory({
+          campus: myAt,
+          excludeUids: excludeSelf,
+          limitCount: 60,
+        });
+        if (!cancelled) {
+          setDirectory(list);
+          if (!search.trim()) {
+            setResults(list);
+          }
+        }
       } catch (err) {
-        console.error("Error loading directory users:", err);
+        console.error('Error loading directory users:', err);
       } finally {
         if (!cancelled) setSearching(false);
       }
     }
     loadInitialDirectory();
-    return () => { cancelled = true; };
-  }, [profile?.uid, myAt]);
+    return () => {
+      cancelled = true;
+    };
+  }, [myAt, excludeSelf]);
 
-  // Perform dynamic search on text input changes
+  // Perform multi-query prefix + fuzzy search across all users on input changes
   useEffect(() => {
-    if (search.trim().length === 0) {
-      setResults(cachedUsersRef.current.list);
+    const trimmed = search.trim();
+    if (!trimmed) {
+      searchSeqRef.current += 1;
+      setResults(directory);
+      setSearching(false);
       return;
     }
+
     let cancelled = false;
+    const reqSeq = ++searchSeqRef.current;
+    setSearching(true);
+
     const delayDebounceFn = setTimeout(async () => {
       try {
-        let list = cachedUsersRef.current.list;
-        if (list.length === 0 || cachedUsersRef.current.at !== myAt) {
-          if (!cancelled) setSearching(true);
-          const snapshot = await getDocs(query(collection(db, 'users'), limit(50)));
-          list = snapshot.docs
-            .map(doc => ({ id: doc.id, ...doc.data() } as any))
-            .filter(u => u.id !== profile?.uid && (!myAt || !u.At || String(u.At).toLowerCase() === myAt));
-          cachedUsersRef.current = { at: myAt, list };
-        }
-
-        const lowerQuery = search.toLowerCase().trim();
-        const filtered = list.filter(user => {
-          const uName = (user.username || user.name || '').toLowerCase();
-          const uDept = (user.department || '').toLowerCase();
-          const uId = (user.studentId || '').toLowerCase();
-          return uName.includes(lowerQuery) || uDept.includes(lowerQuery) || uId.includes(lowerQuery);
+        const matched = await searchUsers(trimmed, {
+          campus: myAt,
+          excludeUids: excludeSelf,
+          maxResults: 40,
         });
-
-        if (!cancelled) setResults(filtered);
+        if (!cancelled && reqSeq === searchSeqRef.current) {
+          setResults(matched);
+        }
       } catch (err) {
-        console.error("Fuzzy searching failed:", err);
+        console.error('Student search failed:', err);
       } finally {
-        if (!cancelled) setSearching(false);
+        if (!cancelled && reqSeq === searchSeqRef.current) {
+          setSearching(false);
+        }
       }
-    }, 150);
+    }, 180);
 
     return () => {
       cancelled = true;
       clearTimeout(delayDebounceFn);
     };
-  }, [search, profile?.uid, myAt]);
+  }, [search, directory, myAt, excludeSelf]);
 
   const handleViewProfile = useCallback((student: any) => {
     router.push({

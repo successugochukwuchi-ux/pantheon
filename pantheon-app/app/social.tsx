@@ -214,7 +214,7 @@ export default function SocialHubScreen() {
 
       const resolvedFriends = await Promise.all(
         friendUids.map(async (otherUid) => {
-          const uData = await getOrFetchUserProfile(otherUid);
+          const uData = await getOrFetchUserProfile(otherUid).catch(() => null);
           const primaryDm = pickPrimaryDmChat(dmMap.get(otherUid) || []);
           return {
             chatId: primaryDm?.id || '',
@@ -246,7 +246,7 @@ export default function SocialHubScreen() {
       latestCache.groups = list;
       setGroupsList(list);
       persistCache();
-    });
+    }, (err) => console.warn('Groups listener error:', err));
 
     // Live friendships observer
     const qFriendships = query(
@@ -258,7 +258,7 @@ export default function SocialHubScreen() {
       liveLoaded = true;
       latestFriendships = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
       syncFriendsList();
-    });
+    }, (err) => console.warn('Friendships listener error:', err));
 
     // Live DM rooms observer (used only to attach primary chatId)
     const qDMs = query(
@@ -271,7 +271,7 @@ export default function SocialHubScreen() {
       liveLoaded = true;
       latestDmRooms = snapshot.docs.map(d => ({ id: d.id, ...d.data() as any }));
       syncFriendsList();
-    });
+    }, (err) => console.warn('DMs listener error:', err));
 
     // Live pending friend request observer (deduplicated by sender)
     const qRequests = query(
@@ -294,7 +294,7 @@ export default function SocialHubScreen() {
       latestCache.requests = list;
       setRequestsList(list);
       persistCache();
-    });
+    }, (err) => console.warn('Friend requests listener error:', err));
 
     return () => {
       cancelled = true;
@@ -307,38 +307,52 @@ export default function SocialHubScreen() {
 
   // 2. Request Actions
   const handleAcceptRequest = useCallback(async (request: any) => {
-    if (!profile || processingReqRef.current.has(request.id)) return;
-    processingReqRef.current.add(request.id);
+    const reqKey = request?.id || request?.fromUid;
+    if (!profile || !reqKey || processingReqRef.current.has(reqKey)) return;
+    if (!request?.fromUid) {
+      Alert.alert('Error', 'This friend request is missing sender details.');
+      return;
+    }
+
+    processingReqRef.current.add(reqKey);
     try {
       await acceptFriendRequest({
         currentUid: profile.uid,
-        fromUid: request.fromUid,
+        fromUid: String(request.fromUid).trim(),
         requestId: request.id,
       });
 
+      setRequestsList((prev) =>
+        prev.filter((r) => r.id !== request.id && r.fromUid !== request.fromUid)
+      );
       Alert.alert('Request Accepted', `You are now friends with ${request.fromName || 'Student'}!`);
-    } catch (e) {
-      console.error(e);
-      Alert.alert('Error', 'Failed to approve request.');
+    } catch (e: any) {
+      console.error('Accept friend request error:', e);
+      Alert.alert('Error', e?.message || 'Failed to approve request. Please try again.');
     } finally {
-      processingReqRef.current.delete(request.id);
+      processingReqRef.current.delete(reqKey);
     }
   }, [profile]);
 
   const handleDeclineRequest = useCallback(async (request: any) => {
-    if (!profile || processingReqRef.current.has(request.id)) return;
-    processingReqRef.current.add(request.id);
+    const reqKey = request?.id || request?.fromUid;
+    if (!profile || !reqKey || processingReqRef.current.has(reqKey)) return;
+    processingReqRef.current.add(reqKey);
     try {
       await rejectFriendRequest({
         currentUid: profile.uid,
-        fromUid: request.fromUid,
+        fromUid: String(request.fromUid || '').trim(),
         requestId: request.id,
       });
+      setRequestsList((prev) =>
+        prev.filter((r) => r.id !== request.id && r.fromUid !== request.fromUid)
+      );
       Alert.alert('Declined', 'Friend request has been ignored.');
-    } catch (e) {
-      console.error(e);
+    } catch (e: any) {
+      console.error('Decline friend request error:', e);
+      Alert.alert('Error', e?.message || 'Failed to decline request.');
     } finally {
-      processingReqRef.current.delete(request.id);
+      processingReqRef.current.delete(reqKey);
     }
   }, [profile]);
 

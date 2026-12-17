@@ -3,6 +3,7 @@ import {
   collection, 
   addDoc, 
   setDoc, 
+  updateDoc,
   doc, 
   deleteDoc, 
   onSnapshot,
@@ -258,6 +259,19 @@ export default function AdminDiscipline() {
     }
   };
 
+  const triggerAcademicUpdateStamp = async () => {
+    try {
+      await updateDoc(doc(db, 'system', 'config'), {
+        lastAcademicUpdate: Date.now()
+      });
+      if (user) {
+        void notifyProxiedMutation(user, [{ key: 'system:config', op: 'invalidate' }]);
+      }
+    } catch {
+      // Non-blocking fallback
+    }
+  };
+
   const handleCreateDiscipline = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newDisciplineName.trim()) {
@@ -281,6 +295,7 @@ export default function AdminDiscipline() {
       if (user) {
         void notifyProxiedMutation(user, [{ key: 'disciplines', op: 'upsert', docId: docRef.id, docData: newPayload }]);
       }
+      void triggerAcademicUpdateStamp();
       toast.success('Discipline created successfully');
       setNewDisciplineName('');
       setSelectedDepts([]);
@@ -302,6 +317,7 @@ export default function AdminDiscipline() {
     try {
       await deleteDoc(doc(db, 'disciplines', id));
       if (user) void notifyProxiedMutation(user, [{ key: 'disciplines', op: 'remove', docId: id }]);
+      void triggerAcademicUpdateStamp();
       toast.success('Discipline deleted successfully');
     } catch (err: any) {
       toast.error('Failed to delete discipline: ' + err.message);
@@ -333,6 +349,7 @@ export default function AdminDiscipline() {
       if (user) {
         void notifyProxiedMutation(user, [{ key: 'disciplines', op: 'upsert', docId: selectedDisciplineForDepts.id, docData: updatedDisc }]);
       }
+      void triggerAcademicUpdateStamp();
 
       // Update local state for open dialog
       setSelectedDisciplineForDepts(updatedDisc);
@@ -367,6 +384,7 @@ export default function AdminDiscipline() {
       if (user) {
         void notifyProxiedMutation(user, [{ key: 'disciplines', op: 'upsert', docId: discipline.id, docData: updatedDisc }]);
       }
+      void triggerAcademicUpdateStamp();
       
       // Update local state for active dialog
       setSelectedDiscipline(updatedDisc);

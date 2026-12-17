@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -15,10 +15,11 @@ import { useRouter, useLocalSearchParams } from 'expo-router';
 import { BottomNav } from '../components/BottomNav';
 import { KeyboardSafeContainer, useKeyboardHeight } from '../components/KeyboardSafeWrapper';
 import { F } from '../components/Theme';
-import { collection, query, limit, getDocs, addDoc, where, doc, getDoc, updateDoc, arrayUnion } from 'firebase/firestore';
+import { collection, addDoc, doc, getDoc, updateDoc, arrayUnion } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
+import { getInitialStudentDirectory, searchUsers } from '../lib/userSearch';
 
 // ── Icons ────────────────────────────────────────────────────────────────────
 
@@ -124,58 +125,97 @@ export default function AddMembersScreen() {
 
   const [selected, setSelected] = useState<Student[]>([]);
   const [search, setSearch] = useState('');
-  const [students, setStudents] = useState<Student[]>([]);
+  const [directoryStudents, setDirectoryStudents] = useState<Student[]>([]);
+  const [displayedStudents, setDisplayedStudents] = useState<Student[]>([]);
+  const [existingUids, setExistingUids] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
+  const searchSeqRef = useRef(0);
+  const userUniversity = (profile?.At || 'futo').toLowerCase().trim();
   const selectedIds = useMemo(() => new Set(selected.map(f => f.id)), [selected]);
 
-  // Load students directory from Firestore (scoped by university At if defined)
+  // Load students directory from pooled/indexed Firestore helper (scoped case-insensitively by At)
   useEffect(() => {
+    let cancelled = false;
     async function loadDirectory() {
       if (!profile) return;
       setLoading(true);
       try {
-        let existingUids = new Set<string>([profile.uid]);
+        const excluded = new Set<string>([profile.uid]);
         if (existingChatId) {
           const chatSnap = await getDoc(doc(db, 'chats', String(existingChatId)));
           if (chatSnap.exists()) {
             const uids = chatSnap.data().uids || [];
             if (Array.isArray(uids)) {
-              uids.forEach((uid: string) => existingUids.add(uid));
+              uids.forEach((uid: string) => excluded.add(uid));
             }
           }
         }
-        const userUniversity = profile.At || 'futo';
-        const qUsers = query(
-          collection(db, 'users'),
-          where('At', '==', userUniversity),
-          limit(50)
-        );
-        const snapshot = await getDocs(qUsers);
-        const list = snapshot.docs
-          .map(doc => ({ id: doc.id, ...doc.data() as Omit<Student, 'id'> }))
-          .filter(u => !existingUids.has(u.id));
-        setStudents(list);
+        const list = (await getInitialStudentDirectory({
+          campus: userUniversity,
+          excludeUids: excluded,
+          limitCount: 60,
+        })) as Student[];
+        if (!cancelled) {
+          setExistingUids(excluded);
+          setDirectoryStudents(list);
+          if (!search.trim()) {
+            setDisplayedStudents(list);
+          }
+        }
       } catch (err) {
-        console.error("Error loading directory for groups:", err);
+        console.error('Error loading directory for groups:', err);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     }
     loadDirectory();
-  }, [profile, existingChatId]);
+    return () => {
+      cancelled = true;
+    };
+  }, [profile, existingChatId, userUniversity]);
 
-  // Handle fuzzy search
-  const displayedStudents = useMemo(() => {
-    const q = search.toLowerCase().trim();
-    if (!q) return students;
-    return students.filter(student => {
-      const sName = (student.username || '').toLowerCase();
-      const sDept = (student.department || '').toLowerCase();
-      return sName.includes(q) || sDept.includes(q);
-    });
-  }, [students, search]);
+  // Multi-query + fuzzy peer search across campus users
+  useEffect(() => {
+    const trimmed = search.trim();
+    if (!trimmed) {
+      searchSeqRef.current += 1;
+      setDisplayedStudents(directoryStudents);
+      setLoading(false);
+      return;
+    }
+    if (!profile) return;
+
+    let cancelled = false;
+    const reqSeq = ++searchSeqRef.current;
+    setLoading(true);
+
+    const timer = setTimeout(async () => {
+      try {
+        const excluded = existingUids.size > 0 ? existingUids : new Set<string>([profile.uid]);
+        const matched = (await searchUsers(trimmed, {
+          campus: userUniversity,
+          excludeUids: excluded,
+          maxResults: 40,
+        })) as Student[];
+        if (!cancelled && reqSeq === searchSeqRef.current) {
+          setDisplayedStudents(matched);
+        }
+      } catch (err) {
+        console.error('Error searching peers for group:', err);
+      } finally {
+        if (!cancelled && reqSeq === searchSeqRef.current) {
+          setLoading(false);
+        }
+      }
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [search, directoryStudents, profile, existingUids, userUniversity]);
 
   const toggleFriend = useCallback((student: Student) => {
     setSelected(prev => {

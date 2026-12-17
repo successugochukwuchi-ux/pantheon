@@ -220,7 +220,18 @@ const COLLECTION_TTL_MS: Record<ProxyCollectionKey, number> = {
 
 const SYSTEM_DOC_TTL_MS = 5 * 60_000;
 const LISTENER_IDLE_CLEANUP_MS = 45 * 60_000;
+const HEAVY_LISTENER_IDLE_CLEANUP_MS = 8 * 60_000;
+const MOBILE_SYNC_SHORT_TTL_MS = 2 * 60_000;
+const RENDER_RSS_SOFT_LIMIT_BYTES = 310 * 1024 * 1024;
 const PROFILE_AUTH_CACHE_TTL_MS = 5 * 60_000;
+
+const HEAVY_WATCHER_KEYS = new Set<ServerWatcherKey>([
+  'notes',
+  'questions',
+  'questionSheets',
+  'mcp_proposals',
+  'users',
+]);
 
 interface SseSubscriber {
   id: string;
@@ -420,13 +431,49 @@ class AdminReadProxyEngine {
     for (const [k, entry] of this.singleDocCache.entries()) {
       if (entry.expiresAt < now) this.singleDocCache.delete(k);
     }
+    for (const [k, entry] of this.subcollectionCache.entries()) {
+      if (entry.expiresAt < now) this.subcollectionCache.delete(k);
+    }
+    for (const [slotKey, entry] of this.fallbackCache.entries()) {
+      if (entry.expiresAt < now) this.fallbackCache.delete(slotKey);
+    }
     if (this.sseClients.size === 0) {
       for (const [key, watcher] of this.liveWatchers.entries()) {
-        if (now - watcher.lastAccessedAt > LISTENER_IDLE_CLEANUP_MS) {
+        const idleLimit = HEAVY_WATCHER_KEYS.has(key)
+          ? HEAVY_LISTENER_IDLE_CLEANUP_MS
+          : LISTENER_IDLE_CLEANUP_MS;
+        if (now - watcher.lastAccessedAt > idleLimit) {
           try {
             watcher.unsubscribe();
           } catch {}
           this.liveWatchers.delete(key);
+        }
+      }
+    }
+
+    // Protect Render 512MB RAM tier from spinning down / OOMing under heavy snapshot retention
+    const rss = typeof process !== 'undefined' && process.memoryUsage ? process.memoryUsage().rss : 0;
+    if (rss > RENDER_RSS_SOFT_LIMIT_BYTES) {
+      this.subcollectionCache.clear();
+      this.questionsBySheetIndex.clear();
+      this.questionsIndexDirty = true;
+      for (const slotKey of Array.from(this.fallbackCache.keys())) {
+        const resourceKey = slotKey.split('::')[0] as ServerWatcherKey;
+        if (HEAVY_WATCHER_KEYS.has(resourceKey) || slotKey.startsWith('mobile_sync::')) {
+          this.fallbackCache.delete(slotKey);
+        }
+      }
+      if (this.sseClients.size === 0) {
+        for (const key of Array.from(this.liveWatchers.keys())) {
+          if (HEAVY_WATCHER_KEYS.has(key)) {
+            const watcher = this.liveWatchers.get(key);
+            if (watcher) {
+              try {
+                watcher.unsubscribe();
+              } catch {}
+              this.liveWatchers.delete(key);
+            }
+          }
         }
       }
     }
@@ -2085,6 +2132,21 @@ class AdminReadProxyEngine {
   }): Promise<void> {
     this.metrics.mutationsPatched += 1;
 
+    if (
+      input.key === 'courses' ||
+      input.key === 'notes' ||
+      input.key === 'questionSheets' ||
+      input.key === 'questions' ||
+      input.key === 'disciplines' ||
+      input.key === 'system:config'
+    ) {
+      for (const slotKey of Array.from(this.fallbackCache.keys())) {
+        if (slotKey.startsWith('mobile_sync::')) {
+          this.fallbackCache.delete(slotKey);
+        }
+      }
+    }
+
     if (input.videoQuestionsNoteId) {
       this.subcollectionCache.delete(`videoQuestions:${input.videoQuestionsNoteId}`);
     }
@@ -2288,6 +2350,406 @@ class AdminReadProxyEngine {
     };
     req.on('close', cleanup);
     res.on('close', cleanup);
+  }
+
+  // =========================================================================
+  // Lightweight, RAM-Safe Mobile Academic Delta Sync
+  // =========================================================================
+
+  private async getSystemConfigForMobile(): Promise<StoredDoc | null> {
+    const watcher = this.liveWatchers.get('system:config');
+    if (watcher?.ready) {
+      watcher.lastAccessedAt = Date.now();
+      return watcher.systemDoc;
+    }
+
+    const slotKey = 'system:config::ALL';
+    const now = Date.now();
+    const cached = this.fallbackCache.get(slotKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.systemDoc ?? null;
+    }
+
+    return this.coalesce(`mobile:sysconfig`, async () => {
+      let result: StoredDoc | null = null;
+      const adminDb = getAdminFirestore();
+      if (adminDb) {
+        try {
+          const snap = await adminDb.collection('system').doc('config').get();
+          this.metrics.firestoreLiveReads += 1;
+          if (snap.exists) {
+            result = serializeAdminDocData({ id: snap.id, ...snap.data() }) as StoredDoc;
+          }
+        } catch (err: any) {
+          if (isCredentialOrIamError(err)) {
+            markAdminFirestoreError(err);
+          }
+        }
+      }
+      if (!result) {
+        await ensureServerFirestoreAuth();
+        const snap = await getDoc(doc(serverDb, 'system', 'config'));
+        this.metrics.firestoreLiveReads += 1;
+        if (snap.exists()) {
+          result = { id: snap.id, ...(snap.data() as Record<string, any>) } as StoredDoc;
+        }
+      }
+      const tNow = Date.now();
+      this.fallbackCache.set(slotKey, {
+        scopeKey: 'ALL',
+        items: [],
+        systemDoc: result,
+        fetchedAt: tNow,
+        expiresAt: tNow + SYSTEM_DOC_TTL_MS,
+      });
+      return result;
+    });
+  }
+
+  private async getLightweightCatalogForMobile(
+    key: 'courses' | 'disciplines'
+  ): Promise<StoredDoc[]> {
+    const watcher = this.liveWatchers.get(key);
+    if (watcher?.ready) {
+      watcher.lastAccessedAt = Date.now();
+      return Array.from(watcher.docsMap.values());
+    }
+
+    const slotKey = `${key}::ALL`;
+    const now = Date.now();
+    const cached = this.fallbackCache.get(slotKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.items;
+    }
+
+    return this.coalesce(`fallback:${slotKey}`, async () => {
+      let items: StoredDoc[] = [];
+      const adminDb = getAdminFirestore();
+      if (adminDb) {
+        try {
+          const snap = await adminDb.collection(key).get();
+          items = snap.docs.map((d) => serializeAdminDocData({ id: d.id, ...d.data() }) as StoredDoc);
+          this.metrics.firestoreLiveReads += Math.max(1, items.length);
+        } catch (err: any) {
+          if (isCredentialOrIamError(err)) {
+            markAdminFirestoreError(err);
+          }
+        }
+      }
+      if (items.length === 0) {
+        items = await this.fetchCollectionViaServerDb(key);
+      }
+      const tNow = Date.now();
+      this.fallbackCache.set(slotKey, {
+        scopeKey: 'ALL',
+        items,
+        fetchedAt: tNow,
+        expiresAt: tNow + COLLECTION_TTL_MS[key],
+      });
+      return items;
+    });
+  }
+
+  private parseDocUpdatedMs(docObj: StoredDoc): number {
+    if (typeof docObj.updatedAtMs === 'number' && Number.isFinite(docObj.updatedAtMs)) {
+      return docObj.updatedAtMs;
+    }
+    const raw = docObj.updatedAt || docObj.createdAt;
+    if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+    if (typeof raw === 'string' && raw) {
+      const parsed = Date.parse(raw);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return 0;
+  }
+
+  async getMobileAcademicDelta(input: {
+    sinceMs?: number;
+    at?: string;
+    semester?: string;
+    courseIds?: string[];
+  }): Promise<{
+    upToDate: boolean;
+    version: number;
+    courses?: StoredDoc[];
+    disciplines?: StoredDoc[];
+    deltaNotes?: StoredDoc[];
+    deltaSheets?: StoredDoc[];
+    legacyQuestionsBySheet?: Record<string, StoredDoc[]>;
+    activeNoteIdsByCourse?: Record<string, string[]>;
+    activeSheetIdsByCourse?: Record<string, string[]>;
+  }> {
+    const sysCfg = await this.getSystemConfigForMobile();
+    const version = Number(sysCfg?.lastAcademicUpdate || 0);
+    const sinceMs = Math.max(0, Number(input.sinceMs || 0));
+
+    if (sinceMs > 0 && version > 0 && sinceMs >= version) {
+      return { upToDate: true, version };
+    }
+
+    const targetAt = normalizeCampus(input.at || 'futo');
+    const targetSemester = String(input.semester || sysCfg?.currentSemester || '1st').trim() || '1st';
+    const normSemester = (s: string) => {
+      const v = String(s || '').toLowerCase().trim();
+      if (v.includes('2') || v.includes('second') || v.includes('rain')) return '2nd';
+      return '1st';
+    };
+    const activeSemNorm = normSemester(targetSemester);
+
+    const [allCourses, allDisciplines] = await Promise.all([
+      this.getLightweightCatalogForMobile('courses'),
+      this.getLightweightCatalogForMobile('disciplines'),
+    ]);
+
+    const scopedCourses = allCourses.filter((c) => {
+      const cAt = normalizeCampus(c.At || 'futo');
+      const cSem = normSemester(c.semester || '1st');
+      return cAt === targetAt && cSem === activeSemNorm;
+    });
+
+    const requestedCourseSet =
+      Array.isArray(input.courseIds) && input.courseIds.length > 0
+        ? new Set(input.courseIds.map((id) => String(id).trim()).filter(Boolean))
+        : null;
+
+    const activeCourseIds = scopedCourses
+      .filter((c) => !(c.disabled === 1 || c.disabled === true))
+      .map((c) => c.id)
+      .filter((id) => !requestedCourseSet || requestedCourseSet.has(id));
+
+    if (activeCourseIds.length === 0) {
+      return {
+        upToDate: false,
+        version,
+        courses: scopedCourses,
+        disciplines: allDisciplines,
+        deltaNotes: [],
+        deltaSheets: [],
+        legacyQuestionsBySheet: {},
+        activeNoteIdsByCourse: {},
+        activeSheetIdsByCourse: {},
+      };
+    }
+
+    const activeCourseIdSet = new Set(activeCourseIds);
+
+    // Try already-warm RAM caches first (0 Firestore reads)
+    const liveNotes = this.liveWatchers.get('notes');
+    const liveSheets = this.liveWatchers.get('questionSheets');
+    const liveQuestions = this.liveWatchers.get('questions');
+    const now = Date.now();
+    const notesAllCache = this.fallbackCache.get('notes::ALL');
+    const sheetsAllCache = this.fallbackCache.get('questionSheets::ALL');
+
+    let scopedNotes: StoredDoc[] | null = null;
+    let scopedSheets: StoredDoc[] | null = null;
+
+    if (liveNotes?.ready) {
+      liveNotes.lastAccessedAt = now;
+      scopedNotes = Array.from(liveNotes.docsMap.values()).filter((n) =>
+        activeCourseIdSet.has(String(n.courseId || ''))
+      );
+    } else if (notesAllCache && notesAllCache.expiresAt > now) {
+      scopedNotes = notesAllCache.items.filter((n) =>
+        activeCourseIdSet.has(String(n.courseId || ''))
+      );
+    }
+
+    if (liveSheets?.ready) {
+      liveSheets.lastAccessedAt = now;
+      scopedSheets = Array.from(liveSheets.docsMap.values()).filter((s) =>
+        activeCourseIdSet.has(String(s.courseId || ''))
+      );
+    } else if (sheetsAllCache && sheetsAllCache.expiresAt > now) {
+      scopedSheets = sheetsAllCache.items.filter((s) =>
+        activeCourseIdSet.has(String(s.courseId || ''))
+      );
+    }
+
+    // If not already warm in Admin cache, use a short-lived (2 min) campus+semester slot
+    // so concurrent mobile syncs share 1 query without pinning all campuses permanently in RAM.
+    const mobileSlotKey = `mobile_sync::${targetAt}::${activeSemNorm}`;
+    const existingMobileSlot = this.fallbackCache.get(mobileSlotKey);
+
+    if ((!scopedNotes || !scopedSheets) && existingMobileSlot && existingMobileSlot.expiresAt > now) {
+      const slotMeta = existingMobileSlot.systemDoc as any;
+      if (slotMeta && (!version || slotMeta.version >= version)) {
+        if (!scopedNotes && Array.isArray(slotMeta.notes)) {
+          scopedNotes = (slotMeta.notes as StoredDoc[]).filter((n) =>
+            activeCourseIdSet.has(String(n.courseId || ''))
+          );
+        }
+        if (!scopedSheets && Array.isArray(slotMeta.sheets)) {
+          scopedSheets = (slotMeta.sheets as StoredDoc[]).filter((s) =>
+            activeCourseIdSet.has(String(s.courseId || ''))
+          );
+        }
+      }
+    }
+
+    if (!scopedNotes || !scopedSheets) {
+      const fetched = await this.coalesce(`mobile_fetch::${targetAt}::${activeSemNorm}`, async () => {
+        const allCampusCourseIds = scopedCourses
+          .filter((c) => !(c.disabled === 1 || c.disabled === true))
+          .map((c) => c.id);
+
+        const chunks: string[][] = [];
+        for (let i = 0; i < allCampusCourseIds.length; i += 10) {
+          chunks.push(allCampusCourseIds.slice(i, i + 10));
+        }
+
+        const collectedNotes: StoredDoc[] = [];
+        const collectedSheets: StoredDoc[] = [];
+        const adminDb = getAdminFirestore();
+
+        if (adminDb) {
+          for (const chunk of chunks) {
+            const [nSnap, sSnap] = await Promise.all([
+              adminDb.collection('notes').where('courseId', 'in', chunk).get(),
+              adminDb.collection('questionSheets').where('courseId', 'in', chunk).get(),
+            ]);
+            for (const d of nSnap.docs) {
+              collectedNotes.push(serializeAdminDocData({ id: d.id, ...d.data() }) as StoredDoc);
+            }
+            for (const d of sSnap.docs) {
+              collectedSheets.push(serializeAdminDocData({ id: d.id, ...d.data() }) as StoredDoc);
+            }
+          }
+        } else {
+          await ensureServerFirestoreAuth();
+          for (const chunk of chunks) {
+            const [nSnap, sSnap] = await Promise.all([
+              getDocs(query(collection(serverDb, 'notes'), fsWhere('courseId', 'in', chunk))),
+              getDocs(query(collection(serverDb, 'questionSheets'), fsWhere('courseId', 'in', chunk))),
+            ]);
+            for (const d of nSnap.docs) {
+              collectedNotes.push({ id: d.id, ...(d.data() as Record<string, any>) } as StoredDoc);
+            }
+            for (const d of sSnap.docs) {
+              collectedSheets.push({ id: d.id, ...(d.data() as Record<string, any>) } as StoredDoc);
+            }
+          }
+        }
+
+        this.metrics.firestoreLiveReads += Math.max(1, collectedNotes.length + collectedSheets.length);
+
+        const rssNow = typeof process !== 'undefined' && process.memoryUsage ? process.memoryUsage().rss : 0;
+        if (rssNow < RENDER_RSS_SOFT_LIMIT_BYTES) {
+          // Evict older mobile_sync slots to keep max 2 in RAM
+          for (const k of Array.from(this.fallbackCache.keys())) {
+            if (k.startsWith('mobile_sync::') && k !== mobileSlotKey) {
+              this.fallbackCache.delete(k);
+            }
+          }
+          const tSave = Date.now();
+          this.fallbackCache.set(mobileSlotKey, {
+            scopeKey: `${targetAt}::${activeSemNorm}`,
+            items: [],
+            systemDoc: { version, notes: collectedNotes, sheets: collectedSheets },
+            fetchedAt: tSave,
+            expiresAt: tSave + MOBILE_SYNC_SHORT_TTL_MS,
+          });
+        }
+
+        return { notes: collectedNotes, sheets: collectedSheets };
+      });
+
+      if (!scopedNotes) {
+        scopedNotes = fetched.notes.filter((n) => activeCourseIdSet.has(String(n.courseId || '')));
+      }
+      if (!scopedSheets) {
+        scopedSheets = fetched.sheets.filter((s) => activeCourseIdSet.has(String(s.courseId || '')));
+      }
+    }
+
+    const activeNoteIdsByCourse: Record<string, string[]> = {};
+    for (const n of scopedNotes) {
+      const cid = String(n.courseId || '');
+      if (!cid) continue;
+      if (!activeNoteIdsByCourse[cid]) activeNoteIdsByCourse[cid] = [];
+      activeNoteIdsByCourse[cid].push(n.id);
+    }
+
+    const activeSheetIdsByCourse: Record<string, string[]> = {};
+    for (const s of scopedSheets) {
+      const cid = String(s.courseId || '');
+      if (!cid) continue;
+      if (!activeSheetIdsByCourse[cid]) activeSheetIdsByCourse[cid] = [];
+      activeSheetIdsByCourse[cid].push(s.id);
+    }
+
+    const deltaNotes =
+      sinceMs === 0
+        ? scopedNotes
+        : scopedNotes.filter((n) => {
+            const ts = this.parseDocUpdatedMs(n);
+            return ts === 0 || ts > sinceMs;
+          });
+
+    const deltaSheets =
+      sinceMs === 0
+        ? scopedSheets
+        : scopedSheets.filter((s) => {
+            const ts = this.parseDocUpdatedMs(s);
+            return ts === 0 || ts > sinceMs;
+          });
+
+    // Only resolve legacy standalone questions for changed sheets that lack embedded questions
+    const legacyQuestionsBySheet: Record<string, StoredDoc[]> = {};
+    const sheetsNeedingLegacy = deltaSheets.filter(
+      (s) => !Array.isArray(s.questions) || s.questions.length === 0
+    );
+    if (sheetsNeedingLegacy.length > 0) {
+      if (liveQuestions?.ready) {
+        liveQuestions.lastAccessedAt = Date.now();
+        const neededSet = new Set(sheetsNeedingLegacy.map((s) => s.id));
+        for (const q of liveQuestions.docsMap.values()) {
+          const sid = String(q.sheetId || '');
+          if (neededSet.has(sid)) {
+            if (!legacyQuestionsBySheet[sid]) legacyQuestionsBySheet[sid] = [];
+            legacyQuestionsBySheet[sid].push(q);
+          }
+        }
+      } else {
+        const adminDb = getAdminFirestore();
+        const sIds = sheetsNeedingLegacy.map((s) => s.id);
+        for (let i = 0; i < sIds.length; i += 10) {
+          const chunk = sIds.slice(i, i + 10);
+          if (adminDb) {
+            const qSnap = await adminDb.collection('questions').where('sheetId', 'in', chunk).get();
+            this.metrics.firestoreLiveReads += Math.max(1, qSnap.docs.length);
+            for (const d of qSnap.docs) {
+              const qObj = serializeAdminDocData({ id: d.id, ...d.data() }) as StoredDoc;
+              const sid = String(qObj.sheetId || '');
+              if (!legacyQuestionsBySheet[sid]) legacyQuestionsBySheet[sid] = [];
+              legacyQuestionsBySheet[sid].push(qObj);
+            }
+          } else {
+            await ensureServerFirestoreAuth();
+            const qSnap = await getDocs(query(collection(serverDb, 'questions'), fsWhere('sheetId', 'in', chunk)));
+            this.metrics.firestoreLiveReads += Math.max(1, qSnap.docs.length);
+            for (const d of qSnap.docs) {
+              const qObj = { id: d.id, ...(d.data() as Record<string, any>) } as StoredDoc;
+              const sid = String(qObj.sheetId || '');
+              if (!legacyQuestionsBySheet[sid]) legacyQuestionsBySheet[sid] = [];
+              legacyQuestionsBySheet[sid].push(qObj);
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      upToDate: false,
+      version,
+      courses: scopedCourses,
+      disciplines: allDisciplines,
+      deltaNotes,
+      deltaSheets,
+      legacyQuestionsBySheet,
+      activeNoteIdsByCourse,
+      activeSheetIdsByCourse,
+    };
   }
 }
 

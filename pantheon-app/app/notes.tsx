@@ -26,6 +26,7 @@ import {
   sortCoursesAlphabetically,
   setCachedCourseById,
 } from '../lib/noteCache';
+import { onAcademicDataUpdated } from '../lib/academicEvents';
 
 interface Course {
   id: string;
@@ -127,12 +128,17 @@ export default function NotesScreen() {
     !systemConfig?.currentSemester || systemConfig.currentSemester === 'none'
       ? '1st'
       : systemConfig.currentSemester;
-  const cacheKey = `${profile?.uid || 'anon'}_${semester}`;
+  const cacheKey = `${profile?.uid || 'anon'}_${(profile?.At || 'futo').toLowerCase().trim()}_${(profile?.department || '').toLowerCase().trim()}_${String(profile?.academicLevel || profile?.level || '100').trim()}_${semester}`;
 
   const initialCached = useMemo(() => getCachedCoursesSync(cacheKey), [cacheKey]);
   const [courses, setCourses] = useState<Course[]>(initialCached || []);
   const [searchQuery, setSearchQuery] = useState('');
   const [loading, setLoading] = useState(!initialCached || initialCached.length === 0);
+
+  useEffect(() => {
+    setCourses(initialCached || []);
+    setLoading(!initialCached || initialCached.length === 0);
+  }, [cacheKey, initialCached]);
 
   const mapAndSort = useCallback((list: any[], progMap?: Record<string, number>): Course[] => {
     const mapped = list.map((c) => ({
@@ -242,26 +248,47 @@ export default function NotesScreen() {
     cacheKey,
   ]);
 
+  const refreshFromLocal = useCallback(async () => {
+    if (!profile) return;
+    try {
+      const localCourses = getDownloadedCoursesLocal();
+      const filtered = await getFilteredCoursesForStudent(localCourses, profile, true, semester);
+      const sorted = mapAndSort(filtered);
+      if (sorted.length > 0 || localCourses.length > 0) {
+        setCourses(sorted);
+        setCachedCourses(cacheKey, sorted);
+      }
+    } catch {}
+  }, [profile, semester, cacheKey, mapAndSort]);
+
+  useEffect(() => {
+    const unsub = onAcademicDataUpdated(() => {
+      refreshFromLocal().catch(() => {});
+    });
+    return () => unsub();
+  }, [refreshFromLocal]);
+
   // Refresh courses from local SQLite whenever notes screen gains focus
   useFocusEffect(
     useCallback(() => {
       let active = true;
-      try {
-        const localCourses = getDownloadedCoursesLocal();
-        if (localCourses && localCourses.length > 0) {
-          getFilteredCoursesForStudent(localCourses, profile, true, semester).then(filtered => {
-            if (active && filtered && filtered.length > 0) {
-              const sorted = mapAndSort(filtered);
-              setCourses(sorted);
-              setCachedCourses(cacheKey, sorted);
-            }
-          });
-        }
-      } catch (err) {}
+      (async () => {
+        if (!profile) return;
+        try {
+          const localCourses = getDownloadedCoursesLocal();
+          if (localCourses && localCourses.length > 0) {
+            const filtered = await getFilteredCoursesForStudent(localCourses, profile, true, semester);
+            if (!active) return;
+            const sorted = mapAndSort(filtered);
+            setCourses(sorted);
+            setCachedCourses(cacheKey, sorted);
+          }
+        } catch {}
+      })();
       return () => {
         active = false;
       };
-    }, [profile?.department, profile?.academicLevel, semester, cacheKey])
+    }, [profile, semester, cacheKey, mapAndSort])
   );
 
   const filteredCourses = useMemo(() => {

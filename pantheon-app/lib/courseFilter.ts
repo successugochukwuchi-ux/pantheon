@@ -8,6 +8,21 @@ let memoryDisciplinesTime = 0;
 let memorySemester: string | null = null;
 const MEMORY_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
+export function setDisciplinesCache(disciplines: any[]): void {
+  if (!Array.isArray(disciplines)) return;
+  const now = Date.now();
+  memoryDisciplines = disciplines;
+  memoryDisciplinesTime = now;
+  AsyncStorage.setItem('colearn_disciplines_cache', JSON.stringify(disciplines)).catch(() => {});
+  AsyncStorage.setItem('colearn_disciplines_cache_ts', String(now)).catch(() => {});
+}
+
+export function invalidateDisciplinesCache(): void {
+  memoryDisciplines = null;
+  memoryDisciplinesTime = 0;
+  AsyncStorage.multiRemove(['colearn_disciplines_cache', 'colearn_disciplines_cache_ts']).catch(() => {});
+}
+
 async function getDisciplinesCached(): Promise<any[]> {
   const now = Date.now();
   if (memoryDisciplines && now - memoryDisciplinesTime < MEMORY_CACHE_TTL_MS) {
@@ -18,28 +33,33 @@ async function getDisciplinesCached(): Promise<any[]> {
     try {
       const disciplineSnap = await Promise.race([
         getDocs(collection(db, 'disciplines')),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Network timeout')), 2000)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Network timeout')), 3000)),
       ]);
       const fresh = (disciplineSnap as any).docs.map((d: any) => ({ id: d.id, ...d.data() }));
-      memoryDisciplines = fresh;
-      memoryDisciplinesTime = Date.now();
-      AsyncStorage.setItem('colearn_disciplines_cache', JSON.stringify(fresh)).catch(() => {});
+      setDisciplinesCache(fresh);
       return fresh;
     } catch {
       return memoryDisciplines || [];
     }
   };
 
-  // Try AsyncStorage first so we never block on slow network or consume quota
+  // Try AsyncStorage first so warm cold-starts consume 0 Firestore reads
   if (!memoryDisciplines) {
     try {
-      const cached = await AsyncStorage.getItem('colearn_disciplines_cache');
+      const [cached, tsRaw] = await Promise.all([
+        AsyncStorage.getItem('colearn_disciplines_cache'),
+        AsyncStorage.getItem('colearn_disciplines_cache_ts'),
+      ]);
       if (cached) {
         const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) {
+        const cachedTs = tsRaw ? Number(tsRaw) : 0;
+        if (Array.isArray(parsed) && parsed.length > 0) {
           memoryDisciplines = parsed;
-          memoryDisciplinesTime = now;
-          fetchFresh();
+          memoryDisciplinesTime = cachedTs > 0 ? cachedTs : now;
+          // Only refresh in background if cache is older than 24h; Render sync updates it sooner on mutations
+          if (!cachedTs || now - cachedTs >= MEMORY_CACHE_TTL_MS) {
+            fetchFresh();
+          }
           return memoryDisciplines;
         }
       }
@@ -47,7 +67,6 @@ async function getDisciplinesCached(): Promise<any[]> {
   }
 
   if (memoryDisciplines && memoryDisciplines.length > 0) {
-    // Refresh in background without blocking UI
     fetchFresh();
     return memoryDisciplines;
   }
@@ -148,10 +167,6 @@ export async function getFilteredCoursesForStudent(
     const filtered = visibleCourses.filter(course => {
       if (course.disabled === 1 || course.disabled === true) {
         return false;
-      }
-
-      if (course.isDownloaded) {
-        return true;
       }
 
       const courseDisciplines = disciplines.filter(d => {

@@ -25,6 +25,7 @@ import { db } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { getFilteredCoursesForStudent } from '../lib/courseFilter';
 import { getDownloadedCoursesLocal } from '../lib/db';
+import { onAcademicDataUpdated } from '../lib/academicEvents';
 
 interface Course {
   id: string;
@@ -122,12 +123,13 @@ export default function CbtSetupScreen() {
   }, [isUnactivatedStudent]);
 
   useEffect(() => {
+    let active = true;
     async function fetchCourses() {
       if (!profile || !systemConfig || isUnactivatedStudent) return;
       setLoading(true);
       const semester = (!systemConfig.currentSemester || systemConfig.currentSemester === 'none') ? '1st' : systemConfig.currentSemester;
 
-      // Load local downloaded courses immediately for instant offline support
+      // Clear stale selection from a previous department/level immediately
       let localPopulated = false;
       try {
         const localCourses = getDownloadedCoursesLocal();
@@ -144,11 +146,15 @@ export default function CbtSetupScreen() {
             label: `⭐ ${c.code} — ${c.title}`
           }));
           const filteredLocal = await getFilteredCoursesForStudent(mappedLocal, profile, true, semester);
+          if (!active) return;
           if (filteredLocal.length > 0) {
             setCourses(filteredLocal);
-            setSelectedCourse(filteredLocal[0].id);
+            setSelectedCourse(prev => (prev && filteredLocal.some(c => c.id === prev) ? prev : filteredLocal[0].id));
             localPopulated = true;
             setLoading(false);
+          } else {
+            setCourses([]);
+            setSelectedCourse(null);
           }
         }
       } catch (err) {
@@ -156,18 +162,17 @@ export default function CbtSetupScreen() {
       }
 
       if (localPopulated || isOffline) {
-        // Fully bypass firestore if courses are already populated from local SQLite
-        setLoading(false);
+        if (active) setLoading(false);
         return;
       }
 
       try {
-        // Fetch all courses for the semester (Match web logic - don't hide everything)
         const q = query(
           collection(db, 'courses'),
           where('semester', '==', semester)
         );
         const snapshot = await getDocs(q);
+        if (!active) return;
         const fetchedRaw = snapshot.docs.map(doc => {
           const d = doc.data();
           return {
@@ -176,13 +181,13 @@ export default function CbtSetupScreen() {
             label: `${d.code} — ${d.title}`
           };
         }) as any[];
-        
+
         const fetched = await getFilteredCoursesForStudent(fetchedRaw, profile, true, semester);
+        if (!active) return;
 
         const userDept = (profile.department || '').toLowerCase();
         const userLevel = (profile.academicLevel || '100').replace('LVL', '');
 
-        // Sort: Recommended first
         const prioritized = fetched.map(c => {
           const isDept = c.department?.toLowerCase() === userDept;
           const isLvl = String(c.level) === userLevel;
@@ -202,24 +207,32 @@ export default function CbtSetupScreen() {
           };
         });
 
-        // Merge with existing local ones (removing duplicates)
-        setCourses(prev => {
-          const prevIds = prev.map(p => p.id);
-          const filteredSorted = sortedMapped.filter(s => !prevIds.includes(s.id));
-          const merged = [...prev, ...filteredSorted];
-          if (merged.length > 0 && !selectedCourse) {
-            setSelectedCourse(merged[0].id);
-          }
-          return merged;
-        });
+        setCourses(sortedMapped);
+        setSelectedCourse(prev => (prev && sortedMapped.some(c => c.id === prev) ? prev : (sortedMapped[0]?.id || null)));
       } catch (e) {
         console.error("Error fetching courses for CBT Practice:", e);
       } finally {
-        setLoading(false);
+        if (active) setLoading(false);
       }
     }
     fetchCourses();
-  }, [profile, systemConfig, isOffline, isUnactivatedStudent]);
+    const unsub = onAcademicDataUpdated(() => {
+      fetchCourses();
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [
+    profile?.uid,
+    profile?.department,
+    profile?.academicLevel,
+    profile?.level,
+    profile?.At,
+    systemConfig?.currentSemester,
+    isOffline,
+    isUnactivatedStudent,
+  ]);
 
   const handleStart = () => {
     if (!selectedCourse) {

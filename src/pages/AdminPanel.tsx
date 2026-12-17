@@ -1196,7 +1196,8 @@ export default function AdminPanel() {
     try {
       const parsedUnits = Number(newCourse.units);
       const unitsValue = !isNaN(parsedUnits) && parsedUnits > 0 ? parsedUnits : 3;
-      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
 
       const docRef = await addDoc(collection(db, 'courses'), {
         ...newCourse,
@@ -1204,7 +1205,9 @@ export default function AdminPanel() {
         department: newCourse.department || null,
         disabled: newCourse.disabled || false,
         At: profile?.At || 'futo',
-        createdAt: nowIso
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        updatedAtMs: nowMs
       });
       
       triggerAcademicUpdateStamp();
@@ -1249,12 +1252,14 @@ export default function AdminPanel() {
     try {
       const parsedUnits = Number(editCourse.units);
       const unitsValue = !isNaN(parsedUnits) && parsedUnits > 0 ? parsedUnits : 3;
-      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
 
       await updateDoc(doc(db, 'courses', courseToEdit.id), {
         ...editCourse,
         units: unitsValue,
-        updatedAt: nowIso
+        updatedAt: nowIso,
+        updatedAtMs: nowMs
       });
 
       triggerAcademicUpdateStamp();
@@ -1265,6 +1270,7 @@ export default function AdminPanel() {
         units: unitsValue,
         department: editCourse.department === 'general' ? undefined : editCourse.department,
         updatedAt: nowIso,
+        updatedAtMs: nowMs,
       } as Course;
       // Update local state
       setCourses(prev => prev.map(c => c.id === courseToEdit.id ? updatedCourse : c));
@@ -1284,17 +1290,19 @@ export default function AdminPanel() {
   const handleToggleCourseDisabled = async (course: Course) => {
     if (!isLevel4) return;
     const nextDisabled = !course.disabled;
-    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
     setLoading(true);
     try {
       await updateDoc(doc(db, 'courses', course.id), {
         disabled: nextDisabled,
-        updatedAt: nowIso
+        updatedAt: nowIso,
+        updatedAtMs: nowMs
       });
 
       triggerAcademicUpdateStamp();
 
-      const updatedCourse = { ...course, disabled: nextDisabled, updatedAt: nowIso };
+      const updatedCourse = { ...course, disabled: nextDisabled, updatedAt: nowIso, updatedAtMs: nowMs };
       setCourses(prev => prev.map(c => c.id === course.id ? updatedCourse : c));
       if (user) {
         void notifyProxiedMutation(user, [{ key: 'courses', op: 'upsert', docId: course.id, docData: updatedCourse }]);
@@ -1400,12 +1408,15 @@ export default function AdminPanel() {
     try {
       const noteCourse = courses.find(c => c.id === newNote.courseId);
       const noteAt = noteCourse?.At || profile?.At || 'futo';
-      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
       const docRef = await addDoc(collection(db, 'notes'), {
         ...newNote,
         authorId: user.uid,
         At: noteAt,
-        createdAt: nowIso
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        updatedAtMs: nowMs
       });
 
       const createdNote: Note = {
@@ -1413,8 +1424,10 @@ export default function AdminPanel() {
         ...newNote,
         authorId: user.uid,
         At: noteAt,
-        createdAt: nowIso
-      };
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        updatedAtMs: nowMs
+      } as Note;
       setNotes(prev => [...prev, createdNote]);
       void notifyProxiedMutation(user, [
         { key: 'notes', op: 'upsert', docId: docRef.id, docData: createdNote },
@@ -1473,13 +1486,15 @@ export default function AdminPanel() {
     setLoading(true);
     const toastId = toast.loading("Saving changes to note...");
     try {
-      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
       console.log("Updating document...", noteToEdit.id);
       await updateDoc(doc(db, 'notes', noteToEdit.id), {
         ...editNote,
-        updatedAt: nowIso
+        updatedAt: nowIso,
+        updatedAtMs: nowMs
       });
-      const updatedNote = { ...noteToEdit, ...editNote, updatedAt: nowIso };
+      const updatedNote = { ...noteToEdit, ...editNote, updatedAt: nowIso, updatedAtMs: nowMs };
       setNotes(prev => prev.map(n => n.id === noteToEdit.id ? updatedNote : n));
       if (user) {
         void notifyProxiedMutation(user, [{ key: 'notes', op: 'upsert', docId: noteToEdit.id, docData: updatedNote }]);
@@ -1546,13 +1561,16 @@ export default function AdminPanel() {
     try {
       const sheetCourse = courses.find(c => c.id === newSheet.courseId);
       const sheetAt = sheetCourse?.At || profile?.At || 'futo';
-      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
       const docRef = await addDoc(collection(db, 'questionSheets'), {
         ...newSheet,
         questions: [],
         authorId: user.uid,
         At: sheetAt,
-        createdAt: nowIso
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        updatedAtMs: nowMs
       });
 
       const createdSheet: QuestionSheet = {
@@ -1561,16 +1579,19 @@ export default function AdminPanel() {
         questions: [],
         authorId: user.uid,
         At: sheetAt,
-        createdAt: nowIso
-      };
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        updatedAtMs: nowMs
+      } as QuestionSheet;
       setQuestionSheets(prev => [...prev, createdSheet]);
       void notifyProxiedMutation(user, [
         { key: 'questionSheets', op: 'upsert', docId: docRef.id, docData: createdSheet },
         { key: 'system:stats', op: 'invalidate' },
       ]);
 
-      // Update system stats
+      // Update system stats and academic stamp
       await updateStatCount('totalQuestionSheets', 1);
+      triggerAcademicUpdateStamp();
 
       toast.success('Question sheet created');
       setNewSheet({ courseId: '', semester: '1st', academicLevel: '100', year: '', isAvailable: true });
@@ -1586,11 +1607,15 @@ export default function AdminPanel() {
     if (!sheetToEdit) return;
     setLoading(true);
     try {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
       const patch = {
         semester: sheetToEdit.semester,
         academicLevel: sheetToEdit.academicLevel,
         year: sheetToEdit.year,
-        isAvailable: sheetToEdit.isAvailable
+        isAvailable: sheetToEdit.isAvailable,
+        updatedAt: nowIso,
+        updatedAtMs: nowMs
       };
       await updateDoc(doc(db, 'questionSheets', sheetToEdit.id), patch);
       const updatedSheet = { ...sheetToEdit, ...patch };
@@ -1598,6 +1623,7 @@ export default function AdminPanel() {
       if (user) {
         void notifyProxiedMutation(user, [{ key: 'questionSheets', op: 'upsert', docId: sheetToEdit.id, docData: updatedSheet }]);
       }
+      triggerAcademicUpdateStamp();
       toast.success('Sheet updated');
       setSheetToEdit(null);
     } catch (error: any) {
@@ -1686,10 +1712,14 @@ export default function AdminPanel() {
       };
 
       const updatedQuestions = [...sheetQuestions, createdQ];
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
 
       // Save directly to the questionSheets document
       await updateDoc(doc(db, 'questionSheets', selectedSheet.id), {
-        questions: updatedQuestions
+        questions: updatedQuestions,
+        updatedAt: nowIso,
+        updatedAtMs: nowMs
       });
 
       // Dual-write to legacy questions collection for backup safety
@@ -1697,7 +1727,7 @@ export default function AdminPanel() {
         await setDoc(doc(db, 'questions', qId), createdQ);
       } catch (e) {}
 
-      const updatedSheet = { ...selectedSheet, questions: updatedQuestions };
+      const updatedSheet = { ...selectedSheet, questions: updatedQuestions, updatedAt: nowIso, updatedAtMs: nowMs };
       setSheetQuestions(updatedQuestions);
       setSelectedSheet(updatedSheet);
       setQuestionSheets(prev => prev.map(s => s.id === selectedSheet.id ? updatedSheet : s));
@@ -1736,9 +1766,13 @@ export default function AdminPanel() {
         return q;
       });
 
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
       // Save directly to questionSheet document
       await updateDoc(doc(db, 'questionSheets', selectedSheet.id), {
-        questions: updatedQuestions
+        questions: updatedQuestions,
+        updatedAt: nowIso,
+        updatedAtMs: nowMs
       });
 
       // Dual-write to legacy questions collection for backup safety
@@ -1751,7 +1785,7 @@ export default function AdminPanel() {
         });
       } catch (e) {}
 
-      const updatedSheet = { ...selectedSheet, questions: updatedQuestions };
+      const updatedSheet = { ...selectedSheet, questions: updatedQuestions, updatedAt: nowIso, updatedAtMs: nowMs };
       setSheetQuestions(updatedQuestions);
       setSelectedSheet(updatedSheet);
       setQuestionSheets(prev => prev.map(s => s.id === selectedSheet.id ? updatedSheet : s));
@@ -1777,10 +1811,14 @@ export default function AdminPanel() {
     setLoading(true);
     try {
       const updatedQuestions = sheetQuestions.filter(q => q.id !== questionToDelete);
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
 
       // Save directly to questionSheet document
       await updateDoc(doc(db, 'questionSheets', selectedSheet.id), {
-        questions: updatedQuestions
+        questions: updatedQuestions,
+        updatedAt: nowIso,
+        updatedAtMs: nowMs
       });
 
       // Dual-write deletion from legacy collection
@@ -1788,7 +1826,7 @@ export default function AdminPanel() {
         await deleteDoc(doc(db, 'questions', questionToDelete));
       } catch (e) {}
 
-      const updatedSheet = { ...selectedSheet, questions: updatedQuestions };
+      const updatedSheet = { ...selectedSheet, questions: updatedQuestions, updatedAt: nowIso, updatedAtMs: nowMs };
       setSheetQuestions(updatedQuestions);
       setSelectedSheet(updatedSheet);
       setQuestionSheets(prev => prev.map(s => s.id === selectedSheet.id ? updatedSheet : s));
@@ -1897,10 +1935,14 @@ export default function AdminPanel() {
       }
 
       const combinedQuestions = [...sheetQuestions, ...newQuestionsList];
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
 
       // Save directly into the questionSheet document
       await updateDoc(doc(db, 'questionSheets', selectedSheet.id), {
-        questions: combinedQuestions
+        questions: combinedQuestions,
+        updatedAt: nowIso,
+        updatedAtMs: nowMs
       });
 
       // Commit legacy batch safety in <= 400 chunks
@@ -1909,7 +1951,7 @@ export default function AdminPanel() {
       } catch (e) {}
 
       // Update state immediately
-      const updatedSheet = { ...selectedSheet, questions: combinedQuestions };
+      const updatedSheet = { ...selectedSheet, questions: combinedQuestions, updatedAt: nowIso, updatedAtMs: nowMs };
       setSheetQuestions(combinedQuestions);
       setSelectedSheet(updatedSheet);
       setQuestionSheets(prev => prev.map(s => s.id === selectedSheet.id ? updatedSheet : s));

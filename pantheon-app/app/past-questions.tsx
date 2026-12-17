@@ -36,6 +36,7 @@ import {
 } from '../lib/db';
 import { getFilteredCoursesForStudent } from '../lib/courseFilter';
 import { sortCoursesAlphabetically, deterministicShuffle } from '../lib/noteCache';
+import { onAcademicDataUpdated } from '../lib/academicEvents';
 import {
   ChatMessage,
   AIConfig,
@@ -178,118 +179,106 @@ export default function PastQuestionsScreen() {
 
   const profileUid = profile?.uid || 'anon';
   const profileDept = profile?.department || '';
+  const profileAcademicLevel = String(profile?.academicLevel || '');
   const profileLevel = String(profile?.level || '');
+  const profileAt = String(profile?.At || 'futo');
   const activeSemester =
     !systemConfig?.currentSemester || systemConfig.currentSemester === 'none'
       ? '1st'
       : systemConfig.currentSemester;
 
+  const isSameSemester = useCallback((courseSem: string, activeSem: string) => {
+    const normCourse = (courseSem || '').toLowerCase().trim();
+    const normActive = (activeSem || '1st').toLowerCase().trim();
+    if (normCourse === normActive) return true;
+    if (normActive === '1st' && (normCourse === 'first' || normCourse === '1st')) return true;
+    if (normActive === '2nd' && (normCourse === 'second' || normCourse === '2nd')) return true;
+    return false;
+  }, []);
+
   // 1. Load Courses (supports both Online and Offline, sorted alphabetically)
-  useEffect(() => {
-    let isMounted = true;
-    async function loadCourses() {
-      if (courses.length === 0) setLoading(true);
-      try {
-        const isSameSemester = (courseSem: string, activeSem: string) => {
-          const normCourse = (courseSem || '').toLowerCase().trim();
-          const normActive = (activeSem || '1st').toLowerCase().trim();
-          if (normCourse === normActive) return true;
-          if (normActive === '1st' && (normCourse === 'first' || normCourse === '1st')) return true;
-          if (normActive === '2nd' && (normCourse === 'second' || normCourse === '2nd')) return true;
-          return false;
-        };
+  const loadCourses = useCallback(async () => {
+    if (courses.length === 0) setLoading(true);
+    try {
+      // Primary: Load immediately from local SQLite database for active semester (0 Firestore reads)
+      const localAll = getDownloadedCoursesLocal();
+      const localDownloaded = localAll.filter(lc => isSameSemester(lc.semester || '', activeSemester));
 
-        // Primary: Load immediately from local SQLite database (0 Firestore reads)
-        const localAll = getDownloadedCoursesLocal();
-        const localDownloaded = localAll.filter(lc => isSameSemester(lc.semester || '', activeSemester));
-        const coursesToUse = localDownloaded.length > 0 ? localDownloaded : localAll;
+      if (localDownloaded.length > 0) {
+        const filtered = await getFilteredCoursesForStudent(localDownloaded, profile, true, activeSemester);
+        const enriched = sortCoursesAlphabetically(
+          filtered.map(c => ({
+            ...c,
+            isDownloaded: true,
+          }))
+        );
+        if (enriched.length > 0) {
+          setCourses(enriched);
+          setIsOfflineMode(false);
+          setSelectedCourseId(prev => (prev && !enriched.some(c => c.id === prev) ? null : prev));
+          return;
+        }
+      }
 
-        if (coursesToUse.length > 0) {
-          const filtered = await getFilteredCoursesForStudent(coursesToUse, profile, true, activeSemester);
-          const enriched = sortCoursesAlphabetically(
-            filtered.map(c => ({
+      if (db) {
+        // Secondary fallback if SQLite has 0 courses matching current scope
+        const snap = await getDocs(query(collection(db, 'courses'), where('semester', '==', activeSemester)));
+        const fbCourses = snap.docs.map(d => ({ id: d.id, ...d.data(), isDownloaded: false } as Course));
+        const filtered = await getFilteredCoursesForStudent(fbCourses, profile, true, activeSemester);
+        const enriched = sortCoursesAlphabetically(filtered);
+        setCourses(enriched);
+        setIsOfflineMode(false);
+        setSelectedCourseId(prev => (prev && !enriched.some(c => c.id === prev) ? null : prev));
+      } else {
+        setCourses([]);
+      }
+    } catch (err) {
+      console.log('PastQuestions screen: Loading offline course data', err);
+      setIsOfflineMode(true);
+      const localSemester = getDownloadedCoursesLocal().filter(lc =>
+        isSameSemester(lc.semester || '', activeSemester)
+      );
+      const filteredOffline = await getFilteredCoursesForStudent(localSemester, profile, true, activeSemester).catch(() => []);
+      const localCourses = sortCoursesAlphabetically(
+        filteredOffline.map(
+          c =>
+            ({
               ...c,
               isDownloaded: true,
-            }))
-          );
-          if (isMounted) {
-            setCourses(enriched);
-            setIsOfflineMode(false);
-          }
-        } else if (db) {
-          // Secondary fallback only if SQLite has 0 courses in total
-          const snap = await getDocs(query(collection(db, 'courses'), where('semester', '==', activeSemester)));
-          let fbCourses = snap.docs.map(d => ({ id: d.id, ...d.data() } as Course));
-
-          const enrichedBeforeFilter = fbCourses.map(c => ({
-            ...c,
-            isDownloaded: false,
-          }));
-
-          const filtered = await getFilteredCoursesForStudent(enrichedBeforeFilter, profile, true, activeSemester);
-          const enriched = sortCoursesAlphabetically(filtered);
-
-          if (isMounted) {
-            setCourses(enriched);
-            setIsOfflineMode(false);
-          }
-        }
-      } catch (err) {
-        console.log('PastQuestions screen: Loading offline course data', err);
-        if (!isMounted) return;
-        setIsOfflineMode(true);
-        const isSameSemester = (courseSem: string, activeSem: string) => {
-          const normCourse = (courseSem || '').toLowerCase().trim();
-          const normActive = (activeSem || '1st').toLowerCase().trim();
-          if (normCourse === normActive) return true;
-          if (normActive === '1st' && (normCourse === 'first' || normCourse === '1st')) return true;
-          if (normActive === '2nd' && (normCourse === 'second' || normCourse === '2nd')) return true;
-          return false;
-        };
-        const localCourses = sortCoursesAlphabetically(
-          getDownloadedCoursesLocal()
-            .filter(lc => isSameSemester(lc.semester || '', activeSemester))
-            .map(
-              c =>
-                ({
-                  ...c,
-                  isDownloaded: true,
-                } as Course)
-            )
-        );
-        setCourses(localCourses);
-      } finally {
-        if (isMounted) setLoading(false);
-      }
+            } as Course)
+        )
+      );
+      setCourses(localCourses);
+      setSelectedCourseId(prev => (prev && !localCourses.some(c => c.id === prev) ? null : prev));
+    } finally {
+      setLoading(false);
     }
+  }, [profileUid, profileDept, profileAcademicLevel, profileLevel, profileAt, activeSemester, isSameSemester]);
+
+  useEffect(() => {
     loadCourses();
-    return () => {
-      isMounted = false;
-    };
-  }, [profileUid, profileDept, profileLevel, activeSemester]);
+  }, [loadCourses]);
+
+  useEffect(() => {
+    const unsub = onAcademicDataUpdated(() => {
+      loadCourses().catch(() => {});
+    });
+    return () => unsub();
+  }, [loadCourses]);
 
   // Refresh courses from SQLite whenever past questions screen gains focus
   useFocusEffect(
     useCallback(() => {
-      const isSameSemester = (courseSem: string, activeSem: string) => {
-        const normCourse = (courseSem || '').toLowerCase().trim();
-        const normActive = (activeSem || '1st').toLowerCase().trim();
-        if (normCourse === normActive) return true;
-        if (normActive === '1st' && (normCourse === 'first' || normCourse === '1st')) return true;
-        if (normActive === '2nd' && (normCourse === 'second' || normCourse === '2nd')) return true;
-        return false;
-      };
       const localAll = getDownloadedCoursesLocal();
       if (localAll && localAll.length > 0) {
         const localSemester = localAll.filter(lc => isSameSemester(lc.semester || '', activeSemester));
-        const pool = localSemester.length > 0 ? localSemester : localAll;
-        getFilteredCoursesForStudent(pool, profile, true, activeSemester).then(filtered => {
-          if (filtered && filtered.length > 0) {
-            setCourses(sortCoursesAlphabetically(filtered.map(c => ({ ...c, isDownloaded: true }))));
-          }
-        });
+        getFilteredCoursesForStudent(localSemester, profile, true, activeSemester).then(filtered => {
+          const sorted = sortCoursesAlphabetically(filtered.map(c => ({ ...c, isDownloaded: true })));
+          setCourses(sorted);
+          setSelectedCourseId(prev => (prev && !sorted.some(c => c.id === prev) ? null : prev));
+        }).catch(() => {});
       }
-    }, [profile, activeSemester])
+    }, [profile, activeSemester, isSameSemester])
   );
 
   // 2. Load Sheets whenever a course is selected (SQLite first)

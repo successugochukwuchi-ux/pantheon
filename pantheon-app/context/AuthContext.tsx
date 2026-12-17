@@ -6,8 +6,10 @@ import { Alert, AppState, Platform, Modal, View, Text, TouchableOpacity, Linking
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Notifications from 'expo-notifications';
 import { auth, db } from '../lib/firebase';
-import { saveCoursesFromServer, clearUserProfileLocal, clearAllCoursesLocal, saveLastLoggedInStudentId, saveProfileLocal, getUserProfileLocal } from '../lib/db';
+import { saveCoursesFromServer, clearUserProfileLocal, clearAllCoursesLocal, getDownloadedCoursesLocal, deleteCourseLocal, saveLastLoggedInStudentId, saveProfileLocal, getUserProfileLocal } from '../lib/db';
 import { getFilteredCoursesForStudent } from '../lib/courseFilter';
+import { clearAllCourseCachesAsync, clearCourseNotesCache } from '../lib/noteCache';
+import { emitAcademicDataUpdated } from '../lib/academicEvents';
 import { getDeviceUUID, getUserDeviceUUID, generateNewDeviceUUID, getMobileDeviceName } from '../lib/device';
 import { fetchMobileAdminContactForUniversity, MobileAdminContact } from '../lib/support';
 
@@ -50,6 +52,7 @@ interface SystemConfig {
   maintenanceMode: boolean;
   deviceLimit?: number;
   referralThresholdForLevel2?: number;
+  lastAcademicUpdate?: number;
 }
 
 export interface PromoConfig {
@@ -87,8 +90,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [promoConfig, setPromoConfig] = useState<PromoConfig | null>(null);
   const [loading, setLoading] = useState(true);
   const [isOffline, setIsOffline] = useState(false);
-  const [prevSemester, setPrevSemester] = useState<string | null>(null);
-  const [prevAcademicLevel, setPrevAcademicLevel] = useState<string | null>(null);
 
   const [deviceLimitModalInfo, setDeviceLimitModalInfo] = useState<{
     visible: boolean;
@@ -106,34 +107,72 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     deviceLimit: 2,
   });
 
+  // Persist and monitor full student academic scope (uid | At | department | academicLevel | semester).
+  // Any change (including remote admin updates while the app was closed) prunes incompatible courses
+  // from SQLite and wipes stale course/note caches so old-department courses never linger.
   useEffect(() => {
-    if (systemConfig) {
-      if (prevSemester && prevSemester !== systemConfig.currentSemester) {
-        console.log(`[Semester Change] Semester changed from ${prevSemester} to ${systemConfig.currentSemester}. Deleting downloaded SQLite courses...`);
-        try {
-          clearAllCoursesLocal();
-        } catch (e) {
-          console.error("Failed to clear local courses on semester switch:", e);
-        }
-      }
-      setPrevSemester(systemConfig.currentSemester);
-    }
-  }, [systemConfig?.currentSemester]);
+    if (!profile?.uid || !systemConfig?.currentSemester) return;
+    const activeSem = systemConfig.currentSemester === 'none' ? '1st' : systemConfig.currentSemester;
+    const normAt = String(profile.At || 'futo').toLowerCase().trim();
+    const normDept = String(profile.department || '').toLowerCase().trim();
+    const normLvl = String(profile.academicLevel || profile.level || '100').toLowerCase().trim();
+    const currentScope = `${profile.uid}|${normAt}|${normDept}|${normLvl}|${activeSem}`;
 
-  useEffect(() => {
-    if (profile?.academicLevel) {
-      if (prevAcademicLevel && prevAcademicLevel !== profile.academicLevel) {
-        console.log(`[Academic Level Change] Academic level changed from ${prevAcademicLevel} to ${profile.academicLevel}. Clearing local downloaded SQLite courses...`);
-        try {
-          clearAllCoursesLocal();
-          AsyncStorage.removeItem('colearn_last_downloaded_uid').catch(() => {});
-        } catch (e) {
-          console.error("Failed to clear local courses on academic level switch:", e);
+    let cancelled = false;
+    (async () => {
+      try {
+        const lastScope = await AsyncStorage.getItem('colearn_last_student_scope').catch(() => null);
+        if (cancelled) return;
+
+        if (lastScope && lastScope !== currentScope) {
+          const [prevUid, prevAt, , prevLvl, prevSem] = lastScope.split('|');
+          console.log(`[Academic Scope Change] "${lastScope}" -> "${currentScope}". Pruning incompatible local courses...`);
+
+          await clearAllCourseCachesAsync();
+          await AsyncStorage.multiRemove([
+            'colearn_last_downloaded_uid',
+            'colearn_academic_scope_sig',
+            'colearn_last_academic_update_stamp',
+          ]).catch(() => {});
+
+          if (prevSem !== activeSem || prevLvl !== normLvl || prevAt !== normAt || prevUid !== profile.uid) {
+            clearAllCoursesLocal();
+          } else {
+            // Department changed: immediately prune any downloaded course that fails the new department filter
+            const localCourses = getDownloadedCoursesLocal();
+            if (localCourses.length > 0) {
+              const validCourses = await getFilteredCoursesForStudent(localCourses, profile, true, activeSem);
+              const validIds = new Set(validCourses.map((c: any) => c.id));
+              for (const lc of localCourses) {
+                if (!validIds.has(lc.id)) {
+                  deleteCourseLocal(lc.id);
+                  clearCourseNotesCache(lc.id);
+                }
+              }
+            }
+          }
+          emitAcademicDataUpdated();
         }
+
+        if (!cancelled && lastScope !== currentScope) {
+          await AsyncStorage.setItem('colearn_last_student_scope', currentScope).catch(() => {});
+        }
+      } catch (e) {
+        console.error('Failed to prune local courses on academic scope switch:', e);
       }
-      setPrevAcademicLevel(profile.academicLevel);
-    }
-  }, [profile?.academicLevel]);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    profile?.uid,
+    profile?.At,
+    profile?.department,
+    profile?.academicLevel,
+    profile?.level,
+    systemConfig?.currentSemester,
+  ]);
 
   useEffect(() => {
     async function initAuth() {

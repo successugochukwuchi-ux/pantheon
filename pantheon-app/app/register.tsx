@@ -435,7 +435,7 @@ export default function RegisterScreen() {
         const photoURL = `https://api.dicebear.com/7.x/avataaars/svg?seed=${user.uid}`;
         const isVendor = accountType === 'vendor';
         const academicLevel = isVendor ? 'vendor' : form.level.replace('LVL', '');
-        const universityId = selectedUni?.id || 'futo';
+        const universityId = (selectedUni?.id || 'futo').toLowerCase().trim();
         const isBootstrapAdmin = cleanEmail.toLowerCase() === 'successugochukwuchi@gmail.com';
         const finalReferrerUid = resolvedReferrerUid && resolvedReferrerUid !== user.uid ? resolvedReferrerUid : null;
 

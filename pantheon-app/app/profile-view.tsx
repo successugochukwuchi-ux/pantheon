@@ -235,16 +235,16 @@ export default function StudentProfileView() {
     try {
       const { friendshipId: newFid } = await acceptFriendRequest({
         currentUid: currentUserProfile.uid,
-        fromUid: targetUid,
+        fromUid: String(targetUid).trim(),
         requestId: requestId || undefined,
       });
       setFriendStatus('friends');
       setFriendshipId(newFid);
       setRequestId(null);
       Alert.alert('Accepted', 'Friend request accepted! You can now start chatting.');
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      Alert.alert('Error', 'Failed to accept request.');
+      Alert.alert('Error', err?.message || 'Failed to accept request.');
     } finally {
       setActionLoading(false);
     }
@@ -256,15 +256,15 @@ export default function StudentProfileView() {
     try {
       await rejectFriendRequest({
         currentUid: currentUserProfile.uid,
-        fromUid: targetUid,
+        fromUid: String(targetUid).trim(),
         requestId: requestId || undefined,
       });
       setFriendStatus('none');
       setRequestId(null);
       Alert.alert('Rejected', 'Friend request dismissed.');
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      Alert.alert('Error', 'Failed to ignore request.');
+      Alert.alert('Error', err?.message || 'Failed to ignore request.');
     } finally {
       setActionLoading(false);
     }

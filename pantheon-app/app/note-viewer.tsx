@@ -58,6 +58,7 @@ import {
   setCachedCourseNotes,
   sortNotesAlphabetically,
 } from '../lib/noteCache';
+import { onAcademicDataUpdated } from '../lib/academicEvents';
 import {
   ChatMessage,
   AIConfig,
@@ -205,7 +206,7 @@ export default function NoteViewerScreen() {
     const cachedCourse = getCachedCourseById(cid);
     return cachedCourse?.code || '';
   });
-  const { isOffline } = useAuth();
+  const { isOffline, systemConfig } = useAuth();
 
   const swipeAnim = useRef(new Animated.Value(0)).current;
 
@@ -413,7 +414,7 @@ export default function NoteViewerScreen() {
       }
 
       try {
-        // 3. Fetch fresh note from Firestore if not already loaded or to refresh in background
+        // 3. Fetch fresh note from Firestore ONLY if missing locally OR if course is not downloaded OR pending academic update exists
         if (!currentNote || !currentNote.content) {
           const noteDoc = await getDoc(doc(db, 'notes', noteId));
           if (noteDoc.exists()) {
@@ -421,16 +422,24 @@ export default function NoteViewerScreen() {
             setCachedNoteById(currentNote);
           }
         } else if (!isOffline) {
-          // Background refresh without blocking UI
-          getDoc(doc(db, 'notes', noteId)).then(noteDoc => {
-            if (noteDoc.exists() && isMounted) {
-              const fresh = { id: noteId, ...noteDoc.data() } as Note;
-              setCachedNoteById(fresh);
-              if (fresh.content !== currentNote?.content || fresh.title !== currentNote?.title) {
-                setNote(prev => prev ? { ...prev, ...fresh } : fresh);
+          const noteCourseId = currentNote.courseId || courseId;
+          const isDownloaded = noteCourseId ? isCourseDownloadedLocal(noteCourseId) : false;
+          const remoteStamp = Number(systemConfig?.lastAcademicUpdate || 0);
+          const lastSeenRaw = await AsyncStorage.getItem('colearn_last_academic_update_stamp').catch(() => null);
+          const lastSeenStamp = lastSeenRaw ? Number(lastSeenRaw) : 0;
+          const shouldBackgroundRefresh = !isDownloaded || (remoteStamp > 0 && remoteStamp > lastSeenStamp);
+
+          if (shouldBackgroundRefresh) {
+            getDoc(doc(db, 'notes', noteId)).then(noteDoc => {
+              if (noteDoc.exists() && isMounted) {
+                const fresh = { id: noteId, ...noteDoc.data() } as Note;
+                setCachedNoteById(fresh);
+                if (fresh.content !== currentNote?.content || fresh.title !== currentNote?.title) {
+                  setNote(prev => prev ? { ...prev, ...fresh } : fresh);
+                }
               }
-            }
-          }).catch(() => {});
+            }).catch(() => {});
+          }
         }
 
         if (!currentNote) {
@@ -515,8 +524,30 @@ export default function NoteViewerScreen() {
     }
     fetchNoteData();
 
+    const unsubSync = onAcademicDataUpdated(() => {
+      if (!isMounted || !noteId) return;
+      try {
+        const ldb = getDatabase();
+        if (ldb && ldb.getFirstSync) {
+          const res = ldb.getFirstSync('SELECT * FROM notes WHERE id = ?', [noteId]) as any;
+          if (res && res.content) {
+            const refreshedNote: Note = {
+              id: res.id,
+              courseId: res.courseId,
+              title: res.title,
+              content: res.content,
+              order: res.order,
+            };
+            setCachedNoteById(refreshedNote);
+            setNote((prev) => (prev ? { ...prev, ...refreshedNote } : refreshedNote));
+          }
+        }
+      } catch {}
+    });
+
     return () => {
       isMounted = false;
+      unsubSync();
     };
   }, [noteId]);
 

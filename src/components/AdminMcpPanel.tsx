@@ -1145,6 +1145,7 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
           throw new Error('Proposal is missing proposed note title or content.');
         }
 
+        const nowMs = Date.now();
         const notePayload: Record<string, any> = {
           courseId: selectedProposal.courseId,
           title: payload.title,
@@ -1153,6 +1154,8 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
           authorId: user.uid,
           At: selectedProposal.At,
           createdAt: now,
+          updatedAt: now,
+          updatedAtMs: nowMs,
           ...(payload.videoUrl ? { videoUrl: payload.videoUrl } : {}),
         };
         const createdRef = await addDoc(collection(db, 'notes'), notePayload);
@@ -1183,11 +1186,13 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         if (!existingNoteData) {
           throw new Error(`Target note "${selectedProposal.targetDocId}" no longer exists.`);
         }
+        const nowMs = Date.now();
         const updateFields = {
           title: payload.title || existingNoteData.title,
           type: payload.type || existingNoteData.type || 'lecture',
           content: payload.content,
           updatedAt: now,
+          updatedAtMs: nowMs,
           ...(payload.videoUrl !== undefined ? { videoUrl: payload.videoUrl } : {}),
         };
         await updateDoc(doc(db, 'notes', selectedProposal.targetDocId), updateFields);
@@ -1206,6 +1211,7 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
         if (incomingQuestions.length === 0) {
           throw new Error('Proposal is missing questions for the new sheet.');
         }
+        const nowMs = Date.now();
         const baseSheetPayload = {
           courseId: selectedProposal.courseId,
           semester: payload.semester || '1st',
@@ -1216,6 +1222,8 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
           authorId: user.uid,
           At: selectedProposal.At,
           createdAt: now,
+          updatedAt: now,
+          updatedAtMs: nowMs,
         };
         const sheetRef = await addDoc(collection(db, 'questionSheets'), baseSheetPayload);
         appliedTargetId = sheetRef.id;
@@ -1235,6 +1243,8 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
 
         await updateDoc(doc(db, 'questionSheets', sheetRef.id), {
           questions: finalizedQuestions,
+          updatedAt: now,
+          updatedAtMs: nowMs,
         });
 
         const qBatch = writeBatch(db);
@@ -1356,9 +1366,12 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
           }
         }
 
+        const nowMs = Date.now();
         mergedQuestions.sort((a, b) => (a.order || 0) - (b.order || 0));
         qBatch.update(doc(db, 'questionSheets', selectedProposal.targetDocId), {
           questions: mergedQuestions,
+          updatedAt: now,
+          updatedAtMs: nowMs,
         });
         await qBatch.commit();
 
@@ -1368,7 +1381,7 @@ export const AdminMcpPanel: React.FC<AdminMcpPanelProps> = ({
             key: 'questionSheets',
             op: 'upsert',
             docId: appliedTargetId,
-            docData: { ...sheetData, id: appliedTargetId, questions: mergedQuestions },
+            docData: { ...sheetData, id: appliedTargetId, questions: mergedQuestions, updatedAt: now, updatedAtMs: nowMs },
           },
           { key: 'questions', op: 'invalidate' }
         );

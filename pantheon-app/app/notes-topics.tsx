@@ -29,6 +29,7 @@ import {
   setCachedNoteById,
   sortNotesAlphabetically,
 } from '../lib/noteCache';
+import { onAcademicDataUpdated } from '../lib/academicEvents';
 
 enum OperationType {
   CREATE = 'create',
@@ -404,45 +405,51 @@ export default function NotesTopicsScreen() {
     };
   }, [courseId, profile?.uid]);
 
+  const refreshTopicsFromLocal = useCallback(async () => {
+    if (!courseId || !profile?.uid) return;
+    if (!isCourseDownloadedLocal(courseId)) return;
+    let completedSet = new Set<string>();
+    try {
+      const cachedProgressRaw = await AsyncStorage.getItem(`colearn_completed_notes_${profile.uid}`);
+      if (cachedProgressRaw) {
+        const parsed = JSON.parse(cachedProgressRaw);
+        if (Array.isArray(parsed)) {
+          completedSet = new Set(parsed);
+        }
+      }
+    } catch {}
+
+    const localNotesData = getLocalNotes(courseId);
+    setTopics(prev => {
+      const prevCompleted = new Set(prev.filter(n => n.completed).map(n => n.id));
+      const mapped = localNotesData.map(n => ({
+        id: n.id,
+        courseId,
+        title: n.title,
+        content: (n as any).content || '',
+        duration: n.duration || '10 mins',
+        tag: n.tag || 'CORE',
+        order: n.order || 0,
+        completed: completedSet.has(n.id) || prevCompleted.has(n.id),
+      }));
+      const sorted = sortNotesAlphabetically(mapped);
+      setCachedCourseNotes(courseId, sorted);
+      return sorted;
+    });
+  }, [courseId, profile?.uid]);
+
+  useEffect(() => {
+    const unsub = onAcademicDataUpdated(() => {
+      refreshTopicsFromLocal().catch(() => {});
+    });
+    return () => unsub();
+  }, [refreshTopicsFromLocal]);
+
   // Refresh immediately from SQLite whenever the screen gains focus while preserving completion state
   useFocusEffect(
     useCallback(() => {
-      if (!courseId || !profile?.uid) return;
-      let active = true;
-      (async () => {
-        if (!isCourseDownloadedLocal(courseId)) return;
-        let completedSet = new Set<string>();
-        try {
-          const cachedProgressRaw = await AsyncStorage.getItem(`colearn_completed_notes_${profile.uid}`);
-          if (cachedProgressRaw) {
-            const parsed = JSON.parse(cachedProgressRaw);
-            if (Array.isArray(parsed)) {
-              completedSet = new Set(parsed);
-            }
-          }
-        } catch {}
-        if (!active) return;
-
-        const localNotesData = getLocalNotes(courseId);
-        setTopics(prev => {
-          const prevCompleted = new Set(prev.filter(n => n.completed).map(n => n.id));
-          const mapped = localNotesData.map(n => ({
-            id: n.id,
-            courseId,
-            title: n.title,
-            content: (n as any).content || '',
-            duration: n.duration || '10 mins',
-            tag: n.tag || 'CORE',
-            order: n.order || 0,
-            completed: completedSet.has(n.id) || prevCompleted.has(n.id),
-          }));
-          const sorted = sortNotesAlphabetically(mapped);
-          setCachedCourseNotes(courseId, sorted);
-          return sorted;
-        });
-      })();
-      return () => { active = false; };
-    }, [courseId, profile?.uid])
+      refreshTopicsFromLocal().catch(() => {});
+    }, [refreshTopicsFromLocal])
   );
 
   useEffect(() => {
